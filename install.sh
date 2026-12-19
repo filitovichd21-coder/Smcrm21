@@ -1,80 +1,1292 @@
 #!/bin/bash
 set -e
+ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
 mkdir -p ~/sm-crm/public && cd ~/sm-crm
 cat > server.js <<'SM_EOF'
 import http from 'node:http';
-import {readFileSync,mkdirSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdirSync,existsSync,unlinkSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import crypto from 'node:crypto';
-const {MOYSKLAD_TOKEN:TOKEN,ADMIN_PASSWORD:PASS,SESSION_SECRET:SECRET,PORT=3000,SYNC_MIN=10,DATA_DIR='./data'}=process.env;
-if(!TOKEN||!PASS||!SECRET){console.error('Заполните MOYSKLAD_TOKEN, ADMIN_PASSWORD и SESSION_SECRET в файле .env');process.exit(1)}
-mkdirSync(DATA_DIR,{recursive:true});
-const db=new DatabaseSync(DATA_DIR+'/sm.db');
-db.exec('CREATE TABLE IF NOT EXISTS snap(k TEXT PRIMARY KEY,v TEXT,t INTEGER)');
+import zlib from 'node:zlib';
+import {execFile} from 'node:child_process';
+
+const E=process.env;
+const TOKEN=(E.MOYSKLAD_TOKEN||'').trim(),BOOT=E.ADMIN_PASSWORD||'',SECRET=E.SESSION_SECRET||'';
+const PORT=+E.PORT||3000,SYNC_MIN=+E.SYNC_MIN||10,DIR=E.DATA_DIR||'./data';
+if(SECRET.length<16){console.error('SESSION_SECRET должен быть не короче 16 символов (файл .env)');process.exit(1)}
+mkdirSync(DIR+'/files',{recursive:true});
+const db=new DatabaseSync(DIR+'/sm.db');
+db.exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS snap(k TEXT PRIMARY KEY,v TEXT,t INTEGER);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,login TEXT UNIQUE,name TEXT,role TEXT,salt TEXT,hash TEXT,active INTEGER DEFAULT 1,created INTEGER);
+CREATE TABLE IF NOT EXISTS cps(id INTEGER PRIMARY KEY,name TEXT,type TEXT,phone TEXT,note TEXT,created INTEGER);
+CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY,date TEXT,cp_id INTEGER,city TEXT,cur TEXT,method TEXT,total REAL,note TEXT,user_id INTEGER,created INTEGER);
+CREATE TABLE IF NOT EXISTS sale_items(id INTEGER PRIMARY KEY,sale_id INTEGER,name TEXT,qty REAL,price REAL);
+CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY,date TEXT,cp_id INTEGER,inv_no TEXT,cur TEXT,status TEXT,eta TEXT,total REAL,note TEXT,file_id TEXT,file_name TEXT,user_id INTEGER,created INTEGER);
+CREATE TABLE IF NOT EXISTS purchase_items(id INTEGER PRIMARY KEY,purchase_id INTEGER,name TEXT,qty REAL,price REAL);
+CREATE TABLE IF NOT EXISTS debts(id INTEGER PRIMARY KEY,dir TEXT,cp_id INTEGER,cur TEXT,amount REAL,date TEXT,note TEXT,user_id INTEGER,created INTEGER);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY,title TEXT,descr TEXT,assignee INTEGER,creator INTEGER,due TEXT,prio INTEGER DEFAULT 1,status TEXT DEFAULT 'todo',created INTEGER,done_at INTEGER);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY,kind TEXT,ref INTEGER,date TEXT,amount REAL,method TEXT,note TEXT,user_id INTEGER,created INTEGER);
+CREATE TABLE IF NOT EXISTS ms_docs(id TEXT PRIMARY KEY,kind TEXT,name TEXT,moment TEXT,sum REAL,cur TEXT,usd REAL,agent TEXT,owner TEXT,store TEXT,applicable INTEGER,run INTEGER);
+CREATE TABLE IF NOT EXISTS ms_items(id INTEGER PRIMARY KEY,doc TEXT,name TEXT,code TEXT,qty REAL,price REAL,sum REAL,usd REAL);
+CREATE TABLE IF NOT EXISTS gs_days(day TEXT PRIMARY KEY,total REAL,src TEXT,t INTEGER);
+CREATE TABLE IF NOT EXISTS shifts(id INTEGER PRIMARY KEY,day TEXT,place TEXT,status TEXT,o TEXT,c TEXT,opened INTEGER,opened_by INTEGER,closed INTEGER,closed_by INTEGER,note TEXT DEFAULT '',resolved INTEGER DEFAULT 0,UNIQUE(day,place));
+CREATE TABLE IF NOT EXISTS cash_moves(id INTEGER PRIMARY KEY,day TEXT,place TEXT,kind TEXT,cur TEXT,amount REAL,title TEXT,user_id INTEGER,created INTEGER);
+CREATE INDEX IF NOT EXISTS i_cm ON cash_moves(day);
+CREATE TABLE IF NOT EXISTS stock_seen(name TEXT PRIMARY KEY,since TEXT);
+CREATE TABLE IF NOT EXISTS ms_po(id TEXT PRIMARY KEY,name TEXT,moment TEXT,eta TEXT,agent TEXT,state TEXT,sum REAL,cur TEXT,usd REAL,applicable INTEGER,run INTEGER);
+CREATE TABLE IF NOT EXISTS ms_po_items(id INTEGER PRIMARY KEY,doc TEXT,name TEXT,code TEXT,qty REAL,price REAL,wait REAL,usd REAL);
+CREATE INDEX IF NOT EXISTS i_poi ON ms_po_items(doc);
+CREATE TABLE IF NOT EXISTS comments(kind TEXT,ref TEXT,text TEXT,uid INTEGER,uname TEXT,t INTEGER,PRIMARY KEY(kind,ref));
+CREATE TABLE IF NOT EXISTS ms_sup(id TEXT PRIMARY KEY,name TEXT,moment TEXT,agent TEXT,store TEXT,po_id TEXT,po_name TEXT,sum REAL,cur TEXT,usd REAL,applicable INTEGER,run INTEGER);
+CREATE TABLE IF NOT EXISTS ms_sup_items(id INTEGER PRIMARY KEY,doc TEXT,aid TEXT,name TEXT,code TEXT,qty REAL,price REAL,usd REAL);
+CREATE INDEX IF NOT EXISTS i_supi ON ms_sup_items(doc);
+CREATE INDEX IF NOT EXISTS i_sup_po ON ms_sup(po_id);
+CREATE TABLE IF NOT EXISTS gs_items(id INTEGER PRIMARY KEY,day TEXT,sec TEXT,name TEXT,local TEXT,usd REAL);
+CREATE TABLE IF NOT EXISTS gs_exp(id INTEGER PRIMARY KEY,day TEXT,name TEXT,local TEXT,usd REAL);
+CREATE INDEX IF NOT EXISTS i_gsi ON gs_items(day);
+CREATE INDEX IF NOT EXISTS i_gse ON gs_exp(day);
+CREATE INDEX IF NOT EXISTS i_msd ON ms_docs(moment);
+CREATE INDEX IF NOT EXISTS i_msi ON ms_items(doc);
+CREATE INDEX IF NOT EXISTS i_pay ON payments(kind,ref);
+CREATE INDEX IF NOT EXISTS i_si ON sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS i_pi ON purchase_items(purchase_id);
+`);
+try{db.exec("ALTER TABLE users ADD COLUMN duties TEXT DEFAULT ''")}catch{}
+for(const a of ["cps ADD COLUMN grp TEXT"])try{db.exec('ALTER TABLE '+a)}catch{}
+for(const a of ["ms_po ADD COLUMN edited INTEGER","ms_po ADD COLUMN note TEXT","ms_po ADD COLUMN rate REAL"])try{db.exec('ALTER TABLE '+a)}catch{}
+for(const a of ["ms_po ADD COLUMN stype TEXT","ms_po_items ADD COLUMN aid TEXT"])try{db.exec('ALTER TABLE '+a);db.prepare("INSERT INTO snap(k,v,t) VALUES('po_full','0',0) ON CONFLICT(k) DO UPDATE SET v='0'").run()}catch{}
+for(const a of ["ms_docs ADD COLUMN cash REAL","ms_docs ADD COLUMN cur TEXT","ms_docs ADD COLUMN usd REAL","ms_items ADD COLUMN usd REAL"])try{db.exec('ALTER TABLE '+a);db.prepare("INSERT INTO snap(k,v,t) VALUES('ms_full','0',0) ON CONFLICT(k) DO UPDATE SET v='0'").run()}catch{}
+for(const a of ["sales ADD COLUMN rate REAL","purchases ADD COLUMN rate REAL","debts ADD COLUMN rate REAL","cps ADD COLUMN ms_id TEXT",
+  "tasks ADD COLUMN kind TEXT DEFAULT 'task'","tasks ADD COLUMN color TEXT DEFAULT ''","tasks ADD COLUMN pinned INTEGER DEFAULT 0","tasks ADD COLUMN items TEXT DEFAULT ''","tasks ADD COLUMN due_time TEXT DEFAULT ''","tasks ADD COLUMN repeat TEXT DEFAULT ''","tasks ADD COLUMN done_n INTEGER DEFAULT 0",
+  "users ADD COLUMN last INTEGER","gs_days ADD COLUMN profit REAL","gs_days ADD COLUMN adj REAL DEFAULT 0","gs_days ADD COLUMN note TEXT DEFAULT ''"])try{db.exec('ALTER TABLE '+a)}catch{}
+try{db.exec('CREATE UNIQUE INDEX IF NOT EXISTS i_cpms ON cps(ms_id) WHERE ms_id IS NOT NULL')}catch{}
 const put=(k,v)=>db.prepare('INSERT INTO snap(k,v,t) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,t=excluded.t').run(k,JSON.stringify(v),Date.now());
 const get=(k,d)=>{const r=db.prepare('SELECT v FROM snap WHERE k=?').get(k);return r?JSON.parse(r.v):d};
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const MS='https://api.moysklad.ru/api/remap/1.2';
-async function ms(p){
-  const r=await fetch(MS+p,{headers:{Authorization:'Bearer '+TOKEN,Accept:'application/json;charset=utf-8'}});
-  if(r.status==429){await sleep(3500);return ms(p)}
-  if(!r.ok)throw new Error('МойСклад '+r.status+': '+(await r.text()).slice(0,200));
-  return r.json();
+const tx=f=>{db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}};
+
+class Bad extends Error{constructor(m,c=400){super(m);this.code=c}}
+const num=x=>{x=+String(x).replace(',','.');return Number.isFinite(x)?x:NaN};
+const str=(x,n)=>String(x??'').trim().slice(0,n);
+const r2=x=>Math.round(x*100)/100;
+const DATE=/^\d{4}-\d{2}-\d{2}$/;
+const CUR=['RUB','USD','AED','EUR','CNY'];
+const today=()=>new Date(Date.now()+3*36e5).toISOString().slice(0,10);
+const isAdm=u=>u.role=='owner'||u.role=='admin';
+
+/* ---------- пользователи и сессии ---------- */
+const hashPw=(pw,salt)=>crypto.scryptSync(pw,salt,64).toString('hex');
+const setPw=(id,pw)=>{const salt=crypto.randomBytes(16).toString('hex');db.prepare('UPDATE users SET salt=?,hash=? WHERE id=?').run(salt,hashPw(pw,salt),id)};
+const checkPw=(u,pw)=>{const a=Buffer.from(hashPw(pw,u.salt),'hex'),b=Buffer.from(u.hash,'hex');return a.length==b.length&&crypto.timingSafeEqual(a,b)};
+if(!db.prepare('SELECT COUNT(*) n FROM users').get().n){
+  if(BOOT.length<8){console.error('ADMIN_PASSWORD (пароль владельца) должен быть не короче 8 символов');process.exit(1)}
+  const salt=crypto.randomBytes(16).toString('hex');
+  db.prepare("INSERT INTO users(login,name,role,salt,hash,active,created) VALUES('owner','Владелец','owner',?,?,1,?)").run(salt,hashPw(BOOT,salt),Date.now());
+  console.log('Создан пользователь owner');
 }
-async function all(p){
-  let off=0;const rows=[];
-  for(;;){
-    const j=await ms(p+(p.includes('?')?'&':'?')+'limit=1000&offset='+off);
-    rows.push(...j.rows);off+=1000;
-    if(off>=j.meta.size)break;
-    await sleep(200);
+if(!get('seed_team',0)){
+  for(const [lg,nm] of [['savely','Савелий'],['vadim','Вадим'],['viktoria','Виктория'],['egor','Егор']]){
+    if(db.prepare('SELECT 1 FROM users WHERE login=?').get(lg))continue;
+    const salt=crypto.randomBytes(16).toString('hex');
+    db.prepare("INSERT INTO users(login,name,role,salt,hash,active,created) VALUES(?,?,'manager',?,?,1,?)").run(lg,nm,salt,hashPw(crypto.randomBytes(24).toString('hex'),salt),Date.now());
   }
-  return rows;
-}
-let busy=false;
-async function sync(){
-  if(busy)return;busy=true;
-  const st={t:Date.now(),ok:false,err:''};
-  try{
-    const d0=new Date(Date.now()-90*864e5).toISOString().slice(0,19).replace('T',' ');
-    const stock=await all('/report/stock/all');
-    put('stock',stock.map(r=>({n:r.name,c:r.code||r.article||'',q:r.stock||0,res:r.reserve||0,tr:r.inTransit||0,cost:(r.price||0)/100,p:(r.salePrice||0)/100})));
-    const sales=await all('/entity/demand?order=moment,desc&expand=agent&filter='+encodeURIComponent('moment>='+d0));
-    put('sales',sales.map(r=>({n:r.name,d:(r.moment||'').slice(0,10),cl:r.agent?.name||'',sum:(r.sum||0)/100})));
-    st.ok=true;
-  }catch(e){st.err=String(e.message||e);console.error(st.err)}
-  put('status',st);busy=false;
+  put('seed_team',1);
 }
 const sign=s=>crypto.createHmac('sha256',SECRET).update(s).digest('hex');
-const mk=()=>{const e=Date.now()+7*864e5;return e+'.'+sign(String(e))};
-const authed=c=>{const m=/sm=(\d+)\.([a-f0-9]{64})/.exec(c||'');return !!m&&+m[1]>Date.now()&&crypto.timingSafeEqual(Buffer.from(sign(m[1])),Buffer.from(m[2]))};
-const h=s=>crypto.createHash('sha256').update(String(s)).digest();
-const html=readFileSync(new URL('./public/index.html',import.meta.url));
-const tries={};
-http.createServer(async(q,s)=>{
-  const j=(c,o)=>{s.writeHead(c,{'content-type':'application/json'});s.end(JSON.stringify(o))};
-  const body=()=>new Promise(r=>{let b='';q.on('data',x=>{b+=x;if(b.length>1e5)q.destroy()});q.on('end',()=>{try{r(JSON.parse(b||'{}'))}catch{r({})}})});
-  const u=q.url.split('?')[0];
+const token=u=>{const p=u.id+'.'+(Date.now()+7*864e5);return p+'.'+sign(p+u.hash.slice(0,16))};
+const cookie=(u,https)=>'sm='+token(u)+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+(https?'; Secure':'');
+function userFrom(c){
+  const m=/(?:^|; )sm=(\d+)\.(\d+)\.([a-f0-9]{64})/.exec(c||'');if(!m||+m[2]<Date.now())return null;
+  const u=db.prepare('SELECT * FROM users WHERE id=?').get(+m[1]);if(!u||!u.active)return null;
+  const a=Buffer.from(sign(m[1]+'.'+m[2]+u.hash.slice(0,16))),b=Buffer.from(m[3]);
+  return a.length==b.length&&crypto.timingSafeEqual(a,b)?u:null;
+}
+
+/* ---------- МойСклад ---------- */
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const MS=E.MS_URL||'https://api.moysklad.ru/api/remap/1.2';
+async function ms(p,n=0){
+  let r;
+  try{r=await fetch(MS+p,{headers:{Authorization:'Bearer '+TOKEN,Accept:'application/json;charset=utf-8'},signal:AbortSignal.timeout(120000)})}
+  catch(e){if(n<6){await sleep(2000*2**n);return ms(p,n+1)}throw new Error('МойСклад недоступен: '+String(e.message||e).slice(0,100))}
+  if(r.status==429){await sleep(3500);return ms(p,n)}
+  if([500,502,503,504].includes(r.status)&&n<6){await r.text().catch(()=>0);await sleep(2000*2**n);return ms(p,n+1)}
+  if(!r.ok){const t=(await r.text()).replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();throw new Error('МойСклад '+r.status+': '+t.slice(0,200))}
+  return r.json();
+}
+async function all(p){let off=0;const rows=[];for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit=1000&offset='+off);rows.push(...j.rows);off+=1000;if(off>=j.meta.size)break;await sleep(200)}return rows}
+let busy=false,prog='',sbusy=false;
+const KINDS=[['demand','demand'],['retaildemand','retail'],['salesreturn','return'],['retailsalesreturn','return']];
+async function pages(p,step,cb){let off=0;for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit='+step+'&offset='+off);const rows=j.rows||[];if(rows.length)cb(rows);off+=step;if(!rows.length||off>=(j.meta?.size||0))break;await sleep(120)}}
+const mskTime=(back=0)=>new Date(Date.now()+3*36e5-back).toISOString().slice(0,19).replace('T',' ');
+const idOf=m=>String(m?.meta?.href||m?.href||'').split('?')[0].split('/').pop();
+
+/* валюты: bpu[iso] = сколько единиц валюты учёта в 1 единице валюты iso */
+let FX={base:'RUB',bpu:{RUB:1},ids:{}};FX=get('fx',FX);
+async function loadFx(){
+  const cur=await all('/entity/currency'),fx={base:'',bpu:{},ids:{}};
+  const NUM={'840':'USD','643':'RUB','784':'AED','978':'EUR','156':'CNY','398':'KZT','344':'HKD','949':'TRY'};
+  for(const c of cur){const iso=c.isoCode||NUM[String(c.code)]||c.code||c.name;fx.ids[c.id]=iso;if(c.default)fx.base=iso}
+  if(!fx.base)fx.base=Object.values(fx.ids).includes('USD')?'USD':'RUB';
+  for(const c of cur){const iso=fx.ids[c.id];if(iso==fx.base){fx.bpu[iso]=1;continue}
+    const rate=+c.rate||0,mult=+c.multiplicity||1;if(rate>0)fx.bpu[iso]=c.indirect?mult/rate:rate/mult}
+  FX=fx;put('fx',fx);
+}
+const perUsd=()=>{const u=FX.bpu.USD;if(!u)return {};const o={};for(const [k,v] of Object.entries(FX.bpu))if(v>0)o[k]=u/v;return o};
+const manualRates=()=>get('rates',{RUB:0,AED:3.6725});
+const RAPIRA=E.RAPIRA_URL||'https://api.rapira.net/open/market/rates';
+let RAP=null;const rap=()=>RAP||(RAP=get('rapira',{v:0,t:0,err:''}));
+async function rapiraSync(){const o=rap();try{const r=await fetch(RAPIRA,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(15000)});if(!r.ok)throw new Error('Рапира '+r.status);const j=await r.json();const x=(j.data||j||[]).find?.(d=>d.symbol=='USDT/RUB');const v=+(x&&(x.close||x.askPrice));if(!(v>0))throw new Error('нет пары USDT/RUB');RAP={v,ask:+x.askPrice||0,bid:+x.bidPrice||0,t:Date.now(),err:''};put('rapira',RAP)}catch(e){RAP={...o,err:String(e.message||e).slice(0,120)}}}
+const rubAuto=()=>{const s=get('rub_src',{auto:1,mk:0.3});return {auto:s.auto!==0,mk:Number.isFinite(+s.mk)?+s.mk:0.3}};
+const rapRub=()=>{const o=rap(),s=rubAuto();return o.v>0&&Date.now()-o.t<36*36e5?Math.round(o.v*(1+s.mk/100)*10000)/10000:0};
+function effRate(cur){if(cur=='USD')return 1;if(cur=='RUB'&&rubAuto().auto){const v=rapRub();if(v>0)return v}const m=+manualRates()[cur];if(m>0)return m;const f=perUsd()[cur];return f>0?f:0}
+const needRate=cur=>{const r=effRate(cur);if(!r)throw new Bad('Курс '+cur+' к доллару не задан. Укажите его в разделе «Баланс → Курсы»');return r};
+const baseToUsd=()=>FX.base=='USD'?1:(FX.bpu.USD>0?1/FX.bpu.USD:(effRate(FX.base)>0?1/effRate(FX.base):0));
+function docUsd(r){
+  const iso=r.rate?.currency?FX.ids[idOf(r.rate.currency)]||FX.base:FX.base;
+  if(iso=='USD')return {iso,f:1};
+  const bd=iso==FX.base?1:(+r.rate?.value>0?+r.rate.value:FX.bpu[iso]),bu=FX.bpu.USD;
+  return {iso,f:bd>0&&bu>0?bd/bu:null};
+}
+function storeDocs(kind,rows,run){
+  tx(()=>{for(const r of rows){
+    const {iso,f}=docUsd(r),sum=(r.sum||0)/100;
+    db.prepare('DELETE FROM ms_items WHERE doc=?').run(r.id);
+    db.prepare('INSERT OR REPLACE INTO ms_docs(id,kind,name,moment,sum,cur,usd,agent,owner,store,applicable,run,cash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,kind,r.name||'',r.moment||'',sum,iso,f==null?null:r2(sum*f),r.agent?.name||'',r.owner?.name||'',r.store?.name||'',r.applicable===false?0:1,run,kind=='retail'&&typeof r.cashSum=='number'?r2(r.cashSum/100):null);
+    for(const p of r.positions?.rows||[]){const a=p.assortment||{},q=p.quantity||0,pr=(p.price||0)/100,line=q*pr*(1-(p.discount||0)/100);
+      db.prepare('INSERT INTO ms_items(doc,name,code,qty,price,sum,usd) VALUES(?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,r2(line),f==null?null:r2(line*f))}
+  }});
+}
+async function syncDocs(st){
+  const full=!get('ms_full',0)||Date.now()-get('ms_full',0)>864e5,since=get('ms_since',null),started=mskTime(2*36e5),run=Date.now();
+  let n=0;const warn=[];
+  for(const [ent,kind] of KINDS){
+    try{
+      const flt=!full&&since?'&filter='+encodeURIComponent('updated>='+since):'';
+      await pages('/entity/'+ent+'?order=moment,desc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+flt,50,rows=>{storeDocs(kind,rows,run);n+=rows.length;prog='Загружено документов: '+n});
+      if(full)tx(()=>{db.prepare('DELETE FROM ms_items WHERE doc IN (SELECT id FROM ms_docs WHERE kind=? AND run!=?)').run(kind,run);db.prepare('DELETE FROM ms_docs WHERE kind=? AND run!=?').run(kind,run)});
+    }catch(e){if(ent=='demand')throw e;warn.push(ent+': '+String(e.message||e).slice(0,120))}
+  }
+  put('ms_since',started);if(full)put('ms_full',Date.now());
+  put('mssales',db.prepare("SELECT name n,substr(moment,1,10) d,agent cl,COALESCE(usd,0) sum FROM ms_docs WHERE kind IN ('demand','retail') AND applicable=1 AND substr(moment,1,10)>=? ORDER BY moment DESC").all(mskTime(90*864e5).slice(0,10)).map(x=>({...x})));
+  st.docs=db.prepare('SELECT COUNT(*) n FROM ms_docs').get().n;st.nousd=db.prepare('SELECT COUNT(*) n FROM ms_docs WHERE usd IS NULL AND applicable=1').get().n;st.full=full;if(warn.length)st.warn=warn.join('; ');
+}
+async function syncCps(st){
+  let added=0;
+  await pages('/entity/counterparty?order=name',1000,rows=>tx(()=>{for(const r of rows){
+    const name=str(r.name,120);if(!name)continue;
+    const tags=(r.tags||[]).join(' ').toLowerCase(),type=/поставщик|supplier/.test(tags)?'supplier':'client',phone=str(r.phone,40);
+    const ex=db.prepare('SELECT id,ms_id FROM cps WHERE ms_id=?').get(r.id)||db.prepare('SELECT id,ms_id FROM cps WHERE ms_id IS NULL AND lower(name)=lower(?)').get(name);
+    if(ex)db.prepare("UPDATE cps SET ms_id=?,name=?,phone=CASE WHEN ?!='' THEN ? ELSE phone END WHERE id=?").run(r.id,ex.ms_id?name:db.prepare('SELECT name FROM cps WHERE id=?').get(ex.id).name,phone,phone,ex.id);
+    else{db.prepare('INSERT INTO cps(name,type,phone,note,created,ms_id) VALUES(?,?,?,?,?,?)').run(name,type,phone,str(r.description,500),Date.now(),r.id);added++}
+  }}));
+  st.cps=db.prepare('SELECT COUNT(*) n FROM cps WHERE ms_id IS NOT NULL').get().n;st.cps_new=added;
+}
+const hid=m=>String(m?.href||'').split('?')[0].split('/').pop()||'';
+async function syncSup(st){
+  const run=Date.now();
+  await pages('/entity/supply?order=moment,desc&expand='+encodeURIComponent('agent,store,positions.assortment'),100,rows=>tx(()=>{for(const r of rows){
+    const {iso,f}=docUsd(r),sum=(r.sum||0)/100;
+    db.prepare('DELETE FROM ms_sup_items WHERE doc=?').run(r.id);
+    db.prepare('INSERT OR REPLACE INTO ms_sup(id,name,moment,agent,store,po_id,po_name,sum,cur,usd,applicable,run) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,r.name||'',r.moment||'',r.agent?.name||'',r.store?.name||'',hid(r.purchaseOrder?.meta),'',sum,iso,f==null?null:r2(sum*f),r.applicable===false?0:1,run);
+    for(const p of r.positions?.rows||[]){const a=p.assortment||{},pr=(p.price||0)/100;
+      db.prepare('INSERT INTO ms_sup_items(doc,aid,name,code,qty,price,usd) VALUES(?,?,?,?,?,?,?)').run(r.id,hid(a.meta)||a.code||a.name||'',a.name||'(без названия)',a.code||a.article||'',p.quantity||0,pr,f==null?null:r2(pr*f))}
+  }}));
+  tx(()=>{db.prepare('DELETE FROM ms_sup_items WHERE doc IN (SELECT id FROM ms_sup WHERE run!=?)').run(run);db.prepare('DELETE FROM ms_sup WHERE run!=?').run(run);
+    db.prepare('UPDATE ms_sup SET po_name=COALESCE((SELECT name FROM ms_po WHERE ms_po.id=ms_sup.po_id),\'\')').run()});
+  st.sup=db.prepare('SELECT COUNT(*) n FROM ms_sup').get().n;
+}
+function poRecalc(){
+  /* ожидаем = заказано − принято (по приёмкам, привязанным к заказу, или по полю позиции) */
+  tx(()=>{
+    const got=new Map();
+    for(const r of db.prepare('SELECT s.po_id,i.aid,i.name,SUM(i.qty) q FROM ms_sup s JOIN ms_sup_items i ON i.doc=s.id WHERE s.applicable=1 AND s.po_id!=\'\' GROUP BY s.po_id,i.aid,i.name').all()){got.set(r.po_id+'|'+r.aid,(got.get(r.po_id+'|'+r.aid)||0)+r.q)}
+    for(const it of db.prepare('SELECT i.id,i.doc,i.aid,i.qty,i.wait FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE COALESCE(p.edited,0)=0').all()){
+      const rc=got.get(it.doc+'|'+it.aid)||0,w=Math.max(0,r2(it.qty-rc));
+      if(rc>0)db.prepare('UPDATE ms_po_items SET wait=MIN(wait,?) WHERE id=?').run(w,it.id)}
+  });
+}
+async function syncPO(st){
+  const run=Date.now(),full=!get('po_full',0)||Date.now()-get('po_full',0)>864e5,since=get('po_since',null),started=mskTime(2*36e5);let n=0;
+  const flt=!full&&since?'&filter='+encodeURIComponent('updated>='+since):'';
+  await pages('/entity/purchaseorder?order=moment,desc'+flt+'&expand='+encodeURIComponent('agent,state,positions.assortment'),100,rows=>tx(()=>{for(const r of rows){
+    if(db.prepare('SELECT edited FROM ms_po WHERE id=?').get(r.id)?.edited){db.prepare('UPDATE ms_po SET run=? WHERE id=?').run(run,r.id);n++;continue}
+    const {iso,f}=docUsd(r),sum=(r.sum||0)/100;
+    db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(r.id);
+    db.prepare('INSERT OR REPLACE INTO ms_po(id,name,moment,eta,agent,state,stype,sum,cur,usd,applicable,run) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,r.name||'',r.moment||'',(r.deliveryPlannedMoment||'').slice(0,10),r.agent?.name||'',r.state?.name||'',r.state?.stateType||'',sum,iso,f==null?null:r2(sum*f),r.applicable===false?0:1,run);
+    for(const p of r.positions?.rows||[]){const a=p.assortment||{},q=p.quantity||0,pr=(p.price||0)/100;
+      const got=Math.max(+p.received||0,+p.shipped||0),wait=Math.max(0,r2(q-got));
+      db.prepare('INSERT INTO ms_po_items(doc,name,code,qty,price,wait,usd,aid) VALUES(?,?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,wait,f==null?null:r2(pr*f),hid(a.meta)||a.code||a.name||'')}
+    n++}}));
+  if(full)tx(()=>{db.prepare('DELETE FROM ms_po_items WHERE doc IN (SELECT id FROM ms_po WHERE run!=? AND COALESCE(edited,0)=0)').run(run);db.prepare('DELETE FROM ms_po WHERE run!=? AND COALESCE(edited,0)=0').run(run)});
+  put('po_since',started);if(full)put('po_full',Date.now());
+  st.po=db.prepare('SELECT COUNT(*) n FROM ms_po').get().n;
+  try{await syncSup(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'приёмки: '+String(e.message||e).slice(0,100)}
+  poRecalc();
+}
+async function sync(){
+  if(busy)return;busy=true;prog='Запуск…';const st={t:Date.now(),ok:false,err:''};
   try{
-    if(u=='/'){s.writeHead(200,{'content-type':'text/html;charset=utf-8','cache-control':'no-store'});return s.end(html)}
-    if(u=='/api/login'&&q.method=='POST'){
-      const ip=q.headers['x-forwarded-for']||q.socket.remoteAddress,n=tries[ip]=(tries[ip]||0)+1;
-      setTimeout(()=>{tries[ip]=Math.max(0,(tries[ip]||1)-1)},6e5);
-      if(n>10)return j(429,{err:'Слишком много попыток, подождите 10 минут'});
-      const {password=''}=await body();
-      if(!crypto.timingSafeEqual(h(password),h(PASS)))return j(401,{err:'Неверный пароль'});
-      const sec=q.headers['x-forwarded-proto']=='https'?'; Secure':'';
-      s.setHeader('set-cookie','sm='+mk()+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+sec);
-      return j(200,{ok:1});
+    if(!TOKEN)throw new Error('Токен МойСклад не задан в файле .env');
+    prog='Валюты…';await loadFx();
+    prog='Остатки…';
+    const stock=await all('/report/stock/all');
+    {const bu=baseToUsd(),tdy=today();
+      const seen=new Map(db.prepare('SELECT name,since FROM stock_seen').all().map(x=>[x.name,x.since])),have=new Set();
+      tx(()=>{for(const r of stock){if((r.stock||0)>0){have.add(r.name);if(!seen.has(r.name)){db.prepare('INSERT OR IGNORE INTO stock_seen(name,since) VALUES(?,?)').run(r.name,tdy);seen.set(r.name,tdy)}}}
+        for(const k of [...seen.keys()])if(!have.has(k)){db.prepare('DELETE FROM stock_seen WHERE name=?').run(k);seen.delete(k)}});
+      put('stock',stock.map(r=>({n:r.name,c:r.code||r.article||'',q:r.stock||0,res:r.reserve||0,tr:r.inTransit||0,cost:bu?r2((r.price||0)/100*bu):null,p:bu?r2((r.salePrice||0)/100*bu):null,days:r.stockDays!=null?Math.round(r.stockDays):((r.stock||0)>0?diffDays(seen.get(r.name)||tdy,tdy):0),dsrc:r.stockDays!=null?'ms':'seen'})));
+      if(!bu)st.warn=(st.warn?st.warn+'; ':'')+'Не определён курс валюты учёта МойСклад к доллару: себестоимость не пересчитана'}
+    prog='Контрагенты…';
+    try{await syncCps(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'контрагенты: '+String(e.message||e).slice(0,100)}
+    prog='Заказы поставщикам…';
+    try{await syncPO(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'заказы поставщикам: '+String(e.message||e).slice(0,100)}
+    await syncDocs(st);
+    st.ok=true;
+  }catch(e){st.err=String(e.message||e);console.error(st.err)}
+  st.t=Date.now();put('status',st);busy=false;prog='';
+  await syncSheets();
+}
+
+/* ---------- Google Таблица (xlsx без зависимостей) ---------- */
+const xdec=s=>String(s).replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&#(\d+);/g,(_,n)=>String.fromCodePoint(+n)).replace(/&#x([0-9a-f]+);/gi,(_,n)=>String.fromCodePoint(parseInt(n,16))).replace(/&amp;/g,'&');
+const xattrs=t=>{const o={};for(const m of t.matchAll(/([\w:.-]+)="([^"]*)"/g))o[m[1]]=xdec(m[2]);return o};
+function unzip(buf){
+  let e=buf.length-22;while(e>=0&&buf.readUInt32LE(e)!==0x06054b50)e--;
+  if(e<0)throw new Bad('Это не файл xlsx. Скачайте таблицу как «Microsoft Excel (.xlsx)»');
+  const n=buf.readUInt16LE(e+10);let p=buf.readUInt32LE(e+16);const files=new Map();
+  for(let i=0;i<n;i++){
+    if(buf.readUInt32LE(p)!==0x02014b50)break;
+    const method=buf.readUInt16LE(p+10),cs=buf.readUInt32LE(p+20),nl=buf.readUInt16LE(p+28),el=buf.readUInt16LE(p+30),cl=buf.readUInt16LE(p+32),lo=buf.readUInt32LE(p+42);
+    const name=buf.toString('utf8',p+46,p+46+nl);p+=46+nl+el+cl;
+    const ds=lo+30+buf.readUInt16LE(lo+26)+buf.readUInt16LE(lo+28);
+    files.set(name,()=>{const raw=buf.subarray(ds,ds+cs);return method===0?raw:zlib.inflateRawSync(raw,{maxOutputLength:80e6})});
+  }
+  return files;
+}
+const colIdx=s=>{let n=0;for(const ch of s)n=n*26+ch.charCodeAt(0)-64;return n-1};
+function readXlsx(buf){
+  const z=unzip(buf),rd=n=>z.has(n)?z.get(n)().toString('utf8'):'';
+  const wb=rd('xl/workbook.xml');if(!wb)throw new Bad('Это не файл xlsx');
+  const rels={};for(const m of rd('xl/_rels/workbook.xml.rels').matchAll(/<Relationship\b[^>]*>/g)){const a=xattrs(m[0]);rels[a.Id]=a.Target}
+  const ss=[...rd('xl/sharedStrings.xml').matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map(m=>xdec([...m[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g,'').matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(x=>x[1]).join('')));
+  const sheets=[];
+  for(const m of wb.matchAll(/<sheet\b[^>]*>/g)){
+    const a=xattrs(m[0]);let t=rels[a['r:id']]||'';t=t.startsWith('/')?t.slice(1):'xl/'+t;
+    const xml=rd(t),rows=new Map();
+    for(const rm of xml.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/g)){
+      const rn=+xattrs(rm[1]).r,cells={};
+      for(const cm of rm[2].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)){
+        const ca=xattrs(cm[1]),body=cm[2]||'',ci=colIdx((ca.r||'').replace(/\d+/g,''));if(ci>11||ci<0)continue;
+        let v;const vm=body.match(/<v>([\s\S]*?)<\/v>/);
+        if(ca.t=='s')v=vm?ss[+vm[1]]:undefined;
+        else if(ca.t=='inlineStr')v=xdec([...body.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(x=>x[1]).join(''));
+        else if(ca.t=='str')v=vm?xdec(vm[1]):undefined;
+        else if(ca.t=='b'||ca.t=='e')v=undefined;
+        else v=vm&&vm[1]!==''?Number(vm[1]):undefined;
+        if(v!==undefined&&v!=='')cells[ci]=v;
+      }
+      if(Object.keys(cells).length)rows.set(rn,cells);
     }
-    if(u=='/api/logout'){s.setHeader('set-cookie','sm=; Path=/; Max-Age=0');return j(200,{ok:1})}
-    if(!authed(q.headers.cookie))return j(401,{err:'auth'});
-    if(u=='/api/data')return j(200,{stock:get('stock',[]),sales:get('sales',[]),status:get('status',null),every:+SYNC_MIN});
-    if(u=='/api/sync'&&q.method=='POST'){await sync();return j(200,get('status',{}))}
+    sheets.push({name:a.name||'',rows});
+  }
+  return sheets;
+}
+const numv=v=>{if(typeof v=='number')return Number.isFinite(v)?v:null;if(typeof v!='string')return null;const s=v.replace(/[\s\u00a0]/g,'').replace(',','.');if(!/^-?\d+(\.\d+)?$/.test(s))return null;return +s};
+const txt=v=>v==null?'':String(v).replace(/\s+/g,' ').trim();
+function parseDay(rows){
+  const items=[],exp=[];let sec='',total=null;
+  for(const rn of [...rows.keys()].sort((a,b)=>a-b)){
+    if(rn<5)continue;const c=rows.get(rn);
+    const en=txt(c[6]),eu=numv(c[8]);if(en&&eu!==null)exp.push({name:en,local:txt(c[7]),usd:eu});
+    const B=txt(c[1]),name=txt(c[2]),usd=numv(c[4]);
+    if(B)sec=B;
+    if(/^итог/i.test(name)){total=usd;continue}
+    if(usd!==null)items.push({sec:sec||'Прочее',name:name||'(без названия)',local:txt(c[3]),usd});
+  }
+  return {items,exp,total};
+}
+function storeWorkbook(buf,src){
+  const days=[];
+  for(const s of readXlsx(buf)){
+    const m=txt(s.name).match(/^(\d{2})\.(\d{2})\.(\d{4})$/);if(!m)continue;
+    const day=m[3]+'-'+m[2]+'-'+m[1];if(db.prepare("SELECT 1 FROM gs_days WHERE day=? AND src='app'").get(day))continue;const p=parseDay(s.rows);
+    if(!p.items.length&&p.total===null)continue;
+    days.push([day,p]);
+  }
+  tx(()=>{for(const [day,p] of days){
+    db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);
+    db.prepare('INSERT OR REPLACE INTO gs_days(day,total,src,t) VALUES(?,?,?,?)').run(day,p.total===null?r2(p.items.reduce((a,x)=>a+x.usd,0)):p.total,src,Date.now());
+    p.items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
+    p.exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd));
+  }});
+  return days.length;
+}
+const sheetId=s=>{const m=String(s).match(/\/d\/([A-Za-z0-9_-]{20,})/)||String(s).trim().match(/^([A-Za-z0-9_-]{25,})$/);return m?m[1]:null};
+async function syncSheets(manual){
+  const ids=get('sheets',[]);if(sbusy)return;
+  if(!ids.length){if(manual)put('sheet_status',{t:Date.now(),ok:false,err:'Ссылка на таблицу не сохранена. Вставьте её и нажмите «Сохранить и загрузить»',days:0});return}
+  sbusy=true;const st={t:Date.now(),ok:true,err:'',days:0};
+  for(const id of ids){
+    try{
+      const r=await fetch('https://docs.google.com/spreadsheets/d/'+id+'/export?format=xlsx',{signal:AbortSignal.timeout(90000),redirect:'follow'}).catch(()=>{throw new Error('Нет связи с Google Таблицами с сервера')});
+      const buf=Buffer.from(await r.arrayBuffer());
+      if(!r.ok||buf.subarray(0,2).toString()!='PK')throw new Error('Таблица недоступна. Откройте доступ «Все, у кого есть ссылка — Читатель» или загрузите файл вручную');
+      if(buf.length>40e6)throw new Error('Файл таблицы слишком большой');
+      st.days+=storeWorkbook(buf,id);
+    }catch(e){st.ok=false;st.err+=(st.err?' | ':'')+id.slice(0,8)+'…: '+String(e.message||e).slice(0,160)}
+  }
+  put('sheet_status',st);sbusy=false;
+}
+
+
+/* ---------- ежедневный баланс внутри софта ---------- */
+const msRevenue=day=>{const r=db.prepare("SELECT kind,SUM(usd) s FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)=? GROUP BY kind").all(day);let v=0,n=0;for(const x of r){if(x.kind=='return')v-=x.s||0;else v+=x.s||0;n++}return n?r2(v):null};
+const stockValue=()=>{let v=0;for(const x of get('stock',[]))if(x.cost!=null)v+=x.q*x.cost;return r2(v)};
+const transitValue=()=>r2(poList(true).filter(p=>!poDead(p)).reduce((a,p)=>a+p.left,0));
+function dayIssues(dayList){
+  const out={},meta={};db.prepare('SELECT day,total,src,profit,adj FROM gs_days').all().forEach(r=>meta[r.day]=r);
+  const sums={};db.prepare('SELECT day,COALESCE(SUM(usd),0) s FROM gs_items GROUP BY day').all().forEach(r=>sums[r.day]=r2(r.s));
+  const exps={};db.prepare('SELECT day,COALESCE(SUM(usd),0) s FROM gs_exp GROUP BY day').all().forEach(r=>exps[r.day]=r2(r.s));
+  const sorted=[...dayList].sort();const tdy=today();
+  sorted.forEach((day,i)=>{
+    const L=out[day]=[],m=meta[day],prev=i?sorted[i-1]:null,pm=prev?meta[prev]:null;
+    const add=(lvl,code,text)=>L.push({lvl,code,text});
+    if(day>tdy)add('err','future','Дата в будущем');
+    if(Math.abs(m.total-(sums[day]||0))>1&&sums[day])add('err','sum','Итог '+fu(m.total)+' не равен сумме позиций '+fu(sums[day])+' (разница '+fu(m.total-sums[day])+')');
+    if(prev){
+      const gap=diffDays(prev,day);if(gap>1)add('warn','gap','Нет записей за '+(gap-1)+' дн. перед этим днём (последний раз '+prev.split('-').reverse().join('.')+')');
+      const delta=r2(m.total-pm.total),ex=exps[day]||0;
+      if(m.src=='app'||m.profit!=null){
+        if(m.profit==null)add('warn','noprofit','Не указана прибыль за день, баланс не с чем сверить');
+        else{const exp=r2(m.profit-ex+(m.adj||0)),diff=r2(delta-exp),tol=Math.max(300,Math.abs(m.profit)*0.5),tol2=Math.max(100,Math.abs(m.profit)*0.2);
+          if(Math.abs(diff)>tol)add('err','jump','Баланс изменился на '+fu(delta,1)+', а по прибыли '+fu(m.profit)+' минус расходы '+fu(ex)+(m.adj?' и прочее '+fu(m.adj,1):'')+' должен был на '+fu(exp,1)+'. Расхождение '+fu(diff,1)+'. Проверьте позиции, расходы или добавьте выводы/вложения в «Прочее»');
+          else if(Math.abs(diff)>tol2)add('warn','jump','Небольшое расхождение '+fu(diff,1)+' между изменением баланса ('+fu(delta,1)+') и прибылью минус расходы ('+fu(exp,1)+')')}
+      }else if(Math.abs(delta)>3000&&!(exps[day]>0))add('warn','jumpnoexp','Баланс изменился на '+fu(delta,1)+', расходы за день не указаны');
+      if(!(ex>0)&&(m.src=='app'||Math.abs(delta)>0))add('warn','noexp','Расходы за день не указаны');
+    }
+    const its=db.prepare('SELECT sec,name,usd FROM gs_items WHERE day=?').all(day),seen=new Set();
+    for(const x of its){const k=x.sec+'|'+x.name.toLowerCase();if(seen.has(k)&&x.name!='(без названия)')add('warn','dup','Позиция «'+x.name+'» повторяется в разделе «'+x.sec+'»');seen.add(k);
+      if(/касс|налич|cash/i.test(x.sec+' '+x.name)&&x.usd<0)add('err','negcash','Отрицательный остаток в «'+x.name+'»: '+fu(x.usd,1))}
+    if(prev){const pi=db.prepare('SELECT sec,name,usd FROM gs_items WHERE day=?').all(prev),pa=new Map();pi.forEach(x=>pa.set(x.sec+'|'+x.name,(pa.get(x.sec+'|'+x.name)||0)+x.usd));
+      const big=its.filter(x=>pa.has(x.sec+'|'+x.name)).map(x=>({n:x.name,d:x.usd-pa.get(x.sec+'|'+x.name)})).filter(x=>Math.abs(x.d)>=5000).sort((a,b)=>Math.abs(b.d)-Math.abs(a.d))[0];
+      if(big&&m.profit!=null&&Math.abs(big.d)>Math.max(3000,Math.abs(m.profit)*3))add('warn','item','Позиция «'+big.n+'» изменилась на '+fu(big.d,1)+', это сильно больше дневной прибыли')}
+    if(m.profit!=null){const rv=msRevenue(day);if(rv!=null&&m.profit>rv+1&&rv>0)add('warn','profrev','Прибыль '+fu(m.profit)+' больше выручки '+fu(rv)+' по МойСклад за этот день')}
+    if(day==sorted[sorted.length-1]){const gv=stockValue();const g=its.filter(x=>/товар|склад|goods|stock/i.test(x.sec+' '+x.name)&&x.usd>0).reduce((a,x)=>a+x.usd,0);
+      if(gv>0&&g>0&&Math.abs(g-gv)/gv>0.1)add('warn','stock','Товар в балансе '+fu(g)+', а остатки МойСклад по себестоимости '+fu(gv)+' (разница '+fu(g-gv,1)+')')}
+  });
+  return out;
+}
+const fu=(v,sign)=>(sign&&v>0?'+':v<0?'−':'')+'$'+String(Math.round(Math.abs(v))).replace(/\B(?=(\d{3})+(?!\d))/g,' ');
+function dayDraft(q){
+  const day=DATE.test(q.get('day')||'')?q.get('day'):today();
+  const m=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);
+  const src=m?day:(db.prepare('SELECT MAX(day) d FROM gs_days WHERE day<?').get(day)||{}).d;
+  const unl=l=>{const x=String(l||'').match(/^(-?[\d.]+) (RUB|AED)$/);return x?{amt:+x[1],cur:x[2]}:null};
+  const items=src?db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(src).map(x=>{const u=unl(x.local);return {sec:x.sec,name:x.name,usd:x.usd,amt:u?u.amt:x.usd,cur:u?u.cur:'USD'}}):[];
+  const exp=m?db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>{const u=unl(x.local);return {name:x.name,usd:x.usd,amt:u?u.amt:x.usd,cur:u?u.cur:'USD'}}):[];
+  const recent=db.prepare('SELECT name,COUNT(*) c FROM gs_exp GROUP BY lower(name) ORDER BY c DESC LIMIT 12').all().map(x=>x.name);
+  return {day,exists:!!m,src:m?m.src:null,from:src||null,items:items.map(x=>({...x})),exp:exp.map(x=>({...x})),profit:m?m.profit:null,adj:m?m.adj||0:0,note:m?m.note||'':'',
+    hints:{revenue:msRevenue(day),stock:stockValue(),transit:transitValue(),rates:{RUB:effRate('RUB')||null,AED:effRate('AED')||null},expNames:recent}};
+}
+function saveDay(u,b){
+  if(u.role!='owner')throw new Bad('Только владелец ведёт баланс',403);
+  const day=b.day;if(!DATE.test(day))throw new Bad('Укажите дату');if(day>today())throw new Bad('Дата в будущем');
+  const conv=x=>{const amt=num(x.amt!==undefined?x.amt:x.usd);if(!Number.isFinite(amt))throw new Bad('Сумма указана неверно: «'+str(x.name,60)+'»');
+    const cur=CUR.includes(x.cur)?x.cur:'USD';const usd=cur=='USD'?amt:amt/needRate(cur);return {usd:r2(usd),local:cur=='USD'?'':r2(amt)+' '+cur}};
+  const items=(Array.isArray(b.items)?b.items:[]).slice(0,300).map(x=>({sec:str(x.sec,60)||'Прочее',name:str(x.name,120),...conv(x)})).filter(x=>x.name);
+  const exp=(Array.isArray(b.exp)?b.exp:[]).slice(0,200).map(x=>({name:str(x.name,120),...conv(x)})).filter(x=>x.name&&x.usd!==0);
+  if(!items.length)throw new Bad('Добавьте хотя бы одну позицию баланса');
+  let profit=b.profit===''||b.profit==null?null:num(b.profit);if(profit!==null&&!Number.isFinite(profit))throw new Bad('Прибыль указана неверно');
+  const adj=b.adj===''||b.adj==null?0:num(b.adj);if(!Number.isFinite(adj))throw new Bad('Поле «Прочее» указано неверно');
+  const total=r2(items.reduce((a,x)=>a+x.usd,0));
+  tx(()=>{db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);
+    db.prepare("INSERT OR REPLACE INTO gs_days(day,total,src,t,profit,adj,note) VALUES(?,?,'app',?,?,?,?)").run(day,total,Date.now(),profit,adj,str(b.note,500));
+    items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
+    exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd))});
+  const iss=dayIssues(db.prepare('SELECT day FROM gs_days ORDER BY day').all().map(x=>x.day))[day]||[];
+  return {ok:1,total,issues:iss};
+}
+function delDay(u,b){if(u.role!='owner')throw new Bad('Нет прав',403);const day=b.day;if(!DATE.test(day))throw new Bad('Дата?');
+  tx(()=>{db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);db.prepare('DELETE FROM gs_days WHERE day=?').run(day)});return {ok:1}}
+
+/* ---------- баланс из таблицы ---------- */
+function balance(q){
+  const days=db.prepare('SELECT day,total FROM gs_days ORDER BY day').all().map(x=>({...x}));
+  if(!days.length)return {days:[]};
+  const secRows=db.prepare('SELECT day,sec,SUM(usd) s FROM gs_items GROUP BY day,sec').all();
+  const order=[];db.prepare('SELECT sec FROM gs_items ORDER BY id').all().forEach(x=>{if(!order.includes(x.sec))order.push(x.sec)});
+  const bySec={};secRows.forEach(r=>(bySec[r.day]||(bySec[r.day]={}))[r.sec]=r2(r.s));
+  const exps={};db.prepare('SELECT day,SUM(usd) s FROM gs_exp GROUP BY day').all().forEach(r=>exps[r.day]=r2(r.s));
+  const series=days.map(d=>({d:d.day,t:r2(d.total),exp:exps[d.day]||0,sec:bySec[d.day]||{}}));
+  let day=String(q.get('day')||'');if(!days.some(x=>x.day==day))day=days[days.length-1].day;
+  const idx=days.findIndex(x=>x.day==day),cur=series[idx],prev=idx>0?series[idx-1]:null;
+  const back=n=>{const t=addDays(day,-n);let b=null;for(const s of series)if(s.d<=t)b=s;return b};
+  const w=back(7),m=back(30),first=series[0];
+  const items=db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x}));
+  const pitems=prev?db.prepare('SELECT sec,name,usd FROM gs_items WHERE day=? ORDER BY id').all(prev.d):[];
+  const key=x=>x.sec+'\u0001'+x.name,agg=l=>{const m=new Map();l.forEach(x=>m.set(key(x),(m.get(key(x))||0)+x.usd));return m};
+  const A=agg(items),P=agg(pitems),ch=[];
+  for(const k of new Set([...A.keys(),...P.keys()])){const dlt=(A.get(k)||0)-(P.get(k)||0);if(Math.abs(dlt)>=1){const [s,n]=k.split('\u0001');ch.push({sec:s,n,d:r2(dlt),to:r2(A.get(k)||0)})}}
+  ch.sort((a,b)=>Math.abs(b.d)-Math.abs(a.d));
+  const sections=order.filter(s=>bySec[day]?.[s]!==undefined).map(s=>({n:s,usd:bySec[day][s],prev:prev?(bySec[prev.d]?.[s]||0):null,items:items.filter(x=>x.sec==s)}));
+  const assets=r2(items.filter(x=>x.usd>0).reduce((a,x)=>a+x.usd,0)),liab=r2(items.filter(x=>x.usd<0).reduce((a,x)=>a+x.usd,0));
+  const sumItems=r2(items.reduce((a,x)=>a+x.usd,0));
+  let from=String(q.get('from')||''),to=String(q.get('to')||'');if(!DATE.test(from))from=days[0].day;if(!DATE.test(to))to=days[days.length-1].day;
+  const byName=db.prepare('SELECT name n,SUM(usd) u,COUNT(*) c FROM gs_exp WHERE day>=? AND day<=? GROUP BY lower(name) ORDER BY u DESC LIMIT 25').all(from,to).map(x=>({...x,u:r2(x.u)}));
+  const expTotal=r2(db.prepare('SELECT COALESCE(SUM(usd),0) s FROM gs_exp WHERE day>=? AND day<=?').get(from,to).s);
+  const expList=db.prepare('SELECT day d,name n,local l,usd u FROM gs_exp WHERE day>=? AND day<=? ORDER BY day DESC,id DESC LIMIT 200').all(from,to).map(x=>({...x}));
+  const dd=(a,b)=>a&&b?{abs:r2(a.t-b.t),pct:b.t?r2((a.t-b.t)/Math.abs(b.t)*100):null,from:b.d}:null;
+  const iss=dayIssues(days.map(x=>x.day));
+  return {issues:iss[day]||[],bad:Object.fromEntries(Object.entries(iss).filter(([,v])=>v.length).map(([k,v])=>[k,[v.filter(x=>x.lvl=='err').length,v.filter(x=>x.lvl=='warn').length]])),srcOf:db.prepare('SELECT src,profit,adj,note FROM gs_days WHERE day=?').get(day),days:series.map(s=>({d:s.d,t:s.t,exp:s.exp})),day,total:cur.t,sumItems,diff:r2(cur.t-sumItems),d1:dd(cur,prev),d7:dd(cur,w),d30:dd(cur,m),dfirst:dd(cur,first),sections,assets,liab,changes:ch.slice(0,14),exp:{from,to,total:expTotal,byName,list:expList},first:days[0].day,last:days[days.length-1].day};
+}
+
+/* ---------- аналитика продаж МойСклад (в долларах) ---------- */
+const addDays=(d,n)=>new Date(Date.parse(d+'T00:00:00Z')+n*864e5).toISOString().slice(0,10);
+const diffDays=(a,b)=>Math.round((Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/864e5);
+const pcache=new Map();
+async function profitOf(from,to){
+  if(!TOKEN)return null;const k=from+to,c=pcache.get(k);if(c&&Date.now()-c.t<6e5)return c.v;
+  let v;try{
+    const rows=await all('/report/profit/byproduct?momentFrom='+encodeURIComponent(from+' 00:00:00')+'&momentTo='+encodeURIComponent(to+' 23:59:59'));
+    const bu=FX.bpu.USD||(FX.base=='USD'?1:0);if(!bu)throw new Error('Не определён курс доллара');
+    const g=f=>rows.reduce((a,r)=>a+(+r[f]||0),0)/100/bu;
+    const sell=g('sellSum')-g('returnSum'),cost=g('sellCostSum')-g('returnCostSum'),profit=rows.some(r=>r.profit!==undefined)?g('profit'):sell-cost;
+    v={profit:r2(profit),cost:r2(cost),margin:sell?r2(profit/sell*100):0}
+  }catch(e){v={err:String(e.message||e).slice(0,120)}}
+  pcache.set(k,{t:Date.now(),v});return v;
+}
+function period(q){
+  let from=q.get('from'),to=q.get('to');const t=today();
+  if(!DATE.test(from||''))from=t.slice(0,8)+'01';if(!DATE.test(to||''))to=t;
+  if(from>to)[from,to]=[to,from];
+  return {from,to};
+}
+async function analytics(q){
+  const {from,to}=period(q),W="d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=?",SG="(CASE WHEN d.kind='return' THEN -1 ELSE 1 END)";
+  const sums=(a,b)=>db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind!='return' THEN usd END),0) sales,COALESCE(SUM(CASE WHEN kind='return' THEN usd END),0) ret,COALESCE(SUM(kind!='return'),0) cnt,COALESCE(SUM(kind='return'),0) rc FROM ms_docs d WHERE ${W}`).get(a,b);
+  const cur=sums(from,to),len=diffDays(from,to)+1,pf=addDays(from,-len),pt=addDays(from,-1),prev=sums(pf,pt);
+  const net=x=>r2(x.sales-x.ret),qty=db.prepare(`SELECT COALESCE(SUM(i.qty*${SG}),0) q FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE ${W}`).get(from,to).q;
+  const month=len>92,bucket=month?'substr(d.moment,1,7)':'substr(d.moment,1,10)';
+  const series=db.prepare(`SELECT ${bucket} b,SUM(d.usd*${SG}) rev,COALESCE(SUM(d.kind!='return'),0) cnt FROM ms_docs d WHERE ${W} GROUP BY b ORDER BY b`).all(from,to).map(x=>({b:x.b,rev:r2(x.rev),cnt:x.cnt}));
+  const grp=(col,lim)=>db.prepare(`SELECT ${col} n,SUM(d.usd*${SG}) s,COALESCE(SUM(d.kind!='return'),0) c FROM ms_docs d WHERE ${W} GROUP BY n ORDER BY s DESC LIMIT ${lim}`).all(from,to).map(x=>({n:x.n||'—',s:r2(x.s),c:x.c}));
+  const top=db.prepare(`SELECT i.name n,MAX(i.code) c,SUM(i.qty*${SG}) q,SUM(i.usd*${SG}) s FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE ${W} GROUP BY i.name ORDER BY s DESC LIMIT 20`).all(from,to).map(x=>({n:x.n,c:x.c,q:x.q,s:r2(x.s)}));
+  const kinds=grp("(CASE d.kind WHEN 'demand' THEN 'Отгрузки (опт)' WHEN 'retail' THEN 'Розница' ELSE 'Возвраты' END)",5);
+  const curs=db.prepare(`SELECT d.cur n,COUNT(*) c,SUM(d.usd*${SG}) s FROM ms_docs d WHERE ${W} GROUP BY d.cur ORDER BY c DESC`).all(from,to).map(x=>({n:x.n,c:x.c,s:r2(x.s)}));
+  const total=db.prepare('SELECT COUNT(*) n,MIN(substr(moment,1,10)) a FROM ms_docs').get();
+  const nousd=db.prepare(`SELECT COUNT(*) n FROM ms_docs d WHERE d.usd IS NULL AND ${W}`).get(from,to).n;
+  return {from,to,month,total_docs:total.n,first:total.a,rev:net(cur),prev_rev:net(prev),cnt:cur.cnt,prev_cnt:prev.cnt,ret:r2(cur.ret),rc:cur.rc,avg:cur.cnt?r2(cur.sales/cur.cnt):0,qty,series,top,
+    emp:grp('d.owner',15),cli:grp('d.agent',15),stores:grp('d.store',10),kinds,curs,nousd,profit:await profitOf(from,to)};
+}
+function docsList(q){
+  const {from,to}=period(q),s=String(q.get('q')||'').slice(0,80),off=Math.max(0,+q.get('offset')||0);
+  const like='%'+s.replace(/[%_]/g,'')+'%';
+  const W="d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=?"+(s?" AND (d.name LIKE ? OR d.agent LIKE ? OR EXISTS(SELECT 1 FROM ms_items i WHERE i.doc=d.id AND i.name LIKE ?))":''),args=s?[from,to,like,like,like]:[from,to];
+  const total=db.prepare(`SELECT COUNT(*) n FROM ms_docs d WHERE ${W}`).get(...args).n;
+  const rows=db.prepare(`SELECT * FROM ms_docs d WHERE ${W} ORDER BY d.moment DESC LIMIT 50 OFFSET ${off}`).all(...args).map(x=>({...x}));
+  const it=group('ms_items','doc',rows.map(r=>r.id));rows.forEach(r=>r.items=it[r.id]||[]);
+  return {total,rows};
+}
+function exportCsv(q){
+  const {from,to}=period(q),cell=v=>{v=String(v??'');if(/^[=+\-@\t\r]/.test(v))v="'"+v;return /[",;\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+  const out=['Дата;Тип;Номер;Контрагент;Сотрудник;Склад;Товар;Артикул;Кол-во;Цена (валюта документа);Сумма (валюта документа);Валюта;Сумма USD'];
+  const T={demand:'Отгрузка',retail:'Розница',return:'Возврат'};
+  const rows=db.prepare("SELECT d.moment,d.kind,d.name dn,d.agent,d.owner,d.store,d.cur,i.name,i.code,i.qty,i.price,i.sum,i.usd FROM ms_docs d LEFT JOIN ms_items i ON i.doc=d.id WHERE d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=? ORDER BY d.moment,d.id,i.id").all(from,to);
+  for(const r of rows)out.push([r.moment.slice(0,16),T[r.kind],r.dn,r.agent,r.owner,r.store,r.name,r.code,r.qty,r.price,r.sum,r.cur,r.usd].map(cell).join(';'));
+  return '\ufeff'+out.join('\r\n');
+}
+
+/* ---------- чтение данных ---------- */
+const qs=a=>a.map(()=>'?').join(',');
+function group(table,fk,ids,extra=''){const m={};if(!ids.length)return m;db.prepare(`SELECT * FROM ${table} WHERE ${fk} IN (${qs(ids)}) ${extra} ORDER BY id`).all(...ids).forEach(r=>(m[r[fk]]||(m[r[fk]]=[])).push({...r}));return m}
+function paysOf(kind,ids){const m={};if(!ids.length)return m;db.prepare(`SELECT * FROM payments WHERE kind=? AND ref IN (${qs(ids)}) ORDER BY id`).all(kind,...ids).forEach(r=>(m[r.ref]||(m[r.ref]=[])).push({...r}));return m}
+const PAID=k=>`COALESCE((SELECT SUM(amount) FROM payments WHERE kind='${k}' AND ref=X.id),0)`;
+function salesFor(u){
+  const adm=isAdm(u);
+  const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id ${adm?'':'WHERE X.user_id=?'} ORDER BY X.date DESC,X.id DESC LIMIT 1000`).all(...(adm?[]:[u.id])).map(r=>({...r}));
+  const ids=rows.map(r=>r.id),it=group('sale_items','sale_id',ids),py=paysOf('sale',ids);
+  rows.forEach(r=>{r.items=it[r.id]||[];r.pays=py[r.id]||[]});return cmtAttach('sale',rows);
+}
+const poDead=r=>/^(Successful|Unsuccessful)$/.test(r.stype||'')||/отмен|закрыт|получен|выполнен|принят/i.test(r.state||'');
+function poList(adm){
+  const rows=db.prepare("SELECT * FROM ms_po WHERE applicable=1 ORDER BY (eta=''),eta,moment DESC").all().map(r=>({...r})).filter(r=>!poDead(r));
+  const it=group('ms_po_items','doc',rows.map(r=>r.id));
+  if(adm)cmtAttach('po',rows);
+  return rows.map(r=>{const items=(it[r.id]||[]).filter(i=>i.wait>0).map(i=>adm?i:{name:i.name,code:i.code,qty:i.qty,wait:i.wait});
+    return adm?{...r,items,left:r2((it[r.id]||[]).filter(i=>i.wait>0).reduce((a,i)=>a+i.wait*(i.usd||0),0))}:{id:r.id,name:r.name,eta:r.eta,agent:'',state:r.state,items}}).filter(r=>r.items.length);
+}
+function purchasesAll(){
+  const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('purchase')} paid FROM purchases X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id ORDER BY X.date DESC,X.id DESC LIMIT 1000`).all().map(r=>({...r}));
+  const ids=rows.map(r=>r.id),it=group('purchase_items','purchase_id',ids),py=paysOf('purchase',ids);
+  rows.forEach(r=>{r.items=it[r.id]||[];r.pays=py[r.id]||[]});return cmtAttach('pur',rows);
+}
+function debtRows(){
+  const out=[];
+  db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.cp_id,X.note,c.name cp_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id`).all()
+    .forEach(r=>{if(r.total-r.paid>0.009)out.push({dir:'owe_us',kind:'sale',ref:r.id,cp_id:r.cp_id,cp_name:r.cp_name,cur:r.cur,total:r.total,paid:r.paid,left:r2(r.total-r.paid),date:r.date,note:r.note||'Продажа №'+r.id})});
+  db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.cp_id,X.inv_no,c.name cp_name,${PAID('purchase')} paid FROM purchases X LEFT JOIN cps c ON c.id=X.cp_id`).all()
+    .forEach(r=>{if(r.total-r.paid>0.009)out.push({dir:'we_owe',kind:'purchase',ref:r.id,cp_id:r.cp_id,cp_name:r.cp_name,cur:r.cur,total:r.total,paid:r.paid,left:r2(r.total-r.paid),date:r.date,note:'Закупка'+(r.inv_no?' · инвойс '+r.inv_no:'')})});
+  db.prepare(`SELECT X.id,X.dir,X.date,X.cur,X.amount total,X.cp_id,X.note,c.name cp_name,${PAID('debt')} paid FROM debts X LEFT JOIN cps c ON c.id=X.cp_id`).all()
+    .forEach(r=>{if(r.total-r.paid>0.009)out.push({dir:r.dir,kind:'debt',ref:r.id,cp_id:r.cp_id,cp_name:r.cp_name,cur:r.cur,total:r.total,paid:r.paid,left:r2(r.total-r.paid),date:r.date,note:r.note||'Долг (вручную)'})});
+  return out;
+}
+/* ---------- лента продаж и заказов поставщикам ---------- */
+function salesFeed(u,q){
+  const adm=isAdm(u),from=DATE.test(q.get('from')||'')?q.get('from'):'2000-01-01',to=DATE.test(q.get('to')||'')?q.get('to'):'2999-12-31';
+  const s=String(q.get('q')||'').slice(0,80).replace(/[%_]/g,''),like='%'+s+'%',src=q.get('src')||'all',off=Math.max(0,+q.get('offset')||0);
+  const parts=[],args=[];
+  if(src!='app'){
+    parts.push("SELECT 'ms' src,d.id id,substr(d.moment,1,10) d,d.moment t FROM ms_docs d WHERE d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=?"+(adm?'':' AND lower(d.owner)=lower(?)')+(s?" AND (d.name LIKE ? OR d.agent LIKE ? OR EXISTS(SELECT 1 FROM ms_items i WHERE i.doc=d.id AND i.name LIKE ?))":''));
+    args.push(from,to);if(!adm)args.push(u.name);if(s)args.push(like,like,like);
+  }
+  if(src!='ms'){
+    parts.push("SELECT 'app' src,CAST(X.id AS TEXT) id,X.date d,datetime(X.created/1000,'unixepoch','+3 hours') t FROM sales X LEFT JOIN cps c ON c.id=X.cp_id WHERE X.date>=? AND X.date<=?"+(adm?'':' AND X.user_id=?')+(s?" AND (c.name LIKE ? OR X.note LIKE ? OR EXISTS(SELECT 1 FROM sale_items i WHERE i.sale_id=X.id AND i.name LIKE ?))":''));
+    args.push(from,to);if(!adm)args.push(u.id);if(s)args.push(like,like,like);
+  }
+  const U=parts.join(' UNION ALL ');
+  const total=db.prepare(`SELECT COUNT(*) n FROM (${U})`).get(...args).n;
+  const page=db.prepare(`SELECT * FROM (${U}) ORDER BY d DESC,t DESC LIMIT ${Math.min(400,Math.max(1,+q.get('n')||40))} OFFSET ${off}`).all(...args).map(x=>({...x}));
+  const msIds=page.filter(x=>x.src=='ms').map(x=>x.id),apIds=page.filter(x=>x.src=='app').map(x=>+x.id);
+  const msRows={},apRows={};
+  if(msIds.length){const rows=db.prepare(`SELECT * FROM ms_docs WHERE id IN (${qs(msIds)})`).all(...msIds),it=group('ms_items','doc',msIds);rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];if(!adm){delete o.cash}msRows[r.id]=o})}
+  if(apIds.length){const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id WHERE X.id IN (${qs(apIds)})`).all(...apIds),it=group('sale_items','sale_id',apIds),py=paysOf('sale',apIds);
+    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];apRows[r.id]=o})}
+  const out=page.map(x=>x.src=='ms'?{src:'ms',...msRows[x.id]}:{src:'app',...apRows[+x.id]}).filter(x=>x.id!=null);
+  cmtAttach('ms',out.filter(r=>r.src=='ms'));cmtAttach('sale',out.filter(r=>r.src=='app'));
+  return {total,rows:out};
+}
+function todayRep(u,q){
+  const adm=isAdm(u),day=DATE.test(q.get('day')||'')?q.get('day'):mskTime().slice(0,10);
+  const ms=db.prepare("SELECT kind,COUNT(*) n,COALESCE(SUM(usd),0) u FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)=?"+(adm?'':' AND lower(owner)=lower(?)')+" GROUP BY kind").all(...(adm?[day]:[day,u.name]));
+  let n=0,usd=0,ret=0,rc=0;for(const r of ms){if(r.kind=='return'){ret+=r.u;rc+=r.n}else{n+=r.n;usd+=r.u}}
+  const ap=db.prepare("SELECT cur,total FROM sales WHERE date=?"+(adm?'':' AND user_id=?')).all(...(adm?[day]:[day,u.id]));
+  let an=0,au=0;for(const r of ap){an++;au+=toUsd(r.cur,r.total||0)}
+  const last=db.prepare("SELECT MAX(moment) m FROM ms_docs WHERE applicable=1").get().m||'';
+  return {day,ms_n:n,ms_usd:r2(usd),ret_n:rc,ret_usd:r2(ret),app_n:an,app_usd:r2(au),n:n+an,usd:r2(usd+au-ret),last_doc:last};
+}
+function poFeed(u,q){
+  const adm=isAdm(u),s=String(q.get('q')||'').slice(0,80).replace(/[%_]/g,''),like='%'+s+'%',off=Math.max(0,+q.get('offset')||0),st=String(q.get('state')||'');
+  const from=DATE.test(q.get('from')||'')?q.get('from'):'2000-01-01',to=DATE.test(q.get('to')||'')?q.get('to'):'2999-12-31';
+  const W="applicable=1 AND substr(moment,1,10)>=? AND substr(moment,1,10)<=?"+(s?" AND (name LIKE ? OR agent LIKE ? OR EXISTS(SELECT 1 FROM ms_po_items i WHERE i.doc=ms_po.id AND i.name LIKE ?))":'')+(st?' AND state=?':''),args=[from,to];
+  if(s)args.push(like,like,like);if(st)args.push(st);
+  const total=db.prepare(`SELECT COUNT(*) n FROM ms_po WHERE ${W}`).get(...args).n;
+  const rows=db.prepare(`SELECT * FROM ms_po WHERE ${W} ORDER BY moment DESC LIMIT ${Math.min(400,Math.max(1,+q.get('n')||40))} OFFSET ${off}`).all(...args).map(x=>({...x}));
+  const it=group('ms_po_items','doc',rows.map(r=>r.id)),states=db.prepare("SELECT DISTINCT state FROM ms_po WHERE state!='' ORDER BY state").all().map(x=>x.state);
+  if(adm)cmtAttach('po',rows);
+  return {total,states,rows:rows.map(r=>{const items=(it[r.id]||[]).map(i=>adm?i:{name:i.name,code:i.code,qty:i.qty,wait:i.wait});
+    return adm?{...r,items}:{id:r.id,name:r.name,moment:r.moment,eta:r.eta,state:r.state,agent:'',items}})};
+}
+
+const POST_ST={'Заказан':'Regular','В пути':'Regular','Таможня':'Regular','Получен':'Successful','Отменён':'Unsuccessful'};
+function poOne(id){const r=db.prepare('SELECT * FROM ms_po WHERE id=?').get(String(id||''));if(!r)throw new Bad('Заказ не найден',404);return {...r,items:db.prepare('SELECT * FROM ms_po_items WHERE doc=? ORDER BY id').all(r.id).map(x=>({...x}))}}
+function poEdit(u,b){
+  if(!isAdm(u))throw new Bad('Нет прав',403);
+  let id=str(b.id,64);const old=id?db.prepare('SELECT * FROM ms_po WHERE id=?').get(id):null;if(id&&!old)throw new Bad('Заказ не найден',404);
+  const cur=CUR.includes(b.cur)?b.cur:'USD',rate=cur=='USD'?1:(+b.rate>0?+b.rate:needRate(cur));
+  const its=(Array.isArray(b.items)?b.items:[]).slice(0,500).map(i=>{const qty=num(i.qty),price=num(i.price);let wait=num(i.wait);if(!Number.isFinite(wait))wait=qty;return {name:str(i.name,200),code:str(i.code,60),qty,price,wait}}).filter(i=>i.name&&Number.isFinite(i.qty)&&i.qty>0&&Number.isFinite(i.price)&&i.price>=0).map(i=>({...i,wait:r2(Math.min(Math.max(i.wait,0),i.qty))}));
+  if(!its.length)throw new Bad('Добавьте хотя бы одну позицию');
+  const status=POST_ST[b.status]?b.status:'Заказан',sum=r2(its.reduce((a,i)=>a+i.qty*i.price,0));
+  const moment=(DATE.test(b.date)?b.date:(old?.moment||mskTime()).slice(0,10))+' '+((old?.moment||'').slice(11,19)||'12:00:00');
+  return tx(()=>{
+    if(!id){id='man-'+Date.now().toString(36)+Math.random().toString(36).slice(2,6)}
+    db.prepare('INSERT OR REPLACE INTO ms_po(id,name,moment,eta,agent,state,stype,sum,cur,usd,applicable,run,edited,note,rate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,str(b.name,60)||old?.name||'Заказ',moment,DATE.test(b.eta)?b.eta:'',str(b.agent,160),status,POST_ST[status],sum,cur,r2(sum/rate),1,old?.run||Date.now(),1,str(b.note,500),rate);
+    db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(id);
+    const ins=db.prepare('INSERT INTO ms_po_items(doc,name,code,qty,price,wait,usd,aid) VALUES(?,?,?,?,?,?,?,?)');
+    for(const i of its)ins.run(id,i.name,i.code,i.qty,i.price,i.wait,r2(i.price/rate),i.code||i.name);
+    return poOne(id);
+  });
+}
+function poRevert(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const id=str(b.id,64);const r=db.prepare('SELECT id FROM ms_po WHERE id=?').get(id);if(!r)throw new Bad('Заказ не найден',404);
+  tx(()=>{if(id.startsWith('man-')){db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(id);db.prepare('DELETE FROM ms_po WHERE id=?').run(id)}else{db.prepare('UPDATE ms_po SET edited=0 WHERE id=?').run(id);put('po_full',0)}});return {ok:1}}
+/* ---------- разбор PDF-инвойса ---------- */
+const pnum=t=>{t=String(t).replace(/[$€₽¥]|USD|RUB|AED|EUR|CNY|руб\.?|шт\.?|pcs/gi,'').replace(/[\s\u00a0']/g,'');if(!/^-?[\d.,]+$/.test(t)||!/\d/.test(t))return NaN;
+  const c=t.lastIndexOf(','),d=t.lastIndexOf('.');
+  if(c>-1&&d>-1)t=c>d?t.replace(/\./g,'').replace(',','.'):t.replace(/,/g,'');
+  else if(c>-1)t=/^-?\d{1,3}(,\d{3})+$/.test(t)?t.replace(/,/g,''):t.replace(',','.');
+  else if((t.match(/\./g)||[]).length>1)t=t.replace(/\.(?=.*\.)/g,'');
+  const v=+t;return Number.isFinite(v)?v:NaN};
+function parseInvoice(text){
+  const lines=text.split(/\r?\n/),items=[],skip=/(итого|всего|total|subtotal|sub-total|vat|ндс|tax|amount due|balance|freight|shipping|discount|скидк|к оплате|сумма прописью|grand)/i;
+  for(const raw of lines){const line=raw.replace(/\t/g,'  ');if(!line.trim()||skip.test(line))continue;
+    const cells=line.trim().split(/\s{2,}/);if(cells.length<3)continue;
+    const nums=[];cells.forEach((c,i)=>{const v=pnum(c);if(Number.isFinite(v))nums.push({i,v})});
+    if(nums.length<2)continue;
+    const txt=cells.map((c,i)=>({c,i})).filter(x=>/[A-Za-zА-Яа-яЁё]{2,}/.test(x.c)&&!Number.isFinite(pnum(x.c)));
+    if(!txt.length)continue;
+    let best=null;
+    for(let a=nums.length-1;a>=2&&!best;a--)for(let p=a-1;p>=1&&!best;p--)for(let q=p-1;q>=0&&!best;q--){const Q=nums[q].v,P=nums[p].v,A=nums[a].v;
+      if(Q>0&&Q<=1e6&&Math.abs(Q-Math.round(Q))<1e-9&&P>0&&A>0&&Math.abs(Q*P-A)<=Math.max(0.05,A*0.015))best={qty:Q,price:P,at:nums[q].i}}
+    if(!best){const [x,y]=nums.slice(-2);if(x.v>0&&x.v<=1e5&&Math.abs(x.v-Math.round(x.v))<1e-9&&y.v>0&&nums.length==2)best={qty:x.v,price:y.v,at:x.i}}
+    if(!best)continue;
+    const nm=txt.filter(x=>x.i<best.at).sort((a,b)=>b.c.length-a.c.length)[0]||txt.sort((a,b)=>b.c.length-a.c.length)[0];
+    const name=nm.c.replace(/^\d{1,3}[.)]\s*/,'').trim().slice(0,200);if(name.length<2)continue;
+    const code=(cells.find((c,i)=>i!=nm.i&&i<best.at&&/^[A-Z0-9][A-Z0-9\-\/]{3,}$/i.test(c)&&/\d/.test(c)&&!Number.isFinite(pnum(c)))||'').slice(0,60);
+    items.push({name,code,qty:best.qty,price:r2(best.price)});
+  }
+  const T=text,cnt=re=>(T.match(re)||[]).length;
+  const cs=[['USD',cnt(/\bUSD\b|\$|US\s?Dollar/gi)],['RUB',cnt(/\bRUB\b|руб|₽/gi)],['AED',cnt(/\bAED\b|dirham/gi)],['EUR',cnt(/\bEUR\b|€/gi)],['CNY',cnt(/\bCNY\b|\bRMB\b|¥|yuan/gi)]].sort((a,b)=>b[1]-a[1]);
+  const inv=(T.match(/(?:invoice|инвойс|сч[её]т)[^\n]{0,20}?(?:no\.?|№|#|number|n°)\s*[:.]?\s*([A-Z0-9][A-Z0-9\-\/_.]{2,30})/i)||[])[1]||'';
+  let date='';const m1=T.match(/\b(\d{4})-(\d{2})-(\d{2})\b/),m2=T.match(/\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b/);
+  if(m1)date=m1[1]+'-'+m1[2]+'-'+m1[3];else if(m2)date=m2[3]+'-'+m2[2].padStart(2,'0')+'-'+m2[1].padStart(2,'0');
+  return {items:items.slice(0,300),cur:cs[0][1]?cs[0][0]:'',inv_no:inv,date:DATE.test(date)?date:''};
+}
+const pdfText=f=>new Promise((res,rej)=>execFile('pdftotext',['-layout','-enc','UTF-8',f,'-'],{timeout:30000,maxBuffer:20*1024*1024},(e,out)=>e?rej(e):res(out)));
+async function invoiceParse(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const id=String(b.id||'');if(!/^[a-f0-9]{32}$/.test(id)||!existsSync(DIR+'/files/'+id))throw new Bad('Файл не найден');
+  const head=readFileSync(DIR+'/files/'+id).subarray(0,5).toString();if(head!='%PDF-')throw new Bad('Позиции читаются только из PDF. Для фото и Excel внесите позиции вручную');
+  let text;try{text=await pdfText(DIR+'/files/'+id)}catch(e){throw new Bad(e.code=='ENOENT'?'На сервере не установлен pdftotext. Переустановите софт новым install.sh':'Не удалось прочитать PDF')}
+  if(!text.replace(/\s/g,'').length)throw new Bad('В PDF нет текста (похоже на скан). Внесите позиции вручную');
+  return parseInvoice(text);
+}
+/* ---------- Диалоги: Telegram Business + ИИ-ассистент ---------- */
+db.exec(`CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,src TEXT,ext TEXT,name TEXT,uname TEXT,bc TEXT,last_t INTEGER,last_text TEXT,unread INTEGER DEFAULT 0,mode TEXT DEFAULT 'ai',flag TEXT DEFAULT '',human_until INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY,chat TEXT,dir TEXT,who TEXT,text TEXT,t INTEGER,ext TEXT,uname TEXT);
+CREATE INDEX IF NOT EXISTS i_msgs ON msgs(chat,id);`);
+const TG_API=(E.TG_API||'https://api.telegram.org').replace(/\/$/,''),AI_URL=E.ANTHROPIC_URL||'https://api.anthropic.com/v1/messages';
+const sec=()=>get('secrets',{});
+const tgToken=()=>(E.TG_BOT_TOKEN||sec().tg||'').trim(),aiKey=()=>(E.ANTHROPIC_API_KEY||sec().ai||'').trim();
+const AIDEF={on:1,model:'claude-sonnet-5-5',about:'Space Market — магазин электроники в Москве и Иркутске. Сайт spacemarket21.com.',rules:'',price:'both',delay:6,pause_h:2};
+const aiCfg=()=>({...AIDEF,...get('ai_cfg',{})});
+let TG={ok:false,err:'',bot:'',conn:null,last:0};
+async function tg(method,body){const t=tgToken();if(!t)throw new Error('Нет токена бота');
+  const r=await fetch(TG_API+'/bot'+t+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(method=='getUpdates'?40000:20000)});
+  const j=await r.json().catch(()=>({ok:false,description:'HTTP '+r.status}));if(!j.ok)throw new Error(j.description||('Telegram '+r.status));return j.result}
+const pushMsg=(chat,dir,who,text,ext='',uname='')=>{const t=Date.now();db.prepare('INSERT INTO msgs(chat,dir,who,text,t,ext,uname) VALUES(?,?,?,?,?,?,?)').run(chat,dir,who,String(text||'').slice(0,8000),t,String(ext||''),uname||'');
+  db.prepare('UPDATE chats SET last_t=?,last_text=?,unread=unread+? WHERE id=?').run(t,String(text||'').slice(0,200),dir=='in'?1:0,chat)};
+const msgText=m=>m.text||m.caption||(m.photo?'[фото]':m.voice?'[голосовое сообщение]':m.video?'[видео]':m.sticker?'[стикер '+(m.sticker.emoji||'')+']':m.document?'[файл '+(m.document.file_name||'')+']':m.contact?'[контакт '+(m.contact.phone_number||'')+']':m.location?'[геопозиция]':'[сообщение]');
+const timers=new Map();
+async function tgHandle(u){
+  if(u.business_connection){const c=u.business_connection;TG.conn={id:c.id,user:c.user?.id,name:[c.user?.first_name,c.user?.last_name].filter(Boolean).join(' '),can:!!(c.can_reply||c.rights?.can_reply),on:c.is_enabled!==false};put('tg_conn',TG.conn);return}
+  const m=u.business_message||u.edited_business_message;if(!m){
+    if(u.message&&u.message.chat?.type=='private'&&u.message.text=='/start')await tg('sendMessage',{chat_id:u.message.chat.id,text:'Это служебный бот Space Market. Напишите нам в личные сообщения.'}).catch(()=>0);return}
+  if(u.edited_business_message)return;
+  const conn=TG.conn||get('tg_conn',null),cid='tg:'+m.chat.id,mine=conn&&m.from&&m.from.id==conn.user;
+  const nm=[m.chat.first_name,m.chat.last_name].filter(Boolean).join(' ')||m.chat.title||('Чат '+m.chat.id);
+  db.prepare("INSERT INTO chats(id,src,ext,name,uname,bc,last_t) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,uname=excluded.uname,bc=excluded.bc").run(cid,'tg',String(m.chat.id),nm,m.chat.username||'',m.business_connection_id||'',Date.now());
+  if(mine){if(m.via_bot||m.sender_business_bot||db.prepare('SELECT 1 FROM msgs WHERE chat=? AND ext=?').get(cid,String(m.message_id)))return;
+    pushMsg(cid,'out','owner',msgText(m),m.message_id,conn.name||'Владелец');
+    const h=aiCfg().pause_h;if(h>0)db.prepare('UPDATE chats SET human_until=? WHERE id=?').run(Date.now()+h*36e5,cid);return}
+  pushMsg(cid,'in','client',msgText(m),m.message_id,nm);
+  const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);
+  if(aiCfg().on&&aiKey()&&ch.mode=='ai'&&!(ch.human_until>Date.now())){clearTimeout(timers.get(cid));timers.set(cid,setTimeout(()=>{timers.delete(cid);aiReply(cid).catch(e=>console.error('ai',e.message))},Math.max(1,+aiCfg().delay||6)*1000))}
+}
+async function tgLoop(){let off=get('tg_off',0);
+  for(;;){if(!tgToken()){TG.ok=false;await sleep(3000);continue}
+    try{if(!TG.bot){const me=await tg('getMe');TG.bot=me.username;TG.biz=!!me.can_connect_to_business;TG.ok=true;TG.err=''}
+      const ups=await tg('getUpdates',{offset:off,timeout:30,allowed_updates:['message','business_connection','business_message','edited_business_message']});TG.ok=true;TG.err='';TG.last=Date.now();
+      for(const u of ups){off=u.update_id+1;put('tg_off',off);try{await tgHandle(u)}catch(e){console.error('tg upd',e.message)}}}
+    catch(e){TG.ok=false;TG.err=String(e.message||e).slice(0,160);if(/Unauthorized|Not Found/i.test(TG.err))TG.bot='';await sleep(/Conflict/.test(TG.err)?3000:8000)}}}
+async function tgSend(cid,text,who,uname){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch)throw new Bad('Диалог не найден',404);
+  const conn=TG.conn||get('tg_conn',null);const bc=ch.bc||conn?.id;if(!bc)throw new Bad('Бот не подключён к рабочему аккаунту (Telegram для бизнеса → Чат-боты)');
+  let r;try{r=await tg('sendMessage',{business_connection_id:bc,chat_id:+ch.ext,text:String(text).slice(0,4000)})}catch(e){throw new Bad('Telegram не принял сообщение: '+e.message)}
+  pushMsg(cid,'out',who,text,r?.message_id||'',uname);return r}
+/* --- ИИ --- */
+const words=t=>String(t||'').toLowerCase().replace(/[^a-zа-яё0-9+ ]/gi,' ').split(/\s+/).filter(w=>w.length>=2);
+function aiContext(cid){
+  const cfg=aiCfg(),rub=effRate('RUB'),hist=db.prepare('SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 30').all(cid).reverse();
+  const q=new Set(words(hist.filter(m=>m.dir=='in').slice(-6).map(m=>m.text).join(' ')));
+  const stock=get('stock',[]),tr=new Map();for(const r of db.prepare("SELECT i.name,SUM(i.wait) w,MIN(NULLIF(p.eta,'')) eta FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE p.applicable=1 AND COALESCE(p.stype,'') NOT IN ('Successful','Unsuccessful') AND i.wait>0 GROUP BY i.name").all())tr.set(r.name,r);
+  const names=new Set([...stock.map(x=>x.n),...tr.keys()]);
+  const score=n=>{const w=words(n);let s=0;for(const x of w)if(q.has(x))s+=x.length>3?2:1;return s};
+  const pr=p=>!p?'цена не указана':cfg.price=='usd'?Math.round(p)+' $':cfg.price=='rub'&&rub?Math.round(p*rub/10)*10+' ₽':(Math.round(p)+' $'+(rub?' / '+(Math.round(p*rub/10)*10).toLocaleString('ru-RU')+' ₽':''));
+  let L=[...names].map(n=>({n,s:score(n)})).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,60);
+  if(!L.length)L=stock.filter(x=>x.q>0).sort((a,b)=>b.q-a.q).slice(0,25).map(x=>({n:x.n}));
+  const sm=new Map(stock.map(x=>[x.n,x]));
+  const lines=L.map(({n})=>{const s=sm.get(n),t=tr.get(n),q=s?Math.max(0,(s.q||0)-(s.res||0)):0;return `- ${n} | в наличии: ${q} шт. | цена: ${pr(s&&s.p)}${t?` | в пути: ${t.w} шт.${t.eta?', ожидаем '+t.eta.split('-').reverse().join('.'):''}`:''}`});
+  return {cfg,hist,lines,rub};
+}
+async function aiAsk(cid){
+  const key=aiKey();if(!key)throw new Bad('Не задан ключ Claude API (Кабинет → Ассистент)');
+  const {cfg,hist,lines,rub}=aiContext(cid);if(!hist.length)throw new Bad('В диалоге нет сообщений');
+  const ch=db.prepare('SELECT name FROM chats WHERE id=?').get(cid);
+  const system=`Ты — менеджер по продажам. Отвечаешь клиенту в Telegram от имени компании, по-русски, коротко и вежливо, как живой человек (без «Я ИИ»). Сегодня ${today()}.
+О компании: ${cfg.about}
+${cfg.rules?'Правила компании: '+cfg.rules+'\n':''}Строгие правила:
+1. Наличие, цены и сроки бери ТОЛЬКО из списка товаров ниже. Ничего не придумывай. Если нужного товара нет в списке — скажи, что уточнишь, и передай менеджеру.
+2. Если товара нет в наличии, но он в пути — назови ожидаемую дату и предложи резерв (резерв подтверждает менеджер).
+3. Не обещай скидки, не торгуйся, не решай вопросы гарантии, возвратов, брака, жалоб, оплаты частями, доставки с особыми условиями — в этих случаях вежливо скажи, что менеджер ответит в ближайшее время, и поставь handoff=true.
+4. Если клиент просит оформить покупку или резерв — уточни модель, цвет, память, количество и способ получения, затем handoff=true, чтобы менеджер подтвердил.
+5. Не раскрывай себестоимость, поставщиков и внутренние данные. Не ставь ссылки, которых нет выше.
+${rub?'Курс для пересчёта: 1 $ = '+rub+' ₽.':''}
+Товары (наличие сейчас):
+${lines.join('\n')||'(список пуст)'}
+Ответь СТРОГО одним JSON-объектом без пояснений: {"reply":"текст клиенту","handoff":true|false,"reason":"кратко для менеджера, почему нужен менеджер (или пусто)"}`;
+  const msgs=[];for(const m of hist){const role=m.dir=='in'?'user':'assistant';const t=m.text||'…';if(msgs.length&&msgs[msgs.length-1].role==role)msgs[msgs.length-1].content+='\n'+t;else msgs.push({role,content:t})}
+  if(msgs[0]?.role!='user')msgs.unshift({role:'user',content:'(начало диалога)'});
+  if(msgs[msgs.length-1].role!='user')throw new Bad('Последнее сообщение не от клиента — отвечать не на что');
+  const r=await fetch(AI_URL,{method:'POST',headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01'},body:JSON.stringify({model:cfg.model||AIDEF.model,max_tokens:700,system,messages:msgs}),signal:AbortSignal.timeout(60000)});
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Bad('Claude API: '+(j.error?.message||r.status));
+  const txt=(j.content||[]).filter(c=>c.type=='text').map(c=>c.text).join('').trim();
+  let o;try{o=JSON.parse(txt.slice(txt.indexOf('{'),txt.lastIndexOf('}')+1))}catch{o={reply:txt,handoff:false}}
+  return {reply:String(o.reply||'').trim(),handoff:!!o.handoff,reason:String(o.reason||'').slice(0,300)};
+}
+async function aiReply(cid){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch||ch.mode!='ai'||ch.human_until>Date.now()||!aiCfg().on)return;
+  const last=db.prepare('SELECT dir FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 1').get(cid);if(!last||last.dir!='in')return;
+  let a;try{a=await aiAsk(cid)}catch(e){db.prepare('UPDATE chats SET flag=? WHERE id=?').run('ИИ не ответил: '+String(e.message).slice(0,120),cid);return}
+  if(a.reply)await tgSend(cid,a.reply,'ai','Ассистент').catch(e=>db.prepare('UPDATE chats SET flag=? WHERE id=?').run(String(e.message).slice(0,150),cid));
+  if(a.handoff)db.prepare('UPDATE chats SET flag=? WHERE id=?').run('Нужен менеджер'+(a.reason?': '+a.reason:''),cid);
+}
+function chatList(q){const s=String(q.get('q')||'').slice(0,60).replace(/[%_]/g,''),f=q.get('f')||'';
+  let W='1=1',a=[];if(s){W+=' AND (name LIKE ? OR uname LIKE ? OR last_text LIKE ?)';a.push('%'+s+'%','%'+s+'%','%'+s+'%')}
+  if(f=='flag')W+=" AND flag!=''";if(f=='unread')W+=' AND unread>0';if(f=='human')W+=" AND (mode='human' OR human_until>"+Date.now()+")";
+  return {rows:db.prepare(`SELECT * FROM chats WHERE ${W} ORDER BY last_t DESC LIMIT 300`).all(...a).map(x=>({...x})),
+    cnt:{all:db.prepare('SELECT COUNT(*) n FROM chats').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n,unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n}}}
+function chatOne(id,read){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(String(id||''));if(!ch)throw new Bad('Диалог не найден',404);if(read)db.prepare('UPDATE chats SET unread=0 WHERE id=?').run(ch.id);
+  return {...ch,unread:read?0:ch.unread,msgs:db.prepare('SELECT * FROM (SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 300) ORDER BY id').all(ch.id).map(x=>({...x}))}}
+function aiStatus(u){const c=aiCfg(),conn=TG.conn||get('tg_conn',null),s=sec(),mask=v=>v?'…'+v.slice(-4):'';
+  return {tg:{token:!!tgToken(),env:!!E.TG_BOT_TOKEN,ok:TG.ok,err:TG.err,bot:TG.bot,biz:TG.biz,conn,mask:u.role=='owner'?mask(tgToken()):''},ai:{key:!!aiKey(),env:!!E.ANTHROPIC_API_KEY,mask:u.role=='owner'?mask(aiKey()):''},cfg:c}}
+async function aiSettings(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);
+  const c=aiCfg();if(b.cfg){const x=b.cfg;put('ai_cfg',{...c,on:x.on?1:0,model:str(x.model,60)||AIDEF.model,about:str(x.about,3000),rules:str(x.rules,3000),price:['usd','rub','both'].includes(x.price)?x.price:'both',delay:Math.min(60,Math.max(1,+x.delay||6)),pause_h:Math.min(72,Math.max(0,+x.pause_h||0))})}
+  if(b.tg!==undefined||b.ai!==undefined){if(u.role!='owner')throw new Bad('Ключи меняет только владелец',403);const s=sec();
+    if(b.tg!==undefined){const t=String(b.tg).trim();if(t&&!/^\d{5,}:[\w-]{30,}$/.test(t))throw new Bad('Это не похоже на токен бота. Он выглядит как 123456789:AA…');s.tg=t;TG.bot='';TG.err=''}
+    if(b.ai!==undefined){const k=String(b.ai).trim();if(k&&!/^sk-ant-/.test(k))throw new Bad('Ключ Claude начинается с sk-ant-');s.ai=k}
+    put('secrets',s)}
+  return aiStatus(u)}
+TG.conn=get('tg_conn',null);
+/* ---------- ИИ-ассистент по данным софта (инструменты) ---------- */
+const lk=s=>'%'+String(s||'').slice(0,80).replace(/[%_]/g,'')+'%';
+const dOk=(d,def)=>DATE.test(d||'')?d:def;
+const AST={
+  stock_search:{d:'Найти товары на складе по названию или артикулу. Возвращает остаток, резерв, в пути, цену продажи, дни на складе (и себестоимость для админов).',p:{query:{type:'string',description:'Часть названия или артикул, например "ps5 pro"'},limit:{type:'integer'}},r:['query'],
+    f:(u,a)=>{const ws=String(a.query||'').toLowerCase().split(/\s+/).filter(Boolean);const A=isAdm(u);
+      return get('stock',[]).filter(x=>ws.every(w=>(x.n+' '+(x.c||'')).toLowerCase().includes(w))).slice(0,Math.min(60,a.limit||30)).map(x=>({товар:x.n,артикул:x.c,остаток:x.q,резерв:x.res||0,в_пути:x.tr||0,цена_usd:x.p,дней_на_складе:x.days,...(A?{себестоимость_usd:x.cost}:{})}))}},
+  stock_overview:{d:'Сводка по складу: топ позиций по стоимости, количеству, дням на складе или заканчивающиеся.',p:{sort:{type:'string',enum:['value','qty','days','low']},limit:{type:'integer'}},r:[],
+    f:(u,a)=>{const A=isAdm(u),st=get('stock',[]).filter(x=>a.sort=='low'||x.q>0);const k={value:x=>x.q*(x.cost||0),qty:x=>x.q,days:x=>x.days||0,low:x=>-x.q}[a.sort||'value']||(x=>x.q);
+      const tot={позиций:st.filter(x=>x.q>0).length,штук:st.reduce((s,x)=>s+Math.max(0,x.q),0),...(A?{себестоимость_usd:r2(st.reduce((s,x)=>s+Math.max(0,x.q)*(x.cost||0),0))}:{})};
+      return {итого:tot,список:[...st].sort((x,y)=>k(y)-k(x)).slice(0,Math.min(50,a.limit||20)).map(x=>({товар:x.n,остаток:x.q,цена_usd:x.p,дней:x.days,...(A?{себестоимость_usd:x.cost}:{})}))}}},
+  product_sales:{d:'Продажи товара (из МойСклад) за период: штук, выручка в USD, число документов, последняя продажа, крупнейшие покупатели.',p:{query:{type:'string'},from:{type:'string',description:'YYYY-MM-DD'},to:{type:'string',description:'YYYY-MM-DD'}},r:['query'],
+    f:(u,a)=>{const from=dOk(a.from,mskTime(30*864e5).slice(0,10)),to=dOk(a.to,today()),W="d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=? AND i.name LIKE ?",SG="(CASE WHEN d.kind='return' THEN -1 ELSE 1 END)",own=isAdm(u)?'':' AND lower(d.owner)=lower(?)',args=[from,to,lk(a.query),...(isAdm(u)?[]:[u.name])];
+      const rows=db.prepare(`SELECT i.name n,SUM(i.qty*${SG}) q,SUM(COALESCE(i.usd,0)*${SG}) s,COUNT(DISTINCT d.id) docs,MAX(d.moment) last FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE ${W}${own} GROUP BY i.name ORDER BY q DESC LIMIT 30`).all(...args);
+      const cl=db.prepare(`SELECT d.agent n,SUM(i.qty*${SG}) q,SUM(COALESCE(i.usd,0)*${SG}) s FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE ${W}${own} GROUP BY d.agent ORDER BY q DESC LIMIT 10`).all(...args);
+      return {период:from+' — '+to,товары:rows.map(r=>({товар:r.n,штук:r.q,выручка_usd:r2(r.s),документов:r.docs,последняя:String(r.last||'').slice(0,10)})),покупатели:cl.map(r=>({клиент:r.n||'—',штук:r.q,сумма_usd:r2(r.s)}))}}},
+  counterparty:{d:'Информация о контрагенте: тип, группа, телефон, оборот за 90 дней, долги, последние покупки.',p:{query:{type:'string',description:'Имя или телефон'}},r:['query'],
+    f:(u,a)=>{const A=isAdm(u),S=A?cpStats():{};const cs=db.prepare("SELECT * FROM cps WHERE (name LIKE ? OR phone LIKE ?)"+(A?'':" AND type!='supplier'")+" ORDER BY name LIMIT 5").all(lk(a.query),lk(a.query));
+      const deb=A?debtRows():[];
+      return cs.map(c=>{const docs=db.prepare("SELECT d.moment,d.name,d.kind,d.usd FROM ms_docs d WHERE d.applicable=1 AND lower(d.agent)=lower(?) ORDER BY d.moment DESC LIMIT 8").all(c.name);
+        const items=db.prepare("SELECT i.name,SUM(i.qty) q FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE d.applicable=1 AND d.kind!='return' AND lower(d.agent)=lower(?) AND d.moment>=? GROUP BY i.name ORDER BY q DESC LIMIT 10").all(c.name,mskTime(180*864e5).slice(0,10));
+        const s=S[c.id]||{};const dd=deb.filter(d=>d.cp_id==c.id);
+        return {имя:c.name,тип:c.type,телефон:c.phone||'',заметка:c.note||'',...(A?{группа:c.grp||s.auto||'',оборот_90д_usd:s.u||0,покупок_90д:s.n||0,нам_должен:dd.filter(d=>d.dir=='owe_us').map(d=>d.left+' '+d.cur),мы_должны:dd.filter(d=>d.dir=='we_owe').map(d=>d.left+' '+d.cur)}:{}),
+          последние_документы:docs.map(d=>({дата:d.moment.slice(0,10),номер:d.name,тип:d.kind,...(A?{usd:d.usd}:{})})),что_берёт_за_полгода:items.map(i=>i.name+' × '+i.q)}})}},
+  top_customers:{d:'Крупнейшие клиенты по выручке за период.',p:{from:{type:'string'},to:{type:'string'},limit:{type:'integer'}},r:[],adm:1,
+    f:(u,a)=>{const from=dOk(a.from,mskTime(30*864e5).slice(0,10)),to=dOk(a.to,today());return db.prepare("SELECT agent n,SUM(CASE WHEN kind='return' THEN -usd ELSE usd END) s,SUM(kind!='return') c FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)>=? AND substr(moment,1,10)<=? GROUP BY agent ORDER BY s DESC LIMIT ?").all(from,to,Math.min(30,a.limit||10)).map(r=>({клиент:r.n||'—',выручка_usd:r2(r.s),продаж:r.c}))}},
+  sales_summary:{d:'Итоги продаж за период: выручка, число продаж, средний чек, возвраты, прибыль, топ товаров, сотрудники.',p:{from:{type:'string'},to:{type:'string'}},r:[],adm:1,
+    f:async(u,a)=>{const q=new URLSearchParams({from:dOk(a.from,today().slice(0,8)+'01'),to:dOk(a.to,today())});const x=await analytics(q);return {период:x.from+' — '+x.to,выручка_usd:x.rev,продаж:x.cnt,средний_чек:x.avg,возвраты_usd:x.ret,штук:x.qty,прибыль:x.profit,топ_товаров:x.top.slice(0,10),сотрудники:x.emp.slice(0,10)}}},
+  profit_by_product:{d:'Прибыльность товаров за период (выручка, себестоимость, прибыль, маржа).',p:{from:{type:'string'},to:{type:'string'},sort:{type:'string',enum:['profit','loss','margin']},query:{type:'string'}},r:[],adm:1,
+    f:async(u,a)=>{const x=await profitProducts(new URLSearchParams({from:dOk(a.from,today().slice(0,8)+'01'),to:dOk(a.to,today())}));let L=x.rows.filter(r=>r.profit!=null&&(!a.query||r.n.toLowerCase().includes(String(a.query).toLowerCase())));
+      const k={profit:r=>r.profit,loss:r=>-r.profit,margin:r=>r.margin}[a.sort||'profit'];L.sort((p,q)=>k(q)-k(p));return {итого:x.total,товары:L.slice(0,25)}}},
+  in_transit:{d:'Товары в пути от поставщиков (не принятые): сколько штук и когда ждём.',p:{query:{type:'string'}},r:[],
+    f:(u,a)=>{const A=isAdm(u);return db.prepare("SELECT i.name,i.wait,p.eta,p.name po,p.agent FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE p.applicable=1 AND COALESCE(p.stype,'') NOT IN ('Successful','Unsuccessful') AND i.wait>0"+(a.query?" AND i.name LIKE ?":'')+" ORDER BY p.eta LIMIT 60").all(...(a.query?[lk(a.query)]:[])).map(r=>({товар:r.name,в_пути:r.wait,ожидаем:r.eta||'без даты',заказ:r.po,...(A?{поставщик:r.agent}:{})}))}},
+  debts:{d:'Открытые долги: кто должен нам (owe_us) или кому должны мы (we_owe).',p:{dir:{type:'string',enum:['owe_us','we_owe']}},r:[],adm:1,
+    f:(u,a)=>{const m={};for(const d of debtRows().filter(d=>!a.dir||d.dir==a.dir)){const k=(d.cp_name||'—')+'|'+d.dir;(m[k]||(m[k]={контрагент:d.cp_name||'—',направление:d.dir=='owe_us'?'должен нам':'мы должны',суммы:{}})).суммы[d.cur]=r2((m[k].суммы[d.cur]||0)+d.left)}return Object.values(m).slice(0,40)}},
+  reorder:{d:'Рекомендации к заказу: хорошо продающиеся товары с остатком меньше 50.',p:{},r:[],f:()=>recommend().slice(0,25)},
+};
+async function assist(u,b){
+  const key=aiKey();if(!key)throw new Bad('Не задан ключ Claude API. Владелец вводит его в Диалоги → Подключение и ассистент');
+  const hist=(Array.isArray(b.messages)?b.messages:[]).slice(-16).map(m=>({role:m.role=='assistant'?'assistant':'user',content:str(m.content,4000)})).filter(m=>m.content);
+  if(!hist.length||hist[hist.length-1].role!='user')throw new Bad('Задайте вопрос');
+  const A=isAdm(u),tools=Object.entries(AST).filter(([,t])=>A||!t.adm).map(([name,t])=>({name,description:t.d,input_schema:{type:'object',properties:t.p,required:t.r}}));
+  const system=`Ты — внутренний ассистент компании ${aiCfg().about||'Space Market'}. Помогаешь сотруднику (${u.name}, роль: ${u.role=='owner'?'владелец':u.role=='admin'?'администратор':'менеджер по продажам'}) разобраться в данных: склад, товары, продажи, контрагенты, поставки${A?', долги, прибыль':''}. Сегодня ${today()}.
+Правила: факты бери только из инструментов, ничего не придумывай; если данных нет — так и скажи. Вызывай инструменты сколько нужно. Отвечай по-русски, коротко и по делу, суммы в долларах, можно маркированные списки и простые таблицы markdown. ${A?'':'Не обсуждай себестоимость, прибыль, долги и поставщиков — у сотрудника нет к ним доступа.'}`;
+  const msgs=hist.slice();if(msgs[0].role!='user')msgs.shift();
+  const used=[];
+  for(let i=0;i<8;i++){
+    const r=await fetch(AI_URL,{method:'POST',headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01'},body:JSON.stringify({model:aiCfg().model||AIDEF.model,max_tokens:1500,system,tools,messages:msgs}),signal:AbortSignal.timeout(90000)});
+    const j=await r.json().catch(()=>({}));if(!r.ok)throw new Bad('Claude API: '+(j.error?.message||r.status));
+    const calls=(j.content||[]).filter(c=>c.type=='tool_use');
+    if(!calls.length||j.stop_reason!='tool_use')return {reply:(j.content||[]).filter(c=>c.type=='text').map(c=>c.text).join('').trim()||'Нет ответа',used};
+    msgs.push({role:'assistant',content:j.content});const res=[];
+    for(const c of calls){const t=AST[c.name];let out;try{if(!t||(t.adm&&!A))throw new Error('нет доступа');out=await t.f(u,c.input||{});used.push(c.name)}catch(e){out={ошибка:String(e.message||e).slice(0,200)}}
+      let s=JSON.stringify(out);if(s.length>15000)s=s.slice(0,15000)+'…(обрезано)';res.push({type:'tool_result',tool_use_id:c.id,content:s})}
+    msgs.push({role:'user',content:res});
+  }
+  return {reply:'Не удалось уложиться в лимит шагов, уточните вопрос.',used};
+}
+/* ---------- комментарии к операциям ---------- */
+const CMK=['sale','ms','pur','po'];
+function cmtMap(kind,ids){const m={};ids=ids.filter(x=>x!=null).map(String);for(let i=0;i<ids.length;i+=400){const ch=ids.slice(i,i+400);if(!ch.length)continue;
+  for(const r of db.prepare(`SELECT ref,text,uname,t FROM comments WHERE kind=? AND ref IN (${ch.map(()=>'?').join(',')})`).all(kind,...ch))m[r.ref]={text:r.text,by:r.uname,t:r.t}}return m}
+function cmtAttach(kind,rows,f=r=>r.id){const m=cmtMap(kind,rows.map(f));rows.forEach(r=>{const c=m[String(f(r))];if(c)r.cmt=c});return rows}
+function cmtSave(u,b){const kind=CMK.includes(b.kind)?b.kind:'';const ref=str(b.ref,64);if(!kind||!ref)throw new Bad('Неверная операция');
+  if((kind=='pur'||kind=='po')&&!isAdm(u))throw new Bad('Нет прав',403);
+  if(kind=='sale'&&!isAdm(u)){const s=db.prepare('SELECT user_id FROM sales WHERE id=?').get(+ref);if(!s||s.user_id!=u.id)throw new Bad('Нет прав',403)}
+  const text=str(b.text,1000);
+  if(!text)db.prepare('DELETE FROM comments WHERE kind=? AND ref=?').run(kind,ref);
+  else db.prepare('INSERT INTO comments(kind,ref,text,uid,uname,t) VALUES(?,?,?,?,?,?) ON CONFLICT(kind,ref) DO UPDATE SET text=excluded.text,uid=excluded.uid,uname=excluded.uname,t=excluded.t').run(kind,ref,text,u.id,u.name,Date.now());
+  return {ok:1,text}}
+
+/* ---------- прибыльность по товарам ---------- */
+async function profitProducts(q){
+  const {from,to}=period(q),k='pp'+from+to,c=pcache.get(k);if(c&&Date.now()-c.t<6e5)return c.v;
+  let rows=[],src='ms',err='';
+  if(TOKEN){try{
+    const bu=FX.bpu.USD||(FX.base=='USD'?1:0);if(!bu)throw new Error('Не определён курс доллара');
+    const R=await all('/report/profit/byproduct?momentFrom='+encodeURIComponent(from+' 00:00:00')+'&momentTo='+encodeURIComponent(to+' 23:59:59'));
+    rows=R.map(r=>{const a=r.assortment||{},g=f=>(+r[f]||0)/100/bu,qn=(+r.sellQuantity||0)-(+r.returnQuantity||0),rev=g('sellSum')-g('returnSum'),cost=g('sellCostSum')-g('returnCostSum'),pr=r.profit!==undefined?g('profit'):rev-cost;
+      return {n:a.name||'(без названия)',c:a.code||a.article||'',q:r2(qn),rev:r2(rev),cost:r2(cost),profit:r2(pr)}});
+  }catch(e){err=String(e.message||e).slice(0,120);rows=[]}}
+  if(!rows.length){src='est';
+    const cost=Object.fromEntries(get('stock',[]).filter(x=>x.cost>0).map(x=>[x.n,x.cost]));
+    rows=db.prepare("SELECT i.name n,MAX(i.code) c,SUM(i.qty*(CASE WHEN d.kind='return' THEN -1 ELSE 1 END)) q,SUM(COALESCE(i.usd,0)*(CASE WHEN d.kind='return' THEN -1 ELSE 1 END)) rev FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=? GROUP BY i.name").all(from,to)
+      .map(x=>{const cu=cost[x.n];return {n:x.n,c:x.c||'',q:r2(x.q),rev:r2(x.rev),cost:cu?r2(cu*x.q):null,profit:cu?r2(x.rev-cu*x.q):null}});
+  }
+  rows=rows.filter(r=>r.q||r.rev).map(r=>({...r,margin:r.rev&&r.profit!=null?r2(r.profit/r.rev*100):null,unit:r.q&&r.profit!=null?r2(r.profit/r.q):null}));
+  const known=rows.filter(r=>r.profit!=null),T=known.reduce((a,r)=>({rev:a.rev+r.rev,cost:a.cost+(r.cost||0),profit:a.profit+r.profit,q:a.q+r.q}),{rev:0,cost:0,profit:0,q:0});
+  const v={from,to,src,err,rows,total:{rev:r2(T.rev),cost:r2(T.cost),profit:r2(T.profit),q:r2(T.q),margin:T.rev?r2(T.profit/T.rev*100):0,unit:T.q?r2(T.profit/T.q):0,avgItem:known.length?r2(T.profit/known.length):0,n:rows.length,nNoCost:rows.length-known.length}};
+  pcache.set(k,{t:Date.now(),v});return v;
+}
+
+/* ---------- рекомендовано к заказу ---------- */
+let REC={t:0,v:[]};
+function recommend(){if(Date.now()-REC.t<5*60000)return REC.v;
+  const d30=mskTime(30*864e5).slice(0,10),stk=new Map(get('stock',[]).map(x=>[x.n,x]));
+  const tr=new Map();for(const r of db.prepare("SELECT i.name,SUM(i.wait) w FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE p.applicable=1 AND COALESCE(p.stype,'')!='Unsuccessful' AND i.wait>0 GROUP BY i.name").all())tr.set(r.name,r.w);
+  const v=db.prepare("SELECT i.name n,MAX(i.code) c,SUM(i.qty) q,COUNT(DISTINCT d.id) docs FROM ms_items i JOIN ms_docs d ON d.id=i.doc WHERE d.applicable=1 AND d.kind!='return' AND substr(d.moment,1,10)>=? GROUP BY i.name HAVING q>0 ORDER BY q DESC LIMIT 400").all(d30)
+    .map(x=>{const s=stk.get(x.n),st=s?s.q:0,w=tr.get(x.n)||0;return {n:x.n,c:x.c||'',sold:x.q,docs:x.docs,stock:st,way:w,cover:x.q?Math.round(st/(x.q/30)):null}})
+    .filter(x=>x.stock<50).slice(0,40);
+  REC={t:Date.now(),v};return v}
+function supFeed(u,q){
+  const adm=isAdm(u),s=String(q.get('q')||'').slice(0,80).replace(/[%_]/g,''),like='%'+s+'%',off=Math.max(0,+q.get('offset')||0);
+  const from=DATE.test(q.get('from')||'')?q.get('from'):'2000-01-01',to=DATE.test(q.get('to')||'')?q.get('to'):'2999-12-31';
+  const W="applicable=1 AND substr(moment,1,10)>=? AND substr(moment,1,10)<=?"+(s?" AND (name LIKE ? OR agent LIKE ? OR po_name LIKE ? OR EXISTS(SELECT 1 FROM ms_sup_items i WHERE i.doc=ms_sup.id AND i.name LIKE ?))":''),args=[from,to];
+  if(s)args.push(like,like,like,like);
+  const total=db.prepare(`SELECT COUNT(*) n FROM ms_sup WHERE ${W}`).get(...args).n;
+  const rows=db.prepare(`SELECT * FROM ms_sup WHERE ${W} ORDER BY moment DESC LIMIT ${Math.min(400,Math.max(1,+q.get('n')||40))} OFFSET ${off}`).all(...args).map(x=>({...x}));
+  const it=group('ms_sup_items','doc',rows.map(r=>r.id));
+  return {total,rows:rows.map(r=>{const items=(it[r.id]||[]).map(i=>adm?i:{name:i.name,code:i.code,qty:i.qty});
+    return adm?{...r,items}:{id:r.id,name:r.name,moment:r.moment,store:r.store,po_name:r.po_name,agent:'',items}})};
+}
+/* ---------- Финансы: касса, смены, несходы ---------- */
+/* пока одна касса: Москва, доллары и рубли (остальные точки временно скрыты) */
+const PLACES=['Москва'],WALLET='Кошелёк USDT',FIAT=['USD','RUB'];
+const curOf=p=>p==WALLET?['USDT']:FIAT;
+const cityPlace=c=>PLACES.includes(c)&&c!=WALLET?c:PLACES[0];
+const toUsd=(c,v)=>c=='USD'||c=='USDT'?v:(effRate(c)?v/effRate(c):0);
+const storePlace=st=>{const l=String(st||'').toLowerCase(),p=/москв/.test(l)?'Москва':/ирк/.test(l)?'Иркутск':/дуб|dubai/.test(l)?'Дубай':'Другое';return PLACES.includes(p)?p:PLACES[0]};
+const zero=p=>Object.fromEntries(curOf(p).map(c=>[c,0]));
+const jo=(t,p)=>{let o={};try{o=JSON.parse(t||'{}')}catch{}return Object.fromEntries(curOf(p).map(c=>[c,r2(+o[c]||0)]))};
+function dayLines(day){
+  const out=Object.fromEntries(PLACES.map(p=>[p,[]]));
+  db.prepare("SELECT p.id,p.amount,p.method,s.id sid,s.cur,s.city,c.name cp FROM payments p JOIN sales s ON p.kind='sale' AND p.ref=s.id LEFT JOIN cps c ON c.id=s.cp_id WHERE p.date=? ORDER BY p.id").all(day).forEach(r=>{
+    if(r.method=='USDT'){if(out[WALLET])out[WALLET].push({src:'sale',label:'Продажа №'+r.sid+(r.cp?' · '+r.cp:'')+' (USDT)',cur:'USDT',amount:r.amount,ref:r.sid})}
+    else if(r.method=='Наличные'&&!FIAT.includes(r.cur)&&r.cur!='USDT')out[cityPlace(r.city)].push({src:'sale',label:'Продажа №'+r.sid+(r.cp?' · '+r.cp:'')+' ('+r.amount+' '+r.cur+' → $)',cur:'USD',amount:r2(toUsd(r.cur,r.amount)),ref:r.sid});
+    else if(r.method=='Наличные'&&FIAT.includes(r.cur))out[cityPlace(r.city)].push({src:'sale',label:'Продажа №'+r.sid+(r.cp?' · '+r.cp:''),cur:r.cur,amount:r.amount,ref:r.sid})});
+  if(get('fin_ms_cash',true))db.prepare("SELECT id,name,store,cur,cash FROM ms_docs WHERE kind='retail' AND applicable=1 AND cash>0 AND moment>=? AND moment<?").all(day,addDays(day,1)).forEach(r=>{
+    if(FIAT.includes(r.cur))out[storePlace(r.store)].push({src:'ms',label:'Розница МойСклад '+r.name+' (наличные)',cur:r.cur,amount:r.cash,ref:r.id})});
+  return out;
+}
+const hasPrev=(day,place)=>!!db.prepare("SELECT 1 FROM shifts WHERE place=? AND day<? AND status='closed' LIMIT 1").get(place,day);
+function suggestOpen(day,place){const p=db.prepare("SELECT c FROM shifts WHERE place=? AND day<? AND status='closed' ORDER BY day DESC LIMIT 1").get(place,day);return p?jo(p.c,place):zero(place)}
+function shiftCalc(day,place,lines){
+  lines=lines||dayLines(day)[place];
+  const sh=db.prepare('SELECT * FROM shifts WHERE day=? AND place=?').get(day,place),sug=suggestOpen(day,place);
+  const o=sh?jo(sh.o,place):sug,moves=db.prepare('SELECT * FROM cash_moves WHERE day=? AND place=? ORDER BY id').all(day,place).map(m=>({...m}));
+  const exp={},auto=zero(place),mi=zero(place),mo=zero(place);
+  for(const c of curOf(place)){auto[c]=r2(lines.filter(l=>l.cur==c).reduce((a,l)=>a+l.amount,0));
+    mi[c]=r2(moves.filter(m=>m.cur==c&&m.kind=='in').reduce((a,m)=>a+m.amount,0));mo[c]=r2(moves.filter(m=>m.cur==c&&m.kind=='out').reduce((a,m)=>a+m.amount,0));
+    exp[c]=r2(o[c]+auto[c]+mi[c]-mo[c])}
+  const closed=sh&&sh.status=='closed',cl=closed?jo(sh.c,place):null,diff={};let diffUsd=0,openUsd=0;const openDiff={};
+  if(closed)for(const c of curOf(place)){diff[c]=r2(cl[c]-exp[c]);diffUsd+=toUsd(c,diff[c])}
+  if(sh&&hasPrev(day,place))for(const c of curOf(place)){const d=r2(o[c]-sug[c]);if(Math.abs(d)>0.004){openDiff[c]=d;openUsd+=toUsd(c,d)}}
+  const hasOpenDiff=Object.keys(openDiff).length>0;
+  const res={place,status:sh?sh.status:'none',id:sh?sh.id:null,o,sug,lines,moves,auto,mi,mo,exp,cl,diff,diffUsd:r2(diffUsd),openDiff,openUsd:r2(openUsd),note:sh?sh.note:'',resolved:sh?sh.resolved:0,closed_by:sh?sh.closed_by:null,opened:sh?sh.opened:null,closedAt:sh?sh.closed:null};
+  res.bad=(closed&&Math.abs(res.diffUsd)>=1)||(hasOpenDiff&&Math.abs(res.openUsd)>=1);
+  if(res.bad&&!res.resolved)res.cand=candidates(day,place,Math.abs(res.diffUsd)>=1?res.diffUsd:res.openUsd,diff);
+  return res;
+}
+function candidates(day,place,du,diff){
+  const out=[],want=Math.abs(du),tol=Math.max(1,want*0.02);
+  db.prepare("SELECT X.id,X.total,X.cur,X.rate,c.name cp,"+PAID('sale')+" paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id WHERE X.date=?").all(day).forEach(r=>{
+    const left=r2(r.total-r.paid);
+    if(left>0.009)out.push({t:'Продажа №'+r.id+(r.cp?' · '+r.cp:'')+' не оплачена полностью: остаток '+left+' '+r.cur,w:2});
+    else if(Math.abs(toUsd(r.cur,r.total)-want)<=tol)out.push({t:'Продажа №'+r.id+(r.cp?' · '+r.cp:'')+' на '+r.total+' '+r.cur+' совпадает по сумме с расхождением',w:1})});
+  db.prepare("SELECT name,agent,store,usd,kind FROM ms_docs WHERE applicable=1 AND moment>=? AND moment<? AND usd IS NOT NULL").all(day,addDays(day,1)).forEach(r=>{
+    if(Math.abs(r.usd-want)<=tol)out.push({t:'МойСклад '+r.name+(r.agent?' · '+r.agent:'')+' на $'+r2(r.usd)+' совпадает по сумме',w:1})});
+  return out.sort((a,b)=>b.w-a.w).slice(0,8);
+}
+function finDay(day){
+  const L=dayLines(day);return PLACES.map(p=>shiftCalc(day,p,L[p]));
+}
+function finCurrent(){
+  const cur=Object.fromEntries([...FIAT,'USDT'].map(c=>[c,0])),per=[];
+  for(const p of PLACES){const sh=db.prepare('SELECT * FROM shifts WHERE place=? AND day<=? ORDER BY day DESC LIMIT 1').get(p,today());
+    if(!sh){per.push({place:p,none:1});continue}
+    const calc=shiftCalc(sh.day,p),bal=calc.status=='closed'?calc.cl:calc.exp;
+    for(const c of curOf(p))cur[c]+=bal[c];per.push({place:p,day:sh.day,status:calc.status,bal,stale:diffDays(sh.day,today())})}
+  for(const c of Object.keys(cur))cur[c]=r2(cur[c]);
+  const cashUsd=r2(FIAT.reduce((a,c)=>a+toUsd(c,cur[c]),0));
+  return {cur,cashUsd,usdt:cur.USDT,per};
+}
+function finReport(from,to){
+  const out=[];let cum=0;const month=from.slice(0,7);
+  for(let d=from;d<=to;d=addDays(d,1)){
+    const ms=r2(db.prepare("SELECT COALESCE(SUM(CASE WHEN kind IN ('demand','retail') THEN usd ELSE -usd END),0) s FROM ms_docs WHERE applicable=1 AND moment>=? AND moment<?").get(d,addDays(d,1)).s);
+    const ap=r2(db.prepare("SELECT COALESCE(SUM(total/COALESCE(NULLIF(rate,0),1)),0) s FROM sales WHERE date=?").get(d).s);
+    const L=dayLines(d);let cin=0,outc=0,close=0,usdt=0,diff=0,nsh=0;
+    for(const p of PLACES){const c=shiftCalc(d,p,L[p]);
+      for(const l of c.lines)cin+=toUsd(l.cur,l.amount);for(const m of c.moves)if(m.kind=='out')outc+=toUsd(m.cur,m.amount);
+      if(c.status=='closed'){nsh++;diff+=c.diffUsd;for(const k of curOf(p)){const v=toUsd(k,c.cl[k]);if(p==WALLET)usdt+=v;else close+=v}}}
+    out.push({d,ms,ap,cin:r2(cin),out:r2(outc),close:r2(close),usdt:r2(usdt),diff:r2(diff),nsh});
+  }
+  return out;
+}
+function finAll(q){
+  const day=DATE.test(q.get('day')||'')?q.get('day'):today();
+  const to=day,from=addDays(day,-29);
+  const unresolved=[];
+  for(const r of db.prepare("SELECT day,place FROM shifts WHERE resolved=0 ORDER BY day DESC LIMIT 120").all()){const c=shiftCalc(r.day,r.place);if(c.bad)unresolved.push({day:r.day,place:r.place,diffUsd:c.diffUsd,openUsd:c.openUsd})}
+  const deb=debtRows(),sum=dir=>r2(deb.filter(d=>d.dir==dir).reduce((a,d)=>a+toUsd(d.cur,d.left),0));
+  return {day,places:finDay(day),current:finCurrent(),unresolved,report:finReport(from,to),debts:{owe_us:sum('owe_us'),we_owe:sum('we_owe'),n_us:deb.filter(d=>d.dir=='owe_us').length,n_we:deb.filter(d=>d.dir=='we_owe').length},settings:{ms_cash:!!get('fin_ms_cash',true)},PLACES,rates:{RUB:effRate('RUB')||0,AED:effRate('AED')||0}};
+}
+function cleanAmts(o,place){const r={};for(const c of curOf(place)){const v=o&&o[c]===''||o==null||o[c]==null?0:num(o[c]);if(!Number.isFinite(v))throw new Bad('Сумма указана неверно: '+c);r[c]=r2(v)}return JSON.stringify(r)}
+function shiftOpen(u,b){
+  const day=b.day,place=b.place;if(!DATE.test(day)||!PLACES.includes(place))throw new Bad('Укажите дату и место');if(day>today())throw new Bad('Дата в будущем');
+  if(db.prepare('SELECT 1 FROM shifts WHERE day=? AND place=?').get(day,place))throw new Bad('Смена за этот день уже открыта');
+  db.prepare("INSERT INTO shifts(day,place,status,o,opened,opened_by) VALUES(?,?,'open',?,?,?)").run(day,place,cleanAmts(b.o,place),Date.now(),u.id);
+  return {ok:1};
+}
+function shiftClose(u,b){
+  const sh=db.prepare('SELECT * FROM shifts WHERE day=? AND place=?').get(b.day,b.place);if(!sh)throw new Bad('Смена не открыта. Сначала внесите остаток на открытии');
+  if(sh.status=='closed')throw new Bad('Смена уже закрыта');
+  db.prepare("UPDATE shifts SET status='closed',c=?,closed=?,closed_by=?,note=?,resolved=0 WHERE id=?").run(cleanAmts(b.c,sh.place),Date.now(),u.id,str(b.note,500)||sh.note,sh.id);
+  const c=shiftCalc(sh.day,sh.place);return {ok:1,diffUsd:c.diffUsd,bad:c.bad};
+}
+function shiftNote(u,b){const sh=db.prepare('SELECT * FROM shifts WHERE id=?').get(+b.id);if(!sh)throw new Bad('Не найдено',404);
+  db.prepare('UPDATE shifts SET note=?,resolved=? WHERE id=?').run(str(b.note,500),b.resolved?1:0,sh.id);return {ok:1}}
+function shiftReopen(u,b){if(u.role!='owner')throw new Bad('Только владелец может переоткрыть смену',403);const sh=db.prepare('SELECT id FROM shifts WHERE id=?').get(+b.id);if(!sh)throw new Bad('Не найдено',404);
+  db.prepare("UPDATE shifts SET status='open',c=NULL,closed=NULL,closed_by=NULL,resolved=0 WHERE id=?").run(sh.id);return {ok:1}}
+function cashMove(u,b){
+  const day=b.day,place=b.place,kind=b.kind=='out'?'out':'in',amount=num(b.amount),cur=String(b.cur||'');
+  if(!DATE.test(day)||!PLACES.includes(place))throw new Bad('Укажите дату и место');if(!curOf(place).includes(cur))throw new Bad('Для «'+place+'» доступны: '+curOf(place).join(', '));
+  if(!(amount>0))throw new Bad('Укажите сумму больше нуля');const title=str(b.title,120);if(!title)throw new Bad('Укажите, за что (например: аренда, выдача, обмен)');
+  if(db.prepare("SELECT 1 FROM shifts WHERE day=? AND place=? AND status='closed'").get(day,place))throw new Bad('Смена закрыта. Попросите владельца переоткрыть её');
+  const id=+b.id||0;
+  if(id)db.prepare('UPDATE cash_moves SET day=?,place=?,kind=?,cur=?,amount=?,title=? WHERE id=?').run(day,place,kind,cur,r2(amount),title,id);
+  else db.prepare('INSERT INTO cash_moves(day,place,kind,cur,amount,title,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(day,place,kind,cur,r2(amount),title,u.id,Date.now());
+  return {ok:1};
+}
+
+function dataFor(u){
+  const adm=isAdm(u);
+  const stock=get('stock',[]).map(x=>adm?x:{n:x.n,c:x.c,q:x.q,res:x.res,tr:x.tr,p:x.p,days:x.days});
+  const cps=db.prepare('SELECT * FROM cps ORDER BY name COLLATE NOCASE').all().map(c=>({...c})).filter(c=>adm||c.type!='supplier');
+  const duties=id=>db.prepare('SELECT duties FROM users WHERE id=?').get(id)?.duties||'';
+  const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 AND (?=1 OR id=?) ORDER BY id').all(adm?1:0,u.id).map(x=>({...x})),tasks:db.prepare('SELECT * FROM tasks WHERE (COALESCE(kind,\'task\')!=\'note\' AND (?=1 OR assignee=?)) OR creator=? OR assignee=? ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(adm?1:0,u.id,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
+  if(adm){d.cpstat=cpStats()}
+  try{d.rec=recommend()}catch{d.rec=[]}
+  try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
+  if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.debts=debtRows()}
+  if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
+  if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last FROM users ORDER BY id').all().map(x=>({...x}));
+  return d;
+}
+
+/* ---------- запись данных ---------- */
+function items(arr,what){
+  const it=(Array.isArray(arr)?arr:[]).slice(0,80).map(i=>({name:str(i.name,200),qty:num(i.qty),price:num(i.price)})).filter(i=>i.name);
+  if(!it.length)throw new Bad('Добавьте хотя бы одну позицию');
+  for(const i of it)if(!(i.qty>0)||!(i.price>=0))throw new Bad('Проверьте количество и цену: «'+i.name+'»');
+  return it;
+}
+const cpCheck=id=>{if(!id)return null;const c=db.prepare('SELECT id FROM cps WHERE id=?').get(+id);if(!c)throw new Bad('Контрагент не найден');return +id};
+function saveSale(u,b){
+  const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
+  const date=DATE.test(b.date)?b.date:today(),cur=CUR.includes(b.cur)?b.cur:'USD';
+  let rate=cur=='USD'?1:(isAdm(u)&&+b.rate>0?+b.rate:needRate(cur));
+  const it=items(b.items),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
+  const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
+  return tx(()=>{
+    let sid=id;
+    if(id){
+      if(!db.prepare('SELECT id FROM sales WHERE id=?').get(id))throw new Bad('Продажа не найдена',404);
+      db.prepare('UPDATE sales SET date=?,cp_id=?,city=?,cur=?,rate=?,method=?,total=?,note=? WHERE id=?').run(date,cp,city,cur,rate,method,total,note,id);
+      db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);
+    }else{
+      sid=Number(db.prepare('INSERT INTO sales(date,cp_id,city,cur,rate,method,total,note,user_id,created) VALUES(?,?,?,?,?,?,?,?,?,?)').run(date,cp,city,cur,rate,method,total,note,u.id,Date.now()).lastInsertRowid);
+    }
+    const ins=db.prepare('INSERT INTO sale_items(sale_id,name,qty,price) VALUES(?,?,?,?)');
+    it.forEach(i=>ins.run(sid,i.name,i.qty,i.price));
+    if(!id){
+      let paid=b.paid===''||b.paid==null?total:num(b.paid);if(!Number.isFinite(paid))paid=total;
+      paid=r2(Math.min(Math.max(paid,0),total));
+      if(paid>0)db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run('sale',sid,date,paid,method,'При продаже',u.id,Date.now());
+    }
+    return {id:sid};
+  });
+}
+const STAT=['Заказан','В пути','Таможня','Получен'];
+function savePurchase(u,b){
+  if(!isAdm(u))throw new Bad('Нет прав',403);
+  const id=+b.id||0,date=DATE.test(b.date)?b.date:today(),cur=CUR.includes(b.cur)?b.cur:'USD',rate=cur=='USD'?1:(+b.rate>0?+b.rate:needRate(cur));
+  const it=items(b.items),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
+  const status=STAT.includes(b.status)?b.status:'Заказан',eta=DATE.test(b.eta)?b.eta:'';
+  let fid=str(b.file_id,40),fname=str(b.file_name,160);
+  if(fid&&(!/^[a-f0-9]{32}$/.test(fid)||!existsSync(DIR+'/files/'+fid)))throw new Bad('Файл инвойса не найден, загрузите его заново');
+  if(!fid)fname='';
+  return tx(()=>{
+    let pid=id;
+    if(id){
+      const old=db.prepare('SELECT file_id FROM purchases WHERE id=?').get(id);if(!old)throw new Bad('Закупка не найдена',404);
+      db.prepare('UPDATE purchases SET rate=?,date=?,cp_id=?,inv_no=?,cur=?,status=?,eta=?,total=?,note=?,file_id=?,file_name=? WHERE id=?').run(rate,date,cp,str(b.inv_no,60),cur,status,eta,total,str(b.note,500),fid,fname,id);
+      db.prepare('DELETE FROM purchase_items WHERE purchase_id=?').run(id);
+      if(old.file_id&&old.file_id!=fid)try{unlinkSync(DIR+'/files/'+old.file_id)}catch{}
+    }else{
+      pid=Number(db.prepare('INSERT INTO purchases(rate,date,cp_id,inv_no,cur,status,eta,total,note,file_id,file_name,user_id,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(rate,date,cp,str(b.inv_no,60),cur,status,eta,total,str(b.note,500),fid,fname,u.id,Date.now()).lastInsertRowid);
+    }
+    const ins=db.prepare('INSERT INTO purchase_items(purchase_id,name,qty,price) VALUES(?,?,?,?)');
+    it.forEach(i=>ins.run(pid,i.name,i.qty,i.price));
+    if(!id){
+      let paid=num(b.paid);if(!Number.isFinite(paid))paid=0;paid=r2(Math.min(Math.max(paid,0),total));
+      if(paid>0)db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run('purchase',pid,date,paid,'','При заказе',u.id,Date.now());
+    }
+    return {id:pid};
+  });
+}
+const GRP=['top','big','standard','daily','small'];
+let CPS_C={t:0,v:null};
+function cpStats(){
+  if(CPS_C.v&&Date.now()-CPS_C.t<5*60000)return CPS_C.v;
+  const d90=mskTime(90*864e5).slice(0,10),d30=mskTime(30*864e5).slice(0,10),st={};
+  const cps=db.prepare("SELECT id,name,type FROM cps").all(),byName=new Map(cps.map(c=>[c.name.trim().toLowerCase(),c.id]));
+  const add=(id,u,n,days)=>{const o=st[id]||(st[id]={u:0,n:0,days:new Set()});o.u+=u;o.n+=n;days.forEach(x=>o.days.add(x))};
+  const md={};for(const r of db.prepare("SELECT agent,kind,COALESCE(usd,0) u,substr(moment,1,10) d FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)>=?").all(d90)){const id=byName.get(String(r.agent||'').trim().toLowerCase());if(!id)continue;add(id,r.kind=='return'?-r.u:r.u,r.kind=='return'?0:1,r.kind!='return'&&r.d>=d30?[r.d]:[])}
+  for(const r of db.prepare("SELECT cp_id,cur,total,rate,date FROM sales WHERE cp_id IS NOT NULL AND date>=?").all(d90)){const u=r.cur=='USD'||r.cur=='USDT'?r.total:(r.rate>0?r.total/r.rate:toUsd(r.cur,r.total));add(r.cp_id,u||0,1,r.date>=d30?[r.date]:[])}
+  const act=Object.entries(st).filter(([id,o])=>o.u>0).sort((a,b)=>b[1].u-a[1].u),nB=Math.max(0,Math.ceil(act.length*0.2)),out={};
+  act.forEach(([id,o],i)=>{let g=i<10?'top':i<10+nB?'big':o.days.size>=8?'daily':i>=act.length*0.7?'small':'standard';out[id]={u:r2(o.u),n:o.n,d:o.days.size,auto:g}});
+  for(const [id,o] of Object.entries(st))if(!out[id])out[id]={u:r2(o.u),n:o.n,d:o.days.size,auto:'small'};
+  CPS_C={t:Date.now(),v:out};return out;
+}
+function cpGroup(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const g=GRP.includes(b.grp)?b.grp:'';const ids=(Array.isArray(b.ids)?b.ids:[b.id]).map(x=>+x).filter(x=>x>0).slice(0,5000);
+  tx(()=>{const up=db.prepare('UPDATE cps SET grp=? WHERE id=?');ids.forEach(id=>up.run(g,id))});return {n:ids.length}}
+function saveCp(u,b){
+  const id=+b.id||0,name=str(b.name,120);if(!name)throw new Bad('Укажите название или имя');
+  let type=['client','supplier','both'].includes(b.type)?b.type:'client';
+  if(!isAdm(u)){if(id)throw new Bad('Менеджер может только добавлять контрагентов',403);type='client'}
+  const phone=str(b.phone,40),note=str(b.note,500),grp=isAdm(u)&&GRP.includes(b.grp)?b.grp:'';
+  if(id){if(!db.prepare('SELECT id FROM cps WHERE id=?').get(id))throw new Bad('Контрагент не найден',404);db.prepare('UPDATE cps SET name=?,type=?,phone=?,note=?,grp=? WHERE id=?').run(name,type,phone,note,grp,id);return {id}}
+  return {id:Number(db.prepare('INSERT INTO cps(name,type,phone,note,created,grp) VALUES(?,?,?,?,?,?)').run(name,type,phone,note,Date.now(),grp).lastInsertRowid)};
+}
+function saveDebt(u,b){
+  if(!isAdm(u))throw new Bad('Нет прав',403);
+  const dir=b.dir=='we_owe'?'we_owe':'owe_us',amount=num(b.amount),dc=CUR.includes(b.cur)?b.cur:'USD';if(!(amount>0))throw new Bad('Укажите сумму долга');
+  return {id:Number(db.prepare('INSERT INTO debts(rate,dir,cp_id,cur,amount,date,note,user_id,created) VALUES(?,?,?,?,?,?,?,?,?)').run(dc=='USD'?1:(+b.rate>0?+b.rate:needRate(dc)),dir,cpCheck(b.cp_id),dc,r2(amount),DATE.test(b.date)?b.date:today(),str(b.note,500),u.id,Date.now()).lastInsertRowid)};
+}
+function docLeft(kind,ref){
+  const t={sale:['sales','total'],purchase:['purchases','total'],debt:['debts','amount']}[kind];if(!t)throw new Bad('Неизвестный тип документа');
+  const d=db.prepare(`SELECT * FROM ${t[0]} WHERE id=?`).get(ref);if(!d)throw new Bad('Документ не найден',404);
+  const paid=db.prepare('SELECT COALESCE(SUM(amount),0) s FROM payments WHERE kind=? AND ref=?').get(kind,ref).s;
+  return {doc:d,left:r2(d[t[1]]-paid)};
+}
+function pay(u,b){
+  const kind=String(b.kind),ref=+b.ref,{doc,left}=docLeft(kind,ref);
+  if(kind=='sale'){if(!isAdm(u)&&doc.user_id!=u.id)throw new Bad('Нет прав',403)}else if(!isAdm(u))throw new Bad('Нет прав',403);
+  const amount=num(b.amount);if(!(amount>0))throw new Bad('Укажите сумму');
+  if(amount>left+0.01)throw new Bad('Сумма больше остатка долга ('+left+')');
+  db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(kind,ref,DATE.test(b.date)?b.date:today(),r2(amount),str(b.method,30),str(b.note,200),u.id,Date.now());
+  return {ok:1};
+}
+function del(u,b){
+  const t=String(b.t),id=+b.id;
+  if(t=='task'){
+    const o=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!o)throw new Bad('Не найдено',404);
+    if(!isAdm(u)&&o.creator!=u.id)throw new Bad('Нет прав',403);
+    db.prepare('DELETE FROM tasks WHERE id=?').run(id);
+  }else if(t=='sale'){
+    const s=db.prepare('SELECT * FROM sales WHERE id=?').get(id);if(!s)throw new Bad('Не найдено',404);
+    if(!isAdm(u)&&!(s.user_id==u.id&&Date.now()-s.created<30*60000))throw new Bad('Менеджер может удалить свою продажу только в первые 30 минут',403);
+    tx(()=>{db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='sale' AND ref=?").run(id);db.prepare('DELETE FROM sales WHERE id=?').run(id)});
+  }else{
+    if(!isAdm(u))throw new Bad('Нет прав',403);
+    if(t=='purchase'){
+      const p=db.prepare('SELECT * FROM purchases WHERE id=?').get(id);if(!p)throw new Bad('Не найдено',404);
+      tx(()=>{db.prepare('DELETE FROM purchase_items WHERE purchase_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='purchase' AND ref=?").run(id);db.prepare('DELETE FROM purchases WHERE id=?').run(id)});
+      if(p.file_id)try{unlinkSync(DIR+'/files/'+p.file_id)}catch{}
+    }else if(t=='move'){const m=db.prepare('SELECT * FROM cash_moves WHERE id=?').get(id);if(!m)throw new Bad('Не найдено',404);if(db.prepare("SELECT 1 FROM shifts WHERE day=? AND place=? AND status='closed'").get(m.day,m.place))throw new Bad('Смена закрыта, удалить нельзя');db.prepare('DELETE FROM cash_moves WHERE id=?').run(id)
+    }else if(t=='debt'){tx(()=>{db.prepare("DELETE FROM payments WHERE kind='debt' AND ref=?").run(id);db.prepare('DELETE FROM debts WHERE id=?').run(id)})}
+    else if(t=='payment'){db.prepare('DELETE FROM payments WHERE id=?').run(id)}
+    else if(t=='cp'){
+      const n=db.prepare('SELECT (SELECT COUNT(*) FROM sales WHERE cp_id=?)+(SELECT COUNT(*) FROM purchases WHERE cp_id=?)+(SELECT COUNT(*) FROM debts WHERE cp_id=?) n').get(id,id,id).n;
+      if(n)throw new Bad('Нельзя удалить: с этим контрагентом связано записей — '+n,409);
+      db.prepare('DELETE FROM cps WHERE id=?').run(id);
+    }else throw new Bad('Неизвестный тип');
+  }
+  return {ok:1};
+}
+const TS=['todo','doing','done'];
+const TK=['task','note','reminder'],COL=['','y','g','b','p','r'],REP=['','daily','weekly','monthly'];
+function cleanItems(x){let a=x;if(typeof a=='string'){try{a=JSON.parse(a)}catch{a=[]}}if(!Array.isArray(a))return '[]';
+  return JSON.stringify(a.slice(0,60).map(i=>({t:str(i&&i.t,160),d:i&&i.d?1:0})).filter(i=>i.t))}
+function saveTask(u,b){
+  const id=+b.id||0,title=str(b.title,200),descr=str(b.descr,3000),due=DATE.test(b.due)?b.due:'',prio=[0,1,2].includes(+b.prio)?+b.prio:1;
+  const kind=TK.includes(b.kind)?b.kind:'task',color=COL.includes(b.color)?b.color:'',pinned=b.pinned?1:0,items=cleanItems(b.items);
+  const tm=/^([01]\d|2[0-3]):[0-5]\d$/.test(b.due_time||'')?b.due_time:'',rep=REP.includes(b.repeat)?b.repeat:'';
+  if(!title)throw new Bad('Напишите заголовок');
+  if(rep&&!due)throw new Bad('Для повтора укажите дату');
+  let as=+b.assignee||u.id;
+  if(!isAdm(u)||kind=='note')as=u.id;
+  const t=db.prepare('SELECT id FROM users WHERE id=? AND active=1').get(as);if(!t)throw new Bad('Сотрудник не найден');
+  if(id){
+    const o=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!o)throw new Bad('Не найдено',404);
+    if(!isAdm(u)&&o.creator!=u.id)throw new Bad('Нет прав',403);
+    if(o.kind=='note'&&o.creator!=u.id)throw new Bad('Это личная заметка другого сотрудника',403);
+    db.prepare('UPDATE tasks SET title=?,descr=?,assignee=?,due=?,prio=?,kind=?,color=?,pinned=?,items=?,due_time=?,repeat=? WHERE id=?').run(title,descr,as,due,prio,kind,color,pinned,items,tm,rep,id);return {id};
+  }
+  return {id:Number(db.prepare('INSERT INTO tasks(title,descr,assignee,creator,due,prio,status,created,kind,color,pinned,items,due_time,repeat) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(title,descr,as,u.id,due,prio,'todo',Date.now(),kind,color,pinned,items,tm,rep).lastInsertRowid)};
+}
+function nextDue(d,rep){const [y,m,dd]=d.split('-').map(Number);if(rep=='daily'||rep=='weekly'){const t=new Date(d+'T00:00:00Z');t.setUTCDate(t.getUTCDate()+(rep=='daily'?1:7));return t.toISOString().slice(0,10)}
+  const ny=m==12?y+1:y,nm=m==12?1:m+1,dim=new Date(Date.UTC(ny,nm,0)).getUTCDate();return ny+'-'+String(nm).padStart(2,'0')+'-'+String(Math.min(dd,dim)).padStart(2,'0')}
+function taskStatus(u,b){
+  const o=db.prepare('SELECT * FROM tasks WHERE id=?').get(+b.id);if(!o)throw new Bad('Не найдено',404);
+  if(!isAdm(u)&&o.assignee!=u.id)throw new Bad('Нет прав',403);
+  if(o.kind=='note'&&o.creator!=u.id&&o.assignee!=u.id)throw new Bad('Нет прав',403);
+  if(b.items!==undefined){db.prepare('UPDATE tasks SET items=? WHERE id=?').run(cleanItems(b.items),o.id);if(b.status===undefined)return {ok:1}}
+  if(b.pin!==undefined&&b.status===undefined){db.prepare('UPDATE tasks SET pinned=? WHERE id=?').run(b.pin?1:0,o.id);return {ok:1}}
+  if(!TS.includes(b.status))throw new Bad('Неверный статус');
+  if(b.status=='done'&&o.repeat&&o.due){let d=nextDue(o.due,o.repeat);const t0=today();for(let k=0;k<400&&d<=t0;k++)d=nextDue(d,o.repeat);
+    const its=JSON.parse(o.items||'[]').map(i=>({t:i.t,d:0}));
+    db.prepare("UPDATE tasks SET due=?,status='todo',done_at=NULL,done_n=done_n+1,items=? WHERE id=?").run(d,JSON.stringify(its),o.id);return {ok:1,next:d}}
+  db.prepare('UPDATE tasks SET status=?,done_at=? WHERE id=?').run(b.status,b.status=='done'?Date.now():null,o.id);return {ok:1};
+}
+function saveUser(me,b){
+  const id=+b.id||0,login=str(b.login,40).toLowerCase(),name=str(b.name,80),role=b.role,pw=String(b.password||'');
+  if(!/^[a-z0-9._-]{3,40}$/.test(login))throw new Bad('Логин: 3–40 символов, латиница, цифры, точка, дефис');
+  if(!name)throw new Bad('Укажите имя');
+  if(!['owner','admin','manager'].includes(role))throw new Bad('Неверная роль');
+  const active=b.active===0||b.active===false||b.active==='0'?0:1;
+  if(pw&&pw.length<8)throw new Bad('Пароль не короче 8 символов');
+  const dup=db.prepare('SELECT id FROM users WHERE login=? AND id!=?').get(login,id);if(dup)throw new Bad('Такой логин уже занят');
+  if(id){
+    if(!db.prepare('SELECT id FROM users WHERE id=?').get(id))throw new Bad('Сотрудник не найден',404);
+    if(id==me.id&&(role!='owner'||!active))throw new Bad('Нельзя понизить или отключить самого себя');
+    db.prepare('UPDATE users SET login=?,name=?,role=?,active=? WHERE id=?').run(login,name,role,active,id);
+    if('duties' in b)db.prepare('UPDATE users SET duties=? WHERE id=?').run(str(b.duties,2000),id);
+    if(pw)setPw(id,pw);return {id};
+  }
+  if(!pw)throw new Bad('Задайте пароль (не короче 8 символов)');
+  const salt=crypto.randomBytes(16).toString('hex');
+  const nid=Number(db.prepare('INSERT INTO users(login,name,role,salt,hash,active,created) VALUES(?,?,?,?,?,?,?)').run(login,name,role,salt,hashPw(pw,salt),active,Date.now()).lastInsertRowid);
+  if(b.duties)db.prepare('UPDATE users SET duties=? WHERE id=?').run(str(b.duties,2000),nid);
+  return {id:nid};
+}
+
+/* ---------- HTTP ---------- */
+const html=readFileSync(new URL('./public/index.html',import.meta.url));
+const FT={pdf:'application/pdf',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',heic:'image/heic',xls:'application/vnd.ms-excel',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',csv:'text/csv',doc:'application/msword',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',txt:'text/plain'};
+const SEC={'x-content-type-options':'nosniff','x-frame-options':'DENY','referrer-policy':'no-referrer'};
+const CSP="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'";
+const readBody=(q,max)=>new Promise((res,rej)=>{const ch=[];let n=0,over=false;q.on('data',x=>{n+=x.length;if(n>max)over=true;else ch.push(x)});q.on('end',()=>over?rej(new Bad('Файл слишком большой (максимум 10 МБ)',413)):res(Buffer.concat(ch)));q.on('error',rej)});
+const json=async q=>{try{return JSON.parse((await readBody(q,1e6)).toString()||'{}')}catch(e){if(e instanceof Bad)throw e;return {}}};
+const fails={};
+
+http.createServer(async(q,s)=>{
+  const url=new URL(q.url,'http://x'),p=url.pathname,https=q.headers['x-forwarded-proto']=='https';
+  const j=(c,o,h={})=>{s.writeHead(c,{'content-type':'application/json','cache-control':'no-store',...SEC,...h});s.end(JSON.stringify(o))};
+  try{
+    if(p=='/'){s.writeHead(200,{'content-type':'text/html;charset=utf-8','cache-control':'no-store','content-security-policy':CSP,...SEC});return s.end(html)}
+    if(p=='/health')return j(200,{ok:1});
+    if(p=='/api/login'&&q.method=='POST'){
+      const ip=String(q.headers['x-forwarded-for']||q.socket.remoteAddress).split(',').pop().trim();
+      fails[ip]=(fails[ip]||[]).filter(t=>Date.now()-t<6e5);
+      if(fails[ip].length>=10)return j(429,{err:'Слишком много попыток, подождите 10 минут'});
+      const b=await json(q),u=db.prepare('SELECT * FROM users WHERE login=?').get(str(b.login,40).toLowerCase());
+      if(!u)hashPw('x','0000000000000000');
+      if(!u||!u.active||!checkPw(u,String(b.password||''))){fails[ip].push(Date.now());return j(401,{err:'Неверный логин или пароль'})}
+      db.prepare('UPDATE users SET last=? WHERE id=?').run(Date.now(),u.id);
+      return j(200,{ok:1},{'set-cookie':cookie(u,https)});
+    }
+    if(p=='/api/logout')return j(200,{ok:1},{'set-cookie':'sm=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'});
+    const me=userFrom(q.headers.cookie);
+    if(!me)return j(401,{err:'auth'});
+    const POST=q.method=='POST';
+    if(p=='/api/data')return j(200,dataFor(me));
+    if(p=='/api/sync'&&POST){if(!isAdm(me))throw new Bad('Нет прав',403);if(!busy){const b=await json(q);if(b.full){put('ms_full',0);put('po_full',0)}sync()}return j(200,{started:1})}
+    if(p=='/api/balance'){if(me.role!='owner')throw new Bad('Только владелец',403);return j(200,balance(url.searchParams))}
+    if(p=='/api/sheet-config'&&POST){
+      if(me.role!='owner')throw new Bad('Только владелец',403);const b=await json(q);
+      const ids=[...new Set((Array.isArray(b.links)?b.links:String(b.links||'').split(/\s+/)).map(sheetId).filter(Boolean))].slice(0,12);
+      if(!ids.length)throw new Bad('Не нашёл ссылку на Google Таблицу. Скопируйте адрес из браузера целиком');
+      put('sheets',ids);syncSheets(true);return j(200,{ids})}
+    if(p=='/api/sheet-sync'&&POST){if(me.role!='owner')throw new Bad('Только владелец',403);syncSheets(true);return j(200,{started:1})}
+    if(p=='/api/sheet-upload'&&POST){
+      if(me.role!='owner')throw new Bad('Только владелец',403);
+      const n=storeWorkbook(await readBody(q,40e6),'upload');if(!n)throw new Bad('В файле нет листов с датами вида 18.12.2026');
+      put('sheet_status',{t:Date.now(),ok:true,err:'',days:n,manual:1});return j(200,{days:n})}
+    if(p=='/api/rates'&&POST){
+      if(me.role!='owner')throw new Bad('Только владелец',403);const b=await json(q),r={RUB:Math.max(0,num(b.RUB)||0),AED:Math.max(0,num(b.AED)||0),EUR:Math.max(0,num(b.EUR)||0),CNY:Math.max(0,num(b.CNY)||0)};put('rates',r);if(b.auto!==undefined){const mk=num(b.mk);put('rub_src',{auto:b.auto?1:0,mk:Number.isFinite(mk)&&mk>-20&&mk<20?mk:0.3})}if(b.auto)await rapiraSync();return j(200,r)}
+    if(p=='/api/analytics'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,await analytics(url.searchParams))}
+    if(p=='/api/ms-docs'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,docsList(url.searchParams))}
+    if(p=='/api/ms-export'){if(!isAdm(me))throw new Bad('Нет прав',403);s.writeHead(200,{'content-type':'text/csv;charset=utf-8','content-disposition':'attachment; filename="moysklad-sales.csv"','cache-control':'no-store',...SEC});return s.end(exportCsv(url.searchParams))}
+    if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
+    if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
+    if(p=='/api/purchase-status'&&POST){
+      if(!isAdm(me))throw new Bad('Нет прав',403);const b=await json(q);if(!STAT.includes(b.status))throw new Bad('Неверный статус');
+      db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b.status,+b.id);return j(200,{ok:1});
+    }
+    if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
+    if(p=='/api/today')return j(200,todayRep(me,url.searchParams));
+    if(p=='/api/po-one'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,poOne(url.searchParams.get('id')))}
+    if(p=='/api/po-edit'&&POST)return j(200,poEdit(me,await json(q)));
+    if(p=='/api/po-revert'&&POST)return j(200,poRevert(me,await json(q)));
+    if(p=='/api/invoice-parse'&&POST)return j(200,await invoiceParse(me,await json(q)));
+    if(p=='/api/cp-group'&&POST)return j(200,cpGroup(me,await json(q)));
+    if(p=='/api/comment'&&POST)return j(200,cmtSave(me,await json(q)));
+    if(p=='/api/profit'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,await profitProducts(url.searchParams))}
+    if(p=='/api/chats')return j(200,chatList(url.searchParams));
+    if(p=='/api/chat')return j(200,chatOne(url.searchParams.get('id'),url.searchParams.get('read')=='1'));
+    if(p=='/api/chat-send'&&POST){const b=await json(q),t=str(b.text,4000);if(!t)throw new Bad('Пустое сообщение');await tgSend(str(b.id,64),t,'staff',me.name);if(b.take)db.prepare("UPDATE chats SET mode='human' WHERE id=?").run(str(b.id,64));db.prepare("UPDATE chats SET flag='',unread=0 WHERE id=?").run(str(b.id,64));return j(200,chatOne(str(b.id,64),true))}
+    if(p=='/api/chat-mode'&&POST){const b=await json(q),id=str(b.id,64);if(!['ai','human'].includes(b.mode))throw new Bad('Неверный режим');db.prepare("UPDATE chats SET mode=?,human_until=0"+(b.clear?",flag=''":"")+" WHERE id=?").run(b.mode,id);if(b.mode=='ai'&&b.reply)aiReply(id).catch(()=>0);return j(200,chatOne(id,true))}
+    if(p=='/api/chat-flag'&&POST){const b=await json(q);db.prepare("UPDATE chats SET flag='' WHERE id=?").run(str(b.id,64));return j(200,{ok:1})}
+    if(p=='/api/chat-draft'&&POST){const b=await json(q);return j(200,await aiAsk(str(b.id,64)))}
+    if(p=='/api/ai'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,POST?await aiSettings(me,await json(q)):aiStatus(me))}
+    if(p=='/api/assist'&&POST)return j(200,await assist(me,await json(q)));
+    if(p=='/api/sup-feed')return j(200,supFeed(me,url.searchParams));
+    if(p=='/api/po-feed'){return j(200,poFeed(me,url.searchParams))}
+    if(p.startsWith('/api/fin')||p.startsWith('/api/shift')||p=='/api/cash-move'){
+      if(!isAdm(me))throw new Bad('Нет прав',403);
+      if(p=='/api/fin'){try{return j(200,finAll(url.searchParams))}catch(e){if(e instanceof Bad)throw e;console.error('fin:',e&&e.stack||e);throw new Bad('Финансы: '+String(e&&e.message||e).slice(0,160)+' (подробности в логах сервера)',500)}}
+      if(!POST)throw new Bad('Нет',404);const b=await json(q);
+      if(p=='/api/shift-open')return j(200,shiftOpen(me,b));if(p=='/api/shift-close')return j(200,shiftClose(me,b));if(p=='/api/shift-note')return j(200,shiftNote(me,b));
+      if(p=='/api/shift-reopen')return j(200,shiftReopen(me,b));if(p=='/api/cash-move')return j(200,cashMove(me,b));
+      if(p=='/api/fin-settings'){if(me.role!='owner')throw new Bad('Только владелец',403);put('fin_ms_cash',!!b.ms_cash);return j(200,{ok:1})}
+    }
+    if(p=='/api/day'&&POST){if(me.role!='owner')throw new Bad('Нет прав',403);return j(200,saveDay(me,await json(q)))}
+    if(p=='/api/day-del'&&POST)return j(200,delDay(me,await json(q)));
+    if(p=='/api/day-draft'){if(me.role!='owner')throw new Bad('Нет прав',403);return j(200,dayDraft(url.searchParams))}
+    if(p=='/api/task'&&POST)return j(200,saveTask(me,await json(q)));
+    if(p=='/api/task-status'&&POST)return j(200,taskStatus(me,await json(q)));
+    if(p=='/api/cp'&&POST)return j(200,saveCp(me,await json(q)));
+    if(p=='/api/debt'&&POST)return j(200,saveDebt(me,await json(q)));
+    if(p=='/api/pay'&&POST)return j(200,pay(me,await json(q)));
+    if(p=='/api/delete'&&POST)return j(200,del(me,await json(q)));
+    if(p=='/api/user'&&POST){if(me.role!='owner')throw new Bad('Только владелец управляет сотрудниками',403);return j(200,saveUser(me,await json(q)))}
+    if(p=='/api/password'&&POST){
+      const b=await json(q),np=String(b.new||'');
+      if(!checkPw(me,String(b.old||'')))throw new Bad('Текущий пароль указан неверно');
+      if(np.length<8)throw new Bad('Новый пароль не короче 8 символов');
+      setPw(me.id,np);const u2=db.prepare('SELECT * FROM users WHERE id=?').get(me.id);
+      return j(200,{ok:1},{'set-cookie':cookie(u2,https)});
+    }
+    if(p=='/api/upload'&&POST){
+      if(!isAdm(me))throw new Bad('Нет прав',403);
+      const name=str(url.searchParams.get('name'),120)||'file',ext=(name.split('.').pop()||'').toLowerCase();
+      if(!FT[ext])throw new Bad('Этот тип файла не поддерживается. Подойдут: PDF, фото, Excel, Word, CSV, TXT');
+      const buf=await readBody(q,10*1024*1024);if(!buf.length)throw new Bad('Файл пустой');
+      const id=crypto.randomBytes(16).toString('hex');writeFileSync(DIR+'/files/'+id,buf);return j(200,{id,name});
+    }
+    if(p.startsWith('/api/file/')){
+      if(!isAdm(me))throw new Bad('Нет прав',403);
+      const id=p.slice(10),row=/^[a-f0-9]{32}$/.test(id)&&db.prepare('SELECT file_name FROM purchases WHERE file_id=?').get(id);
+      if(!row||!existsSync(DIR+'/files/'+id))throw new Bad('Файл не найден',404);
+      const ext=row.file_name.split('.').pop().toLowerCase(),img=['jpg','jpeg','png','webp'].includes(ext);
+      s.writeHead(200,{'content-type':FT[ext]||'application/octet-stream','content-disposition':(img?'inline':'attachment')+"; filename*=UTF-8''"+encodeURIComponent(row.file_name),'cache-control':'private, no-store',...SEC});
+      return s.end(readFileSync(DIR+'/files/'+id));
+    }
     j(404,{err:'not found'});
-  }catch(e){console.error(e);j(500,{err:'server'})}
+  }catch(e){
+    if(e instanceof Bad)return j(e.code,{err:e.message});
+    console.error(e);j(500,{err:'Ошибка сервера'});
+  }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
-sync();setInterval(sync,SYNC_MIN*60000);
+sync();setInterval(sync,SYNC_MIN*60000);tgLoop();rapiraSync();setInterval(rapiraSync,5*60000);
 SM_EOF
 cat > package.json <<'SM_EOF'
 {"name":"sm-crm","version":"1.0.0","type":"module","private":true,"scripts":{"start":"node server.js"}}
@@ -82,6 +1294,7 @@ SM_EOF
 cat > Dockerfile <<'SM_EOF'
 FROM node:24-slim
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils && rm -rf /var/lib/apt/lists/*
 COPY package.json server.js ./
 COPY public ./public
 ENV DATA_DIR=/data
@@ -94,7 +1307,7 @@ services:
     restart: unless-stopped
     env_file: .env
     volumes: ["data:/data"]
-    ports: ["3000:3000"]
+    ports: ["${HTTP_PORT:-80}:3000","3000:3000"]
   caddy:
     image: caddy:2
     profiles: ["https"]
@@ -113,82 +1326,934 @@ cat > Caddyfile <<'SM_EOF'
 }
 SM_EOF
 cat > .env.example <<'SM_EOF'
-MOYSKLAD_TOKEN=вставьте_токен_только_для_чтения
-ADMIN_PASSWORD=придумайте_длинный_пароль
-SESSION_SECRET=случайная_строка_32_символа
+# Токен МойСклад (только чтение) — необязательно, можно оставить пустым
+MOYSKLAD_TOKEN=
+# Пароль владельца (логин owner), не короче 8 символов. Нужен только при первом запуске
+ADMIN_PASSWORD=
+SESSION_SECRET=случайная_строка_не_короче_16_символов
 SYNC_MIN=10
 DOMAIN=
+# Порт сайта без :3000. По умолчанию 80. Если включаете HTTPS с доменом (profile https), поставьте 8080
+HTTP_PORT=80
+# Необязательно: токен Telegram-бота и ключ Claude API. Их удобнее ввести в софте: Диалоги → Подключение и ассистент
+TG_BOT_TOKEN=
+ANTHROPIC_API_KEY=
 SM_EOF
 cat > README.md <<'SM_EOF'
-Space market CRM. Запуск:
-1) cp .env.example .env && nano .env
-2) без домена: docker compose up -d --build   (сайт: http://IP-сервера:3000)
-   с доменом:  docker compose --profile https up -d --build  (сайт: https://ваш-домен)
-Обновление данных из МойСклад: каждые SYNC_MIN минут.
+Space market CRM.
+
+Установка: bash install.sh на сервере (Ubuntu). Скрипт спросит токен МойСклад (можно пропустить)
+и пароль владельца. Вход: логин owner. Дальше в разделе «Команда» создайте администраторов и менеджеров.
+
+Роли: owner — всё и управление командой; admin — продажи, закупки, контрагенты, долги, склад;
+manager — только свои продажи и клиенты, без себестоимости и долгов.
+
+Повторный запуск install.sh обновляет программу, не трогая .env и данные.
+HTTPS с доменом: укажите DOMAIN в .env и выполните docker compose --profile https up -d --build
 SM_EOF
 cat > public/index.html <<'SM_EOF'
 <!DOCTYPE html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark"><title>Space market — управление</title>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark"><script>(function(){try{var t=localStorage.getItem('sm-theme')}catch(e){}if(t!='dark'&&t!='light')t=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';document.documentElement.dataset.theme=t})()</script><title>Space market — управление</title>
 <style>
-:root{--bg:#fff;--ink:#0a0a0a;--mute:#6b6b6b;--line:#e4e4e4;--soft:#f5f5f5;--warn:#b42318}
-@media(prefers-color-scheme:dark){:root{--bg:#000;--ink:#f5f5f5;--mute:#9a9a9a;--line:#262626;--soft:#111;--warn:#ff8a7a}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-h1,h2,h3{margin:0;letter-spacing:-.02em}button,input{font:inherit;color:inherit}input{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;width:100%}
-.btn{background:var(--ink);color:var(--bg);border:0;border-radius:999px;padding:9px 18px;font-weight:600;cursor:pointer}.btn.o{background:none;color:var(--ink);border:1px solid var(--line)}
-#login{max-width:340px;margin:18vh auto;padding:20px}#login form{display:grid;gap:10px;margin-top:16px}.err{color:var(--warn);min-height:1.4em}
-header{display:flex;gap:6px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);overflow-x:auto;position:sticky;top:0;background:var(--bg)}
-header b{margin-right:10px}header button{background:none;border:0;padding:7px 13px;border-radius:999px;color:var(--mute);cursor:pointer;white-space:nowrap}header button.on{background:var(--ink);color:var(--bg)}
-main{max-width:1100px;margin:0 auto;padding:20px 16px 60px}.hero{background:var(--ink);color:var(--bg);border-radius:18px;padding:24px;margin-bottom:12px}.hero .big{font-size:clamp(32px,8vw,60px);font-weight:700;letter-spacing:-.04em;line-height:1.05;margin:4px 0 16px}
-.bars{display:flex;align-items:flex-end;gap:5px;height:90px}.bars div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;font-size:10px;text-align:center}.bars i{display:block;background:var(--bg);border-radius:3px 3px 0 0;min-height:2px}
-.g{display:grid;gap:12px;grid-template-columns:repeat(4,1fr);margin-bottom:12px}.g2{grid-template-columns:1fr 1fr}.c{border:1px solid var(--line);border-radius:12px;padding:14px}.k{color:var(--mute);font-size:13px}.v{font-size:22px;font-weight:600;letter-spacing:-.03em}
-.r{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}.r:last-child{border:0}.w{color:var(--warn)}
-.t{overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin-top:10px}table{width:100%;border-collapse:collapse;min-width:640px;font-size:14px}th{text-align:left;color:var(--mute);font-weight:500;padding:9px;border-bottom:1px solid var(--ink)}td{padding:8px 9px;border-bottom:1px solid var(--line)}
-@media(max-width:760px){.g{grid-template-columns:1fr 1fr}.g2{grid-template-columns:1fr}}
+:root{--bg:#fff;--ink:#0a0a0a;--mute:#6b6b6b;--line:#e4e4e4;--soft:#f5f5f5;--warn:#b42318;--ok:#157347}
+:root[data-theme=dark]{--bg:#000;--ink:#f5f5f5;--mute:#9a9a9a;--line:#262626;--soft:#111;--warn:#ff8a7a;--ok:#5fd39a;color-scheme:dark}:root[data-theme=light]{color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+h1,h2,h3{margin:0;letter-spacing:-.02em}h2{font-size:24px}h3{font-size:16px;margin-bottom:10px}
+button,input,select,textarea{font:inherit;color:inherit}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px;width:100%;min-width:0}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--ink);outline-offset:-1px}
+label{display:block;font-size:13px;color:var(--mute)}label input,label select,label textarea{margin-top:3px;color:var(--ink);font-size:16px}
+.btn{background:var(--ink);color:var(--bg);border:1px solid var(--ink);border-radius:999px;padding:9px 18px;font-weight:600;cursor:pointer}
+.btn.o{background:none;color:var(--ink);border-color:var(--line)}.btn.sm{padding:6px 12px;font-size:13px}.btn:disabled{opacity:.5}
+.x{background:none;border:0;color:var(--mute);font-size:20px;line-height:1;padding:4px 8px;cursor:pointer}.x:hover{color:var(--warn)}
+.k{color:var(--mute);font-size:13px}.w{color:var(--warn)}.g{color:var(--ok)}
+#login{max-width:340px;margin:16vh auto;padding:20px}#login form{display:grid;gap:12px;margin-top:16px}.err{color:var(--warn);min-height:1.4em}
+header{display:flex;gap:4px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);overflow-x:auto;position:sticky;top:0;background:var(--bg);z-index:5}
+header b{margin-right:8px;white-space:nowrap}header button{background:none;border:0;padding:7px 13px;border-radius:999px;color:var(--mute);cursor:pointer;white-space:nowrap}header button.on{background:var(--ink);color:var(--bg)}
+main{max-width:1100px;margin:0 auto;padding:18px 14px 80px}
+.hero{background:var(--ink);color:var(--bg);border-radius:18px;padding:22px;margin:14px 0}.hero .big{font-size:clamp(28px,7vw,52px);font-weight:700;letter-spacing:-.04em;line-height:1.1;margin:4px 0 6px}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(4,1fr);margin:12px 0}.grid.c2{grid-template-columns:1fr 1fr}.grid.c3{grid-template-columns:repeat(3,1fr)}
+.card{border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0;background:var(--bg)}.grid .card{margin:0}
+.v{font-size:21px;font-weight:600;letter-spacing:-.03em}
+.r{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);align-items:center}.r:last-child{border:0}
+.asb{position:fixed;right:18px;bottom:18px;z-index:50;width:54px;height:54px;border-radius:50%;border:0;background:var(--ink);color:var(--bg,#fff);font-size:24px;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.25);transition:transform .15s}.asb:hover{transform:scale(1.06)}
+.asp{position:fixed;right:18px;bottom:84px;z-index:50;width:min(420px,calc(100vw - 24px));height:min(620px,calc(100vh - 110px));background:var(--bg,#fff);color:var(--ink);border:1px solid var(--line);border-radius:18px;box-shadow:0 18px 50px rgba(0,0,0,.28);display:flex;flex-direction:column;overflow:hidden;animation:slideDown .22s ease}
+.asp header{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--line)}.asm{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.asm .mb{max-width:92%}.asm .mb.in{align-self:flex-end;background:var(--ink);color:var(--bg,#fff)}.asm .mb.out{align-self:flex-start;background:var(--soft,rgba(0,0,0,.05));color:var(--ink)}.asm table{border-collapse:collapse;font-size:12.5px;margin:4px 0}.asm td,.asm th{border:1px solid var(--line);padding:3px 6px;text-align:left}
+.asf{display:flex;gap:6px;padding:10px;border-top:1px solid var(--line)}.asf textarea{flex:1;resize:none;min-height:40px;max-height:120px}.asc{display:flex;flex-wrap:wrap;gap:6px}.asc button{border:1px solid var(--line);background:transparent;color:inherit;border-radius:999px;padding:4px 10px;font:inherit;font-size:12.5px;cursor:pointer}
+@media(max-width:600px){.asp{right:6px;left:6px;width:auto;bottom:76px;height:calc(100vh - 96px)}.asb{right:12px;bottom:12px}}
+.nb{display:inline-block;min-width:16px;padding:0 5px;border-radius:9px;background:#d33;color:#fff;font-size:11px;line-height:16px;text-align:center}
+.chw{display:grid;grid-template-columns:320px 1fr;gap:14px;align-items:start}.chl{display:flex;flex-direction:column;gap:6px;max-height:70vh;overflow:auto;margin-top:8px}.chi{text-align:left;background:var(--card,#fff);border:1px solid var(--line);border-radius:12px;padding:8px 10px;cursor:pointer;color:inherit;font:inherit}.chi.on{border-color:var(--ink)}.chm{display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow:auto;padding:6px 2px;margin-bottom:8px}.mb{max-width:80%;padding:8px 11px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft,rgba(0,0,0,.05))}.mb.out{align-self:flex-end;background:var(--ink);color:var(--bg,#fff)}.mb.out .k{color:inherit;opacity:.7}@media(max-width:820px){.chw{grid-template-columns:1fr}.chw.open .chlw{display:none}.chw:not(.open) .chcw{display:none}}
+.newbar{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:var(--card,#fff);border:1px dashed var(--line);border-radius:14px;padding:10px 14px;margin:6px 0 14px;cursor:pointer;color:inherit;font:inherit;transition:border-color .2s,transform .15s}.newbar:hover{border-color:var(--ink);transform:translateY(-1px)}.newbar .plus{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:50%;background:var(--ink);color:var(--bg,#fff);font-weight:700}.newbar .k{margin-left:auto}
+.slide{animation:slideDown .28s ease}@keyframes slideDown{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+.cmt{margin-top:8px;padding:8px 10px;border-left:3px solid var(--ink);background:var(--soft,rgba(0,0,0,.04));border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+.tag{display:inline-block;border:1px solid var(--ink);border-radius:999px;padding:1px 9px;font-size:12px;white-space:nowrap}.tag.f{background:var(--ink);color:var(--bg)}
+.t{overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin-top:10px}table{width:100%;border-collapse:collapse;min-width:620px;font-size:14px}th{text-align:left;color:var(--mute);font-weight:500;padding:9px;border-bottom:1px solid var(--ink)}td{padding:8px 9px;border-bottom:1px solid var(--line)}
+details.card{padding:0}details.card>summary{list-style:none;padding:12px 14px;cursor:pointer}details.card>summary::-webkit-details-marker{display:none}details.card .in{padding:0 14px 14px;border-top:1px solid var(--line)}
+.fg{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}.fg .full{grid-column:1/-1}
+.it{display:grid;grid-template-columns:1fr 70px 100px 30px;gap:6px;margin-bottom:6px;align-items:center}.it.poi{grid-template-columns:1fr 64px 88px 70px 30px}
+.tot{display:flex;justify-content:space-between;font-size:18px;padding:10px 0}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+.seg{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.seg button{background:none;border:1px solid var(--line);border-radius:999px;padding:6px 14px;cursor:pointer}.seg button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+dialog{border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--ink);padding:18px;width:min(440px,92vw)}dialog::backdrop{background:rgba(0,0,0,.55)}dialog form{display:grid;gap:10px}.btns{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:999px;font-size:14px;z-index:50;max-width:92vw;opacity:0;pointer-events:none;transition:opacity .2s}#toast.on{opacity:1}#toast.err{background:var(--warn);color:#fff}
+@media(max-width:760px){.grid,.grid.c3{grid-template-columns:1fr 1fr}.grid.c2{grid-template-columns:1fr}.fg{grid-template-columns:1fr}.it{grid-template-columns:1fr 62px 92px 30px}h2{font-size:21px}}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}
+
+/* ---- стиль Space market + анимации ---- */
+body{letter-spacing:-.005em;-webkit-font-smoothing:antialiased}
+header{background:var(--bg);backdrop-filter:saturate(1.5) blur(14px);-webkit-backdrop-filter:saturate(1.5) blur(14px);background:color-mix(in srgb,var(--bg) 84%,transparent)}
+.logo{display:flex;align-items:center;gap:8px;margin-right:10px;white-space:nowrap}
+.logo i{font-style:normal;background:var(--ink);color:var(--bg);border-radius:9px;padding:4px 8px;font-weight:800;letter-spacing:.05em;font-size:13px;transition:transform .3s cubic-bezier(.2,.7,.2,1)}
+.logo:hover i{transform:rotate(-6deg) scale(1.06)}
+header button{transition:background .2s,color .2s,transform .15s}
+header button:hover{color:var(--ink);background:var(--soft)}header button.on:hover{background:var(--ink);color:var(--bg)}
+header button:active{transform:scale(.95)}
+h2{font-size:28px;font-weight:700;letter-spacing:-.035em}
+.btn{border-radius:999px;transition:transform .15s,opacity .2s,background .2s,color .2s,box-shadow .2s}
+.btn:hover:not(:disabled){box-shadow:0 6px 18px rgba(0,0,0,.18);transform:translateY(-1px)}.btn:active:not(:disabled){transform:scale(.97);box-shadow:none}
+.btn.o:hover:not(:disabled){background:var(--soft);box-shadow:none}
+input,select,textarea{border-radius:12px;transition:border-color .2s,box-shadow .2s}
+.card{border-radius:18px;transition:transform .25s cubic-bezier(.2,.7,.2,1),box-shadow .25s,border-color .25s}
+.grid .card:hover,details.card:hover{transform:translateY(-2px);box-shadow:0 10px 28px rgba(0,0,0,.09);border-color:color-mix(in srgb,var(--ink) 35%,var(--line))}
+details.card[open]>.in{animation:rise .3s cubic-bezier(.2,.7,.2,1) both}
+.hero{position:relative;overflow:hidden;border-radius:24px;padding:26px 24px}
+.hero::before{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(128,128,128,.28) 50%,transparent 70%);background-size:220% 100%;animation:sheen 7s linear infinite;pointer-events:none}
+.hero>*{position:relative}
+.seg button{transition:background .2s,color .2s,transform .15s}.seg button:active{transform:scale(.96)}
+#login{text-align:center}#login form{text-align:left}
+#login .logo{justify-content:center;margin:0 0 10px}#login .logo i{font-size:30px;padding:10px 16px;border-radius:18px;animation:floaty 4s ease-in-out infinite}
+#login h1{font-size:30px;letter-spacing:-.04em}
+#login{animation:rise .7s cubic-bezier(.2,.7,.2,1) both}
+dialog[open]{animation:pop .25s cubic-bezier(.2,.7,.2,1) both}dialog::backdrop{animation:fade .25s both}
+#toast{transition:opacity .25s,transform .25s}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes pop{from{opacity:0;transform:scale(.95) translateY(8px)}to{opacity:1;transform:none}}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes grow{from{transform:scaleY(0)}to{transform:scaleY(1)}}
+@keyframes wd{from{width:0}}
+@keyframes dash{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes sheen{0%{background-position:120% 0}100%{background-position:-120% 0}}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}
+main.enter>*{animation:rise .55s cubic-bezier(.2,.7,.2,1) both}
+main.enter>*:nth-child(2){animation-delay:.05s}main.enter>*:nth-child(3){animation-delay:.1s}main.enter>*:nth-child(4){animation-delay:.15s}main.enter>*:nth-child(5){animation-delay:.2s}main.enter>*:nth-child(6){animation-delay:.25s}main.enter>*:nth-child(n+7){animation-delay:.3s}
+main.enter .grid>.card{animation:rise .55s cubic-bezier(.2,.7,.2,1) both}
+main.enter .grid>.card:nth-child(2){animation-delay:.07s}main.enter .grid>.card:nth-child(3){animation-delay:.14s}main.enter .grid>.card:nth-child(4){animation-delay:.21s}
+.enter .bar-a{transform-origin:bottom;animation:grow .7s cubic-bezier(.2,.7,.2,1) both}
+.enter .rk{animation:wd .9s cubic-bezier(.2,.7,.2,1) both}
+.enter .ln{stroke-dasharray:1;animation:dash 1.5s ease both}
+.enter circle{animation:fade .5s 1s both}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+.eq{font-size:13px;color:var(--mute);margin:-2px 0 10px}.eq b{color:var(--ink)}
+.dchip{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;border:1px solid var(--line);white-space:nowrap}.dchip.o{border-color:var(--warn);color:var(--warn)}.dchip.m{border-color:#b7791f;color:#b7791f}
+:root[data-theme=dark] .dchip.m{border-color:#e0a84a;color:#e0a84a}
+
+.qa{display:flex;gap:8px;margin:10px 0}.qa input{flex:1}.qa .btn{padding:9px 18px;font-size:18px;line-height:1}
+.notes{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:6px}
+.note{--nc:var(--line);border:1px solid var(--line);border-left:5px solid var(--nc);border-radius:16px;padding:13px 14px;background:var(--bg);display:flex;flex-direction:column;gap:8px;transition:transform .25s cubic-bezier(.2,.7,.2,1),box-shadow .25s,opacity .3s}
+main.enter .note{animation:notein .45s cubic-bezier(.2,.7,.2,1) both}
+.note:hover{transform:translateY(-3px) rotate(-.3deg);box-shadow:0 12px 28px rgba(0,0,0,.1)}
+main.enter .note:nth-child(2){animation-delay:.05s}main.enter .note:nth-child(3){animation-delay:.1s}main.enter .note:nth-child(4){animation-delay:.15s}main.enter .note:nth-child(5){animation-delay:.2s}main.enter .note:nth-child(n+6){animation-delay:.25s}
+.note.c-y{--nc:#e0b400}.note.c-g{--nc:#2f9e63}.note.c-b{--nc:#3b82f6}.note.c-p{--nc:#8b5cf6}.note.c-r{--nc:#e5484d}
+.note[class*=" c-"]{background:color-mix(in srgb,var(--nc) 9%,var(--bg))}
+.note.done{opacity:.55}.note.done .nt{text-decoration:line-through}.note.over{border-color:var(--warn);border-left-color:var(--warn)}
+.note.fresh,main.enter .note.fresh{animation:notepop .6s cubic-bezier(.2,.9,.3,1.3) both}
+.nh{display:flex;gap:8px;align-items:flex-start}.nt{flex:1;overflow-wrap:anywhere;font-size:16px}.pin{display:inline-block;transform-origin:50% 0;animation:swing 2.4s ease-in-out infinite}
+.nd{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;color:var(--mute);display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden}
+.nm{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.na{margin:2px 0 0}
+.cl{display:grid;gap:2px}.pg{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-bottom:4px}.pg i{display:block;height:4px;background:var(--ink);border-radius:2px;transition:width .5s cubic-bezier(.2,.7,.2,1)}
+.ck{display:flex;gap:9px;align-items:flex-start;background:none;border:0;padding:5px 2px;text-align:left;cursor:pointer;color:var(--ink);font:inherit;border-radius:8px}.ck:hover{background:var(--soft)}
+.ck .bx{flex:none;width:19px;height:19px;border:1.5px solid var(--ink);border-radius:6px;display:grid;place-items:center;font-size:13px;line-height:1;transition:background .2s,color .2s}
+.ck.on .bx{background:var(--ink);color:var(--bg)}.ck.on .tx{text-decoration:line-through;color:var(--mute)}.ck.just .bx{animation:tick .45s cubic-bezier(.2,.9,.3,1.5)}
+.ring{display:inline-block;transform-origin:50% 10%;animation:ring 1.6s ease-in-out infinite}
+#rem:empty{display:none}.rem{display:block;width:100%;border:0;background:var(--warn);color:#fff;padding:8px 14px;font-weight:600;cursor:pointer;text-align:center}
+@keyframes notein{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes notepop{0%{opacity:0;transform:scale(.8) rotate(-2deg)}60%{transform:scale(1.04) rotate(.5deg)}100%{opacity:1;transform:none}}
+@keyframes tick{0%{transform:scale(.6)}60%{transform:scale(1.25)}100%{transform:scale(1)}}
+@keyframes swing{0%,100%{transform:rotate(-8deg)}50%{transform:rotate(8deg)}}
+@keyframes ring{0%,60%,100%{transform:rotate(0)}10%{transform:rotate(16deg)}20%{transform:rotate(-14deg)}30%{transform:rotate(10deg)}40%{transform:rotate(-8deg)}50%{transform:rotate(4deg)}}
+
+.bsec{border-top:1px solid var(--line);margin-top:8px;padding-top:2px}.sec{font-weight:700;border:0!important;background:none!important;padding:6px 0!important;width:auto;flex:1;font-size:15px}
+.it2{display:grid;grid-template-columns:1fr 92px 74px 28px;gap:6px;margin:5px 0;align-items:center}.it2 input,.it2 select{padding:8px;font-size:15px}
+.card.bad{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 7%,var(--bg))}.card.amb{border-color:#b7791f}
+
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+header{overflow:hidden;gap:10px}
+.lgi{height:36px;width:auto;flex:none;display:block;filter:none;transition:transform .35s cubic-bezier(.2,.7,.2,1);animation:logoin .9s cubic-bezier(.2,.7,.2,1) both}
+.lgi:hover{transform:rotate(-3deg) scale(1.06)}
+:root[data-theme=dark] .lgi{filter:invert(1)}
+#login .lgi.big{height:auto;width:min(260px,70vw);margin:0 auto 6px;animation:logoin 1s cubic-bezier(.2,.7,.2,1) both,floaty 5s ease-in-out 1s infinite}
+.tabs{position:relative;display:flex;gap:2px;overflow-x:auto;flex:1;min-width:0;scrollbar-width:none;padding:2px 0}.tabs::-webkit-scrollbar{display:none}
+.tabs button{position:relative;z-index:1}.tabs button.on,.tabs button.on:hover{background:none;color:var(--bg)}
+.ind{position:absolute;left:0;top:2px;bottom:2px;background:var(--ink);border-radius:999px;transition:transform .4s cubic-bezier(.2,.8,.2,1),width .4s cubic-bezier(.2,.8,.2,1);pointer-events:none}
+.me{color:var(--mute);font-size:13px;white-space:nowrap;display:none}@media(min-width:820px){.me{display:block}}
+.th{flex:none;width:38px;height:38px;border-radius:50%!important;padding:0!important;display:grid;place-items:center;background:none;border:1px solid var(--line)!important;color:var(--ink)!important;cursor:pointer}
+.th:hover{background:var(--soft)!important}.th.spin svg{animation:spin .6s cubic-bezier(.3,.8,.3,1)}
+.th.fx{position:fixed;top:calc(14px + env(safe-area-inset-top));right:14px}
+.btn{position:relative;overflow:hidden}.rip{position:absolute;border-radius:50%;background:currentColor;opacity:.25;transform:scale(0);animation:rip .6s ease-out forwards;pointer-events:none}
+.hero{transition:transform .25s ease-out;will-change:transform}
+main.enter>*:not(.grid):not(.notes){animation:rise .55s cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i,0)*.06s)}
+main.enter tr{animation:fade .45s both;animation-delay:calc(var(--r,0)*.025s)}
+.card>.r,.in>.r{transition:transform .2s}.card>.r:hover,.in>.r:hover{transform:translateX(3px)}
+body,.card,header,input,select,textarea,dialog,.t{transition:background-color .35s,color .35s,border-color .35s}
+::view-transition-old(root),::view-transition-new(root){animation-duration:.5s}
+#toast{transition:opacity .3s,transform .3s}
+@keyframes logoin{from{opacity:0;clip-path:inset(0 100% 0 0);transform:translateX(-10px)}to{opacity:1;clip-path:inset(0 0 0 0);transform:none}}
+@keyframes spin{from{transform:rotate(-200deg) scale(.4);opacity:0}to{transform:none;opacity:1}}
+@keyframes rip{to{transform:scale(2.6);opacity:0}}
 </style></head><body>
-<div id="login" hidden><h1>Space market</h1><p class="k">Вход в панель управления</p><form id="lf"><input id="pw" type="password" placeholder="Пароль" autocomplete="current-password" required><button class="btn">Войти</button><div class="err" id="err"></div></form></div>
-<div id="app" hidden><header id="nav"></header><main id="main"></main></div>
+<button type="button" id="lth" class="th fx" data-act="theme" aria-label="Сменить тему" hidden></button><div id="login" hidden><img id="lgl" class="lgi big" alt="Space Market"><h1 class="sr">Space Market</h1><p class="k">Вход для сотрудников</p>
+<form id="lf"><label>Логин<input id="lg" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></label><label>Пароль<input id="pw" type="password" autocomplete="current-password" required></label><button class="btn">Войти</button><div class="err" id="err"></div></form></div>
+<div id="app" hidden><header id="nav"></header><div id="rem"></div><main id="main"></main></div>
+<dialog id="dlg"></dialog><div id="toast" role="status"></div>
 <script>
-const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),R=n=>Math.round(n||0).toLocaleString('ru-RU')+' ₽';
-let D,tab='dash';const TABS={dash:'Дашборд',sales:'Продажи',stock:'Склад',adm:'Управление'};
-const show=a=>{$('#login').hidden=a;$('#app').hidden=!a};
-async function load(){const r=await fetch('/api/data');if(r.status==401)return show(0);D=await r.json();show(1);draw()}
-$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',body:JSON.stringify({password:$('#pw').value})});if(r.ok){$('#pw').value='';$('#err').textContent='';load()}else $('#err').textContent=(await r.json()).err};
-function draw(){$('#nav').innerHTML='<b>Space market</b>'+Object.entries(TABS).map(([k,v])=>`<button class="${k==tab?'on':''}" data-t="${k}">${v}</button>`).join('');$('#main').innerHTML=V[tab]();if(tab=='sales'||tab=='stock')rows('')}
-document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.t){tab=b.dataset.t;draw()}
-if(b.id=='sy'){b.textContent='Обновляю…';b.disabled=true;await fetch('/api/sync',{method:'POST'});load()}
-if(b.id=='lo'){await fetch('/api/logout');show(0)}});
-document.addEventListener('input',e=>{if(e.target.id=='q')rows(e.target.value)});
-function rows(q){q=q.toLowerCase();const el=$('#tb');if(!el)return;
-if(tab=='sales')el.innerHTML=D.sales.filter(s=>(s.n+s.cl).toLowerCase().includes(q)).slice(0,200).map(s=>`<tr><td>${s.d}</td><td>${esc(s.n)}</td><td>${esc(s.cl)}</td><td>${R(s.sum)}</td></tr>`).join('');
-else el.innerHTML=[...D.stock].sort((a,b)=>b.q*b.cost-a.q*a.cost).filter(x=>(x.n+x.c).toLowerCase().includes(q)).slice(0,300).map(x=>`<tr><td>${esc(x.n)}</td><td>${esc(x.c)}</td><td class="${x.q<=3&&x.q>0?'w':''}">${x.q}</td><td>${x.res}</td><td>${x.tr}</td><td>${R(x.cost)}</td><td>${R(x.p)}</td></tr>`).join('')}
-const wait=()=>`<div class="c">Первая загрузка данных из «МойСклад» ещё идёт или завершилась ошибкой. Откройте «Управление» и нажмите «Синхронизировать».</div>`;
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fu=n=>Math.abs(+n||0)>=100?Math.round(+n).toLocaleString('ru-RU')+' $':fm(n,'USD');
+const SYM={RUB:'₽',USD:'$',AED:'AED',EUR:'€',CNY:'¥'},CITIES=['Москва','Иркутск','Дубай','Другое'],METHODS=['Наличные','QR','Карта','Перевод','USDT'],STAT=['Заказан','В пути','Таможня','Получен'];
+const CPG={top:'Топ крупных',big:'Крупные',standard:'Стандартные',daily:'Ежедневные',small:'Мелкие'};
+const ROLE={owner:'Владелец',admin:'Администратор',manager:'Менеджер'},CPT={client:'Клиент',supplier:'Поставщик',both:'Клиент и поставщик'};
+const fm=(n,c='RUB')=>(Math.round((+n||0)*100)/100).toLocaleString('ru-RU',{maximumFractionDigits:2})+' '+(SYM[c]||c);
+const today=()=>new Date(Date.now()+3*36e5).toISOString().slice(0,10);
+const N=v=>{const x=+String(v??'').replace(/\s/g,'').replace(',','.');return Number.isFinite(x)?x:0};
+const opt=(a,v)=>a.map(x=>`<option ${x==v?'selected':''}>${esc(x)}</option>`).join('');
+const curOpt=v=>['USD','RUB','AED','EUR','CNY'].map(c=>`<option value="${c}" ${c==v?'selected':''}>${c}</option>`).join('');
+const sumBy=rows=>{const m={};rows.forEach(r=>m[r.cur]=(m[r.cur]||0)+r.left);return m};
+const fmMap=m=>Object.entries(m).filter(([,v])=>v>.009).map(([c,v])=>fm(v,c)).join(' · ')||'—';
+let D=null,tab='',sf=null,pf=null,flt={debt:'owe_us',q:''};
+const tabs=()=>({owner:['dash','chat','bal','fin','an','stock','inc','task','sale','cp','debt','team','cab'],admin:['dash','chat','fin','an','stock','inc','task','sale','cp','debt','cab'],manager:['dash','chat','task','sale','stock','inc','cp','cab']}[D.me.role]);
+
+/* ---------- ИИ-ассистент по данным ---------- */
+let AS={open:false,msgs:[],busy:false};
+const mdLite=t=>{const L=esc(t).split('\n'),o=[];let tb=null;
+  const fl=()=>{if(tb){o.push('<table>'+tb.map((r,i)=>'<tr>'+r.map(x=>i?`<td>${x}</td>`:`<th>${x}</th>`).join('')+'</tr>').join('')+'</table>');tb=null}};
+  for(const l of L){if(/^\s*\|.*\|\s*$/.test(l)){if(/^\s*\|[\s:|-]+\|\s*$/.test(l))continue;(tb||(tb=[])).push(l.trim().slice(1,-1).split('|').map(x=>x.trim()));continue}fl();o.push(l.replace(/^#{1,4}\s*(.*)$/,'<b>$1</b>').replace(/^\s*[-*]\s+/,'• '))}
+  fl();return o.join('<br>').replace(/(<\/table>)<br>/g,'$1').replace(/\*\*(.+?)\*\*/g,'<b>$1</b>')};
+function asRender(){let p=$('#asp');if(!AS.open){if(p)p.remove();return}
+  if(!p){p=document.createElement('div');p.id='asp';p.className='asp';document.body.appendChild(p);
+    p.innerHTML=`<header><div><b>✨ Ассистент</b><div class="k">Склад, товары, продажи, контрагенты</div></div><div class="bar" style="margin:0"><button class="btn o sm" id="asclr">Очистить</button><button class="x" id="asx" aria-label="Закрыть">×</button></div></header><div class="asm" id="asm"></div><form class="asf" id="asf"><textarea id="asq" rows="1" placeholder="Спросите о складе, товаре или клиенте…"></textarea><button class="btn" id="assend">↑</button></form>`;
+    $('#asx').onclick=()=>{AS.open=false;asRender()};$('#asclr').onclick=()=>{AS.msgs=[];asMsgs()};
+    $('#asf').onsubmit=e=>{e.preventDefault();asAsk($('#asq').value)};
+    $('#asq').addEventListener('keydown',e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();asAsk(e.target.value)}});
+    $('#asm').addEventListener('click',e=>{const b=e.target.closest('[data-asq]');if(b)asAsk(b.dataset.asq)})}
+  asMsgs();setTimeout(()=>{const q=$('#asq');if(q)q.focus()},50)}
+function asMsgs(){const m=$('#asm');if(!m)return;const A=adm();
+  const sug=A?['Что заканчивается и что заказать?','Сколько PS5 Pro продали за месяц и кому?','Кто должен нам больше всех?','Самые прибыльные товары за месяц','Что сейчас едет от поставщиков?']:['Что есть в наличии из iPhone 17 Pro?','Что лучше всего продаётся?','Что едет от поставщиков?','Какие товары лежат дольше всего?'];
+  m.innerHTML=(AS.msgs.length?'':`<div class="k">Задайте вопрос своими словами. Ассистент смотрит данные софта: склад, продажи из МойСклад, контрагентов, поставки${A?', долги и прибыль':''}.</div><div class="asc">${sug.map(s=>`<button data-asq="${esc(s)}">${esc(s)}</button>`).join('')}</div>`)+
+    AS.msgs.map(x=>`<div class="mb ${x.role=='user'?'in':'out'}">${x.role=='user'?esc(x.content):mdLite(x.content)}${x.err?'':''}</div>`).join('')+(AS.busy?'<div class="mb out k">Смотрю данные…</div>':'');
+  m.scrollTop=m.scrollHeight}
+async function asAsk(q){q=String(q||'').trim();if(!q||AS.busy)return;const t=$('#asq');if(t)t.value='';AS.msgs.push({role:'user',content:q});AS.busy=true;asMsgs();
+  try{const r=await fetch('/api/assist',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:AS.msgs.filter(x=>!x.err).map(x=>({role:x.role,content:x.content}))})});const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(j.err||j.error||'ошибка');AS.msgs.push({role:'assistant',content:j.reply})}
+  catch(e){AS.msgs.push({role:'assistant',content:'⚠️ '+e.message,err:1})}AS.busy=false;asMsgs()}
+function asBtn(){if($('#asb'))return;const b=document.createElement('button');b.id='asb';b.className='asb';b.title='ИИ-ассистент';b.setAttribute('aria-label','ИИ-ассистент');b.textContent='✨';b.onclick=()=>{AS.open=!AS.open;asRender()};document.body.appendChild(b)}
+let ui={so:false,po:false};
+let cht={rows:[],cnt:{},q:'',f:'',cur:null,loaded:false,busy:false,st:null,draft:'',drafting:false,tm:null};
+const tago=t=>{if(!t)return'';const d=(Date.now()-t)/6e4;return d<1?'сейчас':d<60?Math.round(d)+' мин':d<1440?new Date(t).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):new Date(t).toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'})};
+async function loadChats(){cht.busy=true;try{const r=await api('/api/chats?q='+encodeURIComponent(cht.q)+'&f='+cht.f);cht.rows=r.rows;cht.cnt=r.cnt;if(adm()&&!cht.st)cht.st=await api('/api/ai');
+  if(cht.cur){const was=cht.cur.msgs.length;cht.cur=await api('/api/chat?read=1&id='+encodeURIComponent(cht.cur.id));if(cht.cur.msgs.length!=was)cht.scroll=1}}catch(_){}cht.loaded=true;cht.busy=false;if(tab=='chat')chDraw()}
+function chDraw(){const t=$('#chtxt'),v=t?t.value:null;if(v!=null)cht.draft=v;draw();const m=$('#chm');if(m&&cht.scroll){m.scrollTop=m.scrollHeight;cht.scroll=0}}
+function chtPoll(){if(cht.tm)return;cht.tm=setInterval(()=>{if(tab!='chat'){clearInterval(cht.tm);cht.tm=null;return}const a=document.activeElement;if(a&&a.id&&/^ai/.test(a.id))return;if(!document.hidden&&!cht.busy)loadChats()},5000)}
+
+const NAV={dash:'Дашборд',chat:'Диалоги',bal:'Баланс',fin:'Финансы',an:'Аналитика',inc:'Поставки',task:'Заметки',sale:'Продажи',buy:'Закупки',cp:'Контрагенты',debt:'Долги',stock:'Склад',team:'Команда',cab:'Кабинет'};
+const adm=()=>D.me.role!='manager';
+
+let tt;function toast(m,err){const t=$('#toast');t.textContent=m;t.className='on'+(err?' err':'');clearTimeout(tt);tt=setTimeout(()=>t.className='',3200)}
+async function api(path,body,raw){
+  const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:body===undefined||raw?{}:{'content-type':'application/json'},body:body===undefined?undefined:(raw?body:JSON.stringify(body))});
+  if(r.status==401&&path!='/api/password'){showLogin();throw new Error('auth')}
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){toast(j.err||'Ошибка','err');throw new Error(j.err||'err')}
+  return j;
+}
+const show=a=>{$('#login').hidden=a;$('#lth').hidden=!!a;$('#app').hidden=!a};
+function showLogin(){D=null;show(0)}
+async function load(){D=await api('/api/data');asBtn();sfd.loaded=false;pfd.loaded=false;sud.loaded=false;if(!tabs().includes(tab))tab=tabs()[0];show(1);draw();if(D.syncing)pollSync()}
+$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({login:$('#lg').value,password:$('#pw').value})});
+  if(r.ok){$('#pw').value='';$('#err').textContent='';tab='';sf=pf=null;load()}else $('#err').textContent=(await r.json().catch(()=>({}))).err||'Ошибка входа'};
+
+/* ---------- формы продажи и закупки ---------- */
+const newSale=()=>({id:0,date:today(),city:localStorage.getItem('sm-city')||'Москва',cp_id:'',cp_q:'',cur:'RUB',rate:'',method:'Наличные',items:[{name:'',qty:'1',price:''}],paid:'',paidTouched:false,note:''});
+const newBuy=()=>({id:0,date:today(),cp_id:'',cp_q:'',inv_no:'',cur:'USD',rate:'',status:'Заказан',eta:'',items:[{name:'',qty:'1',price:''}],paid:'',note:'',file_id:'',file_name:''});
+const totalOf=o=>Math.round(o.items.reduce((a,i)=>a+N(i.qty)*N(i.price),0)*100)/100;
+const frate=o=>+o.rate>0?+o.rate:rateOf(o.cur);
+function eqText(o){if(o.cur=='USD')return 'Сумма в долларах совпадает с итогом';const r=frate(o);if(!r)return `<span class="w">Курс ${o.cur} к доллару не задан. Владелец указывает его в «Баланс → Курсы».</span>`;
+  return `≈ <b>${fu(totalOf(o)/r)}</b> по курсу ${+r.toFixed(4)} ${SYM[o.cur]||o.cur} за 1 $`+(+o.rate>0?' (указан вручную)':' (курс из софта)')}
+function rateRow(f,o){return adm()?`<label class="rr" id="rr-${f}" ${o.cur=='USD'?'hidden':''}>Курс для этого документа, ${SYM[o.cur]||o.cur} за 1 $ <span class="k">(пусто = курс из софта: ${rateOf(o.cur)||'не задан'})</span><input inputmode="decimal" data-form="${f}" data-f="rate" value="${esc(o.rate)}" placeholder="${rateOf(o.cur)||''}"></label>`:''}
+const cpName=o=>{const c=D.cps.find(x=>x.id==o.cp_id);return c?c.name:(o.cp_q||'')};
+function cbox(f,o,label,want){return `<label>${label}<div class="cb"><input type="text" data-cb="${f}" data-want="${want}" value="${esc(cpName(o))}" placeholder="Начните вводить…" autocomplete="off">${o.cp_id?`<button type="button" class="x cbx" data-act="cbclear" data-form="${f}" aria-label="Очистить">×</button>`:''}<div class="cbl" id="cbl-${f}" hidden></div></div></label>`}
+function cbList(inp){const f=inp.dataset.cb,want=inp.dataset.want,q=inp.value.trim().toLowerCase(),box=$('#cbl-'+f);if(!box)return;
+  const pref=c=>want=='client'?c.type!='supplier':c.type!='client';
+  let L=[...D.cps];if(q)L=L.filter(c=>(c.name+' '+(c.phone||'')).toLowerCase().includes(q));
+  L.sort((a,b)=>{const ai=a.name.toLowerCase().startsWith(q)?0:1,bi=b.name.toLowerCase().startsWith(q)?0:1;return (pref(b)-pref(a))*(q?0:1)||ai-bi||a.name.localeCompare(b.name)});
+  const tot=L.length;L=L.slice(0,30);
+  box.innerHTML=L.map(c=>`<button type="button" data-act="cbpick" data-form="${f}" data-id="${c.id}"><b>${esc(c.name)}</b>${c.phone?` <span class="k">${esc(c.phone)}</span>`:''}${!pref(c)?` <span class="tag">${c.type=='supplier'?'Поставщик':'Клиент'}</span>`:''}</button>`).join('')+(q&&!D.cps.some(c=>c.name.toLowerCase()==q)?`<button type="button" data-act="cbnew" data-form="${f}" data-name="${esc(inp.value.trim())}">+ Создать «${esc(inp.value.trim())}»</button>`:'')+(tot>30?`<div class="k" style="padding:6px 10px">Показаны первые 30 из ${tot}, уточните запрос</div>`:'')||'<div class="k" style="padding:8px 10px">Ничего не найдено</div>';
+  box.hidden=false}
+document.addEventListener('focusin',e=>{if(e.target.dataset&&e.target.dataset.cb)cbList(e.target)});
+document.addEventListener('click',e=>{if(!e.target.closest('.cb'))document.querySelectorAll('.cbl').forEach(x=>x.hidden=true)});
+document.addEventListener('keydown',e=>{const t=e.target;if(t.dataset&&t.dataset.cb){if(e.key=='Enter'){e.preventDefault();const b=$('#cbl-'+t.dataset.cb+' button[data-act=cbpick]');if(b)b.click()}else if(e.key=='Escape')$('#cbl-'+t.dataset.cb).hidden=true}});
+function itemsHtml(f,o){return `<div>${o.items.map((it,i)=>`<div class="it"><input ${f=='sf'?'list="stk"':''} placeholder="Товар" data-form="${f}" data-i="${i}" data-k="name" value="${esc(it.name)}" autocomplete="off"><input inputmode="decimal" placeholder="Шт." data-form="${f}" data-i="${i}" data-k="qty" value="${esc(it.qty)}"><input inputmode="decimal" placeholder="Цена" data-form="${f}" data-i="${i}" data-k="price" value="${esc(it.price)}"><button type="button" class="x" aria-label="Убрать позицию" data-act="delrow" data-form="${f}" data-i="${i}">×</button></div>`).join('')}</div><button type="button" class="btn o sm" data-act="addrow" data-form="${f}">+ Позиция</button>`}
+function saleForm(){const f=sf,cl=D.cps.filter(c=>c.type!='supplier');
+return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px"><h3 style="margin:0">${f.id?'Изменить продажу №'+f.id:'Новая продажа'}</h3><button type="button" class="btn o sm" data-act="${f.id?'cancelsale':'sfclose'}">Свернуть</button></div>
+<div class="fg"><label>Дата<input type="date" data-form="sf" data-f="date" value="${f.date}"></label><label>Город<select data-form="sf" data-f="city">${opt(CITIES,f.city)}</select></label>
+<div class="full">${cbox('sf',f,'Клиент (поиск по имени или телефону)','client')}</div></div>
+<div class="bar" style="margin-top:-4px"><button type="button" class="btn o sm" data-act="newcp" data-form="sf">+ Новый клиент</button></div>
+<div class="fg"><label>Валюта продажи<select data-form="sf" data-f="cur">${curOpt(f.cur)}</select></label><label>Способ оплаты<select data-form="sf" data-f="method">${opt(METHODS,f.method)}</select></label></div>
+${rateRow('sf',f)}
+${itemsHtml('sf',f)}
+<div class="tot"><span>Итого</span><b id="tot-sf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-sf">${eqText(f)}</div>
+<div class="fg">${f.id?'':`<label>Оплачено сейчас<input inputmode="decimal" id="paid-sf" data-form="sf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="sf" data-f="note" value="${esc(f.note)}"></label></div>
+${f.id?'':'<div class="k" style="margin-bottom:10px">Если оплачено меньше суммы, остаток запишется как долг клиента.</div>'}
+<div class="bar"><button class="btn" data-act="savesale">${f.id?'Сохранить изменения':'Провести продажу'}</button>${f.id?'<button class="btn o" data-act="cancelsale">Отмена</button>':''}</div>
+<div class="k">Продажи отсюда ведутся в этом учёте и не списывают остатки в «МойСклад».</div></div>`}
+function buyForm(){const f=pf,sup=D.cps.filter(c=>c.type!='client');
+return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px"><h3 style="margin:0">${f.id?'Изменить закупку №'+f.id:'Новая закупка'}</h3><button type="button" class="btn o sm" data-act="${f.id?'cancelbuy':'pfclose'}">Свернуть</button></div>
+<div class="fg"><label>Дата инвойса<input type="date" data-form="pf" data-f="date" value="${f.date}"></label><label>№ инвойса<input data-form="pf" data-f="inv_no" value="${esc(f.inv_no)}"></label>
+<div class="full">${cbox('pf',f,'Поставщик (поиск по имени)','supplier')}</div></div>
+<div class="bar" style="margin-top:-4px"><button type="button" class="btn o sm" data-act="newcp" data-form="pf">+ Новый поставщик</button></div>
+<div class="fg"><label>Валюта инвойса<select data-form="pf" data-f="cur">${curOpt(f.cur)}</select></label><label>Статус<select data-form="pf" data-f="status">${opt(STAT,f.status)}</select></label><label class="full">Ожидаемая дата прибытия<input type="date" data-form="pf" data-f="eta" value="${f.eta}"></label></div>
+<label>Файл инвойса (PDF, фото, Excel) <span class="k">— из PDF позиции и цены заполнятся сами</span><input type="file" id="pfile" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.xls,.xlsx,.csv,.doc,.docx,.txt"></label>
+<div class="k" id="fname" style="margin:4px 0 12px">${f.file_id?'Прикреплён: '+esc(f.file_name):'Файл не выбран'}</div>
+${itemsHtml('pf',f)}
+<div class="tot"><span>Итого по инвойсу</span><b id="tot-pf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-pf">${eqText(f)}</div>
+<div class="fg">${f.id?'':`<label>Уже оплачено<input inputmode="decimal" data-form="pf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="pf" data-f="note" value="${esc(f.note)}"></label></div>
+<div class="bar"><button class="btn" data-act="savebuy">${f.id?'Сохранить изменения':'Сохранить закупку'}</button>${f.id?'<button class="btn o" data-act="cancelbuy">Отмена</button>':''}</div></div>`}
+function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.textContent=fm(t,o.cur);const q=$('#eq-'+f);if(q)q.innerHTML=eqText(o);
+  const rr=$('#rr-'+f);if(rr){rr.hidden=o.cur=='USD';rr.firstChild.textContent='Курс для этого документа, '+(SYM[o.cur]||o.cur)+' за 1 $ '}
+  if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}}
+document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
+  if(t.dataset.chq!==undefined){cht.q=t.value;clearTimeout(cht.qt);cht.qt=setTimeout(loadChats,350);return}
+  if(t.dataset.flt){const pos=t.selectionStart;flt[t.dataset.flt]=t.value;draw();const n=document.querySelector('[data-flt="'+t.dataset.flt+'"]');if(n){n.focus();n.setSelectionRange(pos,pos)}return}
+  if(t.dataset.cb){const o=t.dataset.cb=='sf'?sf:pf;o.cp_q=t.value;if(o.cp_id&&cpName(o)!=t.value){o.cp_id='';const x=t.parentNode.querySelector('.cbx');if(x)x.remove()}cbList(t);return}
+  if(t.dataset.fd){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;clearTimeout(S.tm);S.tm=setTimeout(()=>LF(true),350);return}
+  if(t.dataset.bl){bl[t.dataset.bl]=t.type=='checkbox'?t.checked:t.value;if(t.type=='checkbox')draw();return}
+  if(t.dataset.bd){const k=t.dataset.bd;if(k=='sec')return;if(k=='f')bd[t.dataset.k]=t.value;else{const a=k=='item'?bd.items:bd.exp;a[+t.dataset.i][t.dataset.k]=t.value}bdSum();bdAuto();return}
+  if(!f)return;const o=f=='sf'?sf:pf;
+  if(t.dataset.i!==undefined){const it=o.items[+t.dataset.i];it[t.dataset.k]=t.value;
+    if(f=='sf'&&t.dataset.k=='name'&&!N(it.price)){const s=D.stock.find(x=>x.n.toLowerCase()==t.value.trim().toLowerCase()),r=frate(o);if(s&&s.p&&(o.cur=='USD'||r)){const pr=o.cur=='USD'?s.p:Math.round(s.p*r*100)/100;it.price=String(pr);t.closest('.it').querySelector('[data-k=price]').value=pr}}}
+  else{o[t.dataset.f]=t.value;if(t.dataset.f=='paid')o.paidTouched=true;if(t.dataset.f=='city'&&f=='sf')localStorage.setItem('sm-city',t.value)}
+  updTot(f)});
+document.addEventListener('change',async e=>{const t=e.target;
+  if(t.id=='fday'&&t.value){loadFin(t.value);return}
+  if(t.dataset.fd&&(t.tagName=='SELECT'||t.type=='date')){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;LF(true);return}
+  if(t.id=='bddate'&&bd&&t.value&&t.value!=bd.day){bdOpen(t.value);return}
+  if(t.dataset.bd=='sec'){const nn=t.value.trim()||'Прочее';bd.items.forEach(i=>{if(i.sec==t.dataset.sec)i.sec=nn});draw();bdSum();return}
+  if(t.id=='pfile'&&t.files[0]){const file=t.files[0];$('#fname').textContent='Загружаю…';
+    try{const r=await api('/api/upload?name='+encodeURIComponent(file.name),file,true);pf.file_id=r.id;pf.file_name=r.name;$('#fname').textContent='Прикреплён: '+r.name;
+      if(/\.pdf$/i.test(file.name)){$('#fname').textContent='Прикреплён: '+r.name+' · читаю позиции…';try{const x=await api('/api/invoice-parse',{id:r.id});
+        if(x.items.length){const has=pf.items.some(i=>i.name||N(i.price));if(!has||confirm('Заменить позиции в форме на '+x.items.length+' из инвойса?')){pf.items=x.items.map(i=>({name:i.name+(i.code&&!i.name.includes(i.code)?' '+i.code:''),qty:String(i.qty),price:String(i.price)}));if(x.cur&&x.cur!='USDT')pf.cur=x.cur;if(x.inv_no&&!pf.inv_no)pf.inv_no=x.inv_no;if(x.date&&!pf.id)pf.date=x.date;draw();toast('Из инвойса взято позиций: '+x.items.length+'. Проверьте цены и количество')}}
+        else{toast('Позиции в PDF не найдены, внесите их вручную');$('#fname').textContent='Прикреплён: '+r.name}}catch(_){$('#fname').textContent='Прикреплён: '+r.name}}
+    }catch(_){$('#fname').textContent='Файл не загружен';t.value=''}}
+  if(t.id=='bxl'&&t.files[0]){const f=t.files[0];try{toast('Загружаю файл…');const r=await api('/api/sheet-upload?name='+encodeURIComponent(f.name),f,true);toast('Загружено дней: '+r.days);await load();await loadBal()}catch(_){}t.value='';return}
+  if(t.dataset.cpg){try{await api('/api/cp-group',{id:+t.dataset.cpg,grp:t.value});const x=D.cps.find(c=>c.id==+t.dataset.cpg);if(x)x.grp=t.value;toast('Группа изменена');draw()}catch(_){}return}
+  if(t.dataset.act=='tfilter'){flt.emp=t.value;draw();return}
+  if(t.dataset.act=='bstatus'){try{await api('/api/purchase-status',{id:+t.dataset.id,status:t.value});toast('Статус обновлён');await load()}catch(_){}}});
+
+/* ---------- модальные окна ---------- */
+function dlg(title,body,onOk,okText='Сохранить'){
+  const d=$('#dlg');d.innerHTML=`<form id="dform"><h3>${esc(title)}</h3>${body}<div class="btns"><button type="button" class="btn o" id="dcancel">Отмена</button><button class="btn">${okText}</button></div></form>`;
+  d.showModal();$('#dcancel').onclick=()=>d.close();
+  $('#dform').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));try{await onOk(f);d.close()}catch(_){}};
+}
+function cpDialog(c,after){c=c||{type:'client'};
+  dlg(c.id?'Изменить контрагента':'Новый контрагент',`<label>Название или имя<input name="name" required value="${esc(c.name||'')}"></label>${adm()?`<label>Тип<select name="type">${Object.entries(CPT).map(([k,v])=>`<option value="${k}" ${k==c.type?'selected':''}>${v}</option>`).join('')}</select></label>`:''}${adm()?`<label>Группа<select name="grp"><option value="">Авто (по обороту)</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select></label>`:''}<label>Телефон<input name="phone" inputmode="tel" value="${esc(c.phone||'')}"></label><label>Заметка<input name="note" value="${esc(c.note||'')}"></label>`,
+  async f=>{const r=await api('/api/cp',{...f,id:c.id||0,type:f.type||'client'});toast('Сохранено');await load();if(after)after(r.id)})}
+const POST=['Заказан','В пути','Таможня','Получен','Отменён'];
+const poRow=(i={})=>`<div class="it poi"><input placeholder="Товар" data-p="name" value="${esc(i.name||'')}" list="stk"><input inputmode="decimal" placeholder="Шт." data-p="qty" value="${i.qty??''}"><input inputmode="decimal" placeholder="Цена" data-p="price" value="${i.price??''}"><input inputmode="decimal" placeholder="В пути" title="Сколько штук ещё в пути" data-p="wait" value="${i.wait??''}"><button type="button" class="x" aria-label="Убрать" data-poix>×</button></div>`;
+async function poDialog(id){let p={id:'',name:'',agent:'',moment:today(),eta:'',state:'Заказан',cur:'USD',rate:'',note:'',items:[{}]};
+  if(id){try{p=await api('/api/po-one?id='+encodeURIComponent(id))}catch(_){return}}
+  const st=POST.includes(p.state)?p.state:(p.stype=='Successful'?'Получен':p.stype=='Unsuccessful'?'Отменён':'В пути');
+  const sups=[...new Set(D.cps.filter(c=>c.type!='client').map(c=>c.name))].slice(0,3000);
+  dlg(id?'Заказ поставщику '+(p.name||''):'Новый заказ поставщику',`<datalist id="supl">${sups.map(n=>`<option value="${esc(n)}">`).join('')}</datalist><datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>
+<div class="fg"><label>Поставщик<input name="agent" list="supl" value="${esc(p.agent||'')}"></label><label>№ заказа / инвойса<input name="name" value="${esc(p.name||'')}"></label>
+<label>Дата<input type="date" name="date" value="${esc((p.moment||today()).slice(0,10))}"></label><label>Прибытие<input type="date" name="eta" value="${esc(p.eta||'')}"></label>
+<label>Статус<select name="status">${POST.map(s=>`<option ${s==st?'selected':''}>${s}</option>`).join('')}</select></label><label>Валюта<select name="cur">${curOpt(p.cur||'USD')}</select></label>
+<label class="full">Курс, единиц валюты за 1 $ <span class="k">(пусто = курс из софта)</span><input inputmode="decimal" name="rate" value="${p.cur&&p.cur!='USD'&&p.rate?p.rate:''}"></label></div>
+<div class="k" style="margin:6px 0">Позиции. В последней колонке — сколько штук <b>ещё в дороге</b>: 0 — позиция доехала полностью, равно количеству — не доехало ничего.</div><div class="it poi k" style="margin-bottom:2px"><span>Товар</span><span>Шт.</span><span>Цена</span><span>В дороге</span><span></span></div>
+<div id="poits">${(p.items.length?p.items:[{}]).map(poRow).join('')}</div>
+<div class="bar"><button type="button" class="btn o sm" id="poadd">+ Позиция</button><button type="button" class="btn o sm" id="poall0">Всё доехало</button><button type="button" class="btn o sm" id="poallw">Ничего не доехало</button></div>
+<div class="tot"><span>Итого</span><b id="potot"></b></div>
+<label>Комментарий<input name="note" value="${esc(p.note||'')}"></label>
+${id&&p.edited?`<div class="bar"><button type="button" class="btn o sm" id="porev">${String(id).startsWith('man-')?'Удалить этот заказ':'Вернуть данные из МойСклад'}</button></div>`:''}
+${id&&!String(id).startsWith('man-')?'<div class="k">После сохранения МойСклад больше не перезаписывает этот заказ. Вернуть его данные можно кнопкой в этом окне.</div>':''}`,
+  async f=>{const items=[...document.querySelectorAll('#poits .poi')].map(r=>{const g=k=>r.querySelector(`[data-p=${k}]`).value.trim();return {name:g('name'),qty:N(g('qty')),price:N(g('price')),wait:g('wait')===''?N(g('qty')):N(g('wait'))}}).filter(i=>i.name);
+    await api('/api/po-edit',{...f,id:p.id||'',items,rate:N(f.rate)||0});toast('Заказ сохранён');pfd.loaded=false;await load()});
+  const box=$('#poits'),tot=()=>{const cur=$('#dform [name=cur]').value;let s=0;box.querySelectorAll('.poi').forEach(r=>{s+=N(r.querySelector('[data-p=qty]').value)*N(r.querySelector('[data-p=price]').value)});$('#potot').textContent=fm(s,cur)};
+  box.addEventListener('input',tot);$('#dform [name=cur]').addEventListener('change',tot);tot();
+  box.addEventListener('click',e=>{if(e.target.dataset.poix!==undefined){e.target.closest('.poi').remove();tot()}});
+  $('#poadd').onclick=()=>{box.insertAdjacentHTML('beforeend',poRow());box.lastElementChild.querySelector('input').focus()};
+  $('#poallw').onclick=()=>box.querySelectorAll('.poi').forEach(r=>r.querySelector('[data-p=wait]').value=r.querySelector('[data-p=qty]').value);
+  $('#poall0').onclick=()=>box.querySelectorAll('.poi').forEach(r=>r.querySelector('[data-p=wait]').value='0');
+  const rv=$('#porev');if(rv)rv.onclick=()=>(async()=>{try{if(!confirm(String(id).startsWith('man-')?'Удалить этот заказ?':'Вернуть данные этого заказа из МойСклад при следующей загрузке?'))return;await api('/api/po-revert',{id});$('#dlg').close();toast('Готово');pfd.loaded=false;await load()}catch(_){}})();
+}
+function cmtDialog(kind,ref,t){dlg('Комментарий к операции','<label>Личный комментарий <span class="k">(видят администраторы и владелец)</span><textarea name="text" rows="4" maxlength="1000" style="width:100%">'+esc(t||'')+'</textarea></label><div class="k">Чтобы удалить комментарий, очистите поле и сохраните.</div>',async f=>{await api('/api/comment',{kind,ref,text:f.text||''});toast(f.text?'Комментарий сохранён':'Комментарий удалён');if(kind=='sale'||kind=='ms'){sfd.loaded=false;loadFeed(false)}else{pfd.loaded=false;await load()}})}
+function payDialog(kind,ref,left,cur){dlg('Принять оплату',`<div class="k">Остаток: ${fm(left,cur)}</div><label>Сумма<input name="amount" inputmode="decimal" required value="${left}"></label><label>Дата<input type="date" name="date" value="${today()}"></label><label>Способ<select name="method">${opt(METHODS,'Наличные')}</select></label>`,
+  async f=>{await api('/api/pay',{kind,ref,amount:N(f.amount),date:f.date,method:f.method});toast('Оплата записана');await load()},'Записать')}
+function debtDialog(){const cps=D.cps;dlg('Долг вручную',`<label>Чей долг<select name="dir"><option value="owe_us">Нам должны</option><option value="we_owe">Мы должны</option></select></label><label>Контрагент<select name="cp_id"><option value="">Не выбран</option>${cps.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><label>Сумма<input name="amount" inputmode="decimal" required></label><label>Валюта<select name="cur">${curOpt('USD')}</select></label><label>Дата<input type="date" name="date" value="${today()}"></label><label>Комментарий<input name="note"></label>`,
+  async f=>{await api('/api/debt',{...f,amount:N(f.amount),cp_id:+f.cp_id||null});toast('Долг записан');await load()})}
+function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудник':'Новый сотрудник',`<label>Имя<input name="name" required value="${esc(u.name||'')}"></label><label>Логин (латиницей)<input name="login" required autocapitalize="none" autocorrect="off" value="${esc(u.login||'')}"></label><label>Роль<select name="role">${Object.entries(ROLE).map(([k,v])=>`<option value="${k}" ${k==u.role?'selected':''}>${v}</option>`).join('')}</select></label><label>${u.id?'Новый пароль (если нужно сменить)':'Пароль (от 8 символов)'}<input name="password" type="text" autocapitalize="none" autocorrect="off" ${u.id?'':'required'} minlength="${u.id?0:8}"></label><label>Обязанности (что делает сотрудник)<textarea name="duties" rows="4" maxlength="2000" placeholder="Например: ведёт продажи в Москве, принимает товар, ежедневно сверяет кассу">${esc(u.duties||'')}</textarea></label><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="active" style="width:auto" ${u.active!==0?'checked':''}> Доступ разрешён</label>`,
+  async f=>{await api('/api/user',{...f,id:u.id||0,active:f.active?1:0});toast('Сохранено');await load()})}
+
+/* ---------- страницы ---------- */
+const sale1=s=>{const left=Math.max(0,s.total-s.paid);
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(s.cp_name||'Без контрагента')}</b><div class="k">${s.date} · ${esc(s.city||'')}${adm()?' · '+esc(s.user_name||''):''}</div>${s.cmt?`<div class="k">💬 ${esc(s.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(s.total,s.cur)}</b>${s.cur!='USD'&&(s.rate||rateOf(s.cur))?`<div class="k">≈ ${fu(s.total/(s.rate||rateOf(s.cur)))}</div>`:''}<div class="${left>.009?'w':'k'}">${left>.009?'долг '+fm(left,s.cur):'оплачено'}</div></div></div></summary><div class="in">
+${s.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${fm(i.qty*i.price,s.cur)}</span></div>`).join('')}
+${s.pays.length?`<div class="k" style="margin-top:8px">Оплаты</div>`+s.pays.map(p=>`<div class="r"><span class="k">${p.date} · ${esc(p.method||'')}</span><span>${fm(p.amount,s.cur)}${adm()?` <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${p.id}">×</button>`:''}</span></div>`).join(''):''}
+${s.note?`<div class="k" style="margin-top:6px">${esc(s.note)}</div>`:''}
+${cmtLine(s.cmt)}<div class="bar">${cmtBtn('sale',s.id,s.cmt)}${left>.009?`<button class="btn sm" data-act="pay" data-kind="sale" data-id="${s.id}" data-left="${Math.round(left*100)/100}" data-cur="${s.cur}">Принять оплату</button>`:''}${adm()?`<button class="btn o sm" data-act="editsale" data-id="${s.id}">Изменить</button>`:''}<button class="btn o sm" data-act="delsale" data-id="${s.id}">Удалить</button></div></div></details>`};
+const buy1=p=>{const left=Math.max(0,p.total-p.paid);
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(p.cp_name||'Поставщик не указан')}</b> ${p.inv_no?`<span class="k">инвойс ${esc(p.inv_no)}</span>`:''}<div class="k">${p.date}${p.eta?' · прибытие '+p.eta:''}</div><div class="k" style="overflow-wrap:anywhere">${p.items.slice(0,3).map(i=>esc(i.name)+' × '+i.qty).join(', ')}${p.items.length>3?' и ещё '+(p.items.length-3):''}</div>${p.cmt?`<div class="k">💬 ${esc(p.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(p.total,p.cur)}</b><div><span class="tag ${p.status=='Получен'?'':'f'}">${p.status}</span></div></div></div></summary><div class="in">
+${p.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty} по ${fm(i.price,p.cur)}</span></span><span>${fm(i.qty*i.price,p.cur)}</span></div>`).join('')}
+<div class="r"><span class="k">Оплачено</span><span>${fm(p.paid,p.cur)}</span></div>${left>.009?`<div class="r"><span class="w">Остаток долга</span><b class="w">${fm(left,p.cur)}</b></div>`:''}
+${p.pays.map(x=>`<div class="r"><span class="k">${x.date} ${esc(x.method||'')}</span><span>${fm(x.amount,p.cur)} <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${x.id}">×</button></span></div>`).join('')}
+${p.file_id?`<div class="r"><span class="k">Инвойс</span><a href="/api/file/${p.file_id}" target="_blank" rel="noopener">${esc(p.file_name)}</a></div>`:''}
+${p.note?`<div class="k" style="margin-top:6px">${esc(p.note)}</div>`:''}
+${cmtLine(p.cmt)}<div class="bar"><select style="width:auto" data-act="bstatus" data-id="${p.id}" aria-label="Статус">${opt(STAT,p.status)}</select>${left>.009?`<button class="btn sm" data-act="pay" data-kind="purchase" data-id="${p.id}" data-left="${Math.round(left*100)/100}" data-cur="${p.cur}">Оплатить</button>`:''}${cmtBtn('pur',p.id,p.cmt)}<button class="btn o sm" data-act="editbuy" data-id="${p.id}">Изменить</button><button class="btn o sm" data-act="delbuy" data-id="${p.id}">Удалить</button></div></div></details>`};
+
+const sfd={rows:[],total:0,q:'',src:'all',from:'',to:'',busy:false,loaded:false},pfd={rows:[],total:0,q:'',state:'',from:'',to:'',states:[],busy:false,loaded:false};
+let tdy=null;async function loadToday(){try{tdy=await api('/api/today')}catch(_){}if(tab=='sale')draw()}
+const syncBtn=()=>adm()?`<button class="btn o sm" data-act="sync" ${D.syncing?'disabled':''}>${D.syncing?'Идёт загрузка…':'Обновить из МойСклад'}</button>`:'';
+const lastSync=()=>D.status?`<span class="k">Обновлено ${new Date(D.status.t).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}${D.status.err?' · ошибка: '+esc(D.status.err):''}</span>`:'';
+const transitUsd=()=>{let usd=(D.po||[]).reduce((a,p)=>a+(p.left||0),0),miss=0;(D.purchases||[]).filter(p=>p.status!='Получен'&&p.status!='Отменён').forEach(p=>{const r=p.cur=='USD'?1:(p.rate||rateOf(p.cur));if(r)usd+=p.total/r;else miss++});return {usd,miss}};
+const newBar=(act,t,sub)=>`<button type="button" class="newbar" data-act="${act}"><span class="plus">+</span><b>${t}</b><span class="k">${sub}</span></button>`;
+const cmtBtn=(kind,ref,c)=>`<button type="button" class="btn o sm" data-act="cmt" data-kind="${kind}" data-ref="${esc(String(ref))}" data-t="${esc(c&&c.text||'')}">${c?'Изменить комментарий':'💬 Комментарий'}</button>`;
+const cmtLine=c=>c?`<div class="cmt">💬 ${esc(c.text)}<span class="k"> · ${esc(c.by||'')}${c.t?' · '+new Date(c.t).toLocaleDateString('ru-RU'):''}</span></div>`:'';
+const sud={rows:[],total:0,q:'',from:'',to:'',busy:false,loaded:false};
+const FSM=()=>({sfd:[sfd,loadFeed],pfd:[pfd,loadPo],sud:[sud,loadSup]});
+const qsf=(S,n,off)=>'q='+encodeURIComponent(S.q)+'&from='+S.from+'&to='+S.to+(S.src?'&src='+S.src:'')+(S.state?'&state='+encodeURIComponent(S.state):'')+'&n='+n+'&offset='+off;
+async function loadFeed(reset,more){if(sfd.busy)return;sfd.busy=true;try{const keep=reset?40:Math.max(40,sfd.rows.length);const r=await api('/api/sales-feed?'+qsf(sfd,more?40:keep,more?sfd.rows.length:0));
+  sfd.rows=more?sfd.rows.concat(r.rows):r.rows;sfd.total=r.total;sfd.loaded=true}catch(_){sfd.loaded=true}sfd.busy=false;if(tab=='sale'){const a=document.activeElement,fd=a&&a.dataset&&a.dataset.fd,pos=a&&a.selectionStart;draw();if(fd){const n=document.querySelector('[data-fd="'+fd+'"]');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(_){}}}}}
+async function loadPo(reset,more){if(pfd.busy)return;pfd.busy=true;try{const keep=reset?40:Math.max(40,pfd.rows.length);const r=await api('/api/po-feed?'+qsf(pfd,more?40:keep,more?pfd.rows.length:0));
+  pfd.rows=more?pfd.rows.concat(r.rows):r.rows;pfd.total=r.total;pfd.states=r.states;pfd.loaded=true}catch(_){pfd.loaded=true}pfd.busy=false;if(tab=='inc'||tab=='inc'){const a=document.activeElement,fd=a&&a.dataset&&a.dataset.fd,pos=a&&a.selectionStart;draw();if(fd){const n=document.querySelector('[data-fd="'+fd+'"]');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(_){}}}}}
+async function loadSup(reset,more){if(sud.busy)return;sud.busy=true;try{const keep=reset?40:Math.max(40,sud.rows.length);const r=await api('/api/sup-feed?'+qsf(sud,more?40:keep,more?sud.rows.length:0));sud.rows=more?sud.rows.concat(r.rows):r.rows;sud.total=r.total;sud.loaded=true}catch(_){sud.loaded=true}sud.busy=false;if(tab=='inc'||tab=='buy'){const a=document.activeElement,fd=a&&a.dataset&&a.dataset.fd,pos=a&&a.selectionStart;draw();if(fd){const n=document.querySelector('[data-fd="'+fd+'"]');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(_){}}}}}
+const KTX={demand:'Отгрузка',retail:'Розница',return:'Возврат'};
+const msale1=r=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(r.agent||'Без клиента')}</b> <span class="tag ${r.kind=='return'?'f':''}">${KTX[r.kind]||r.kind}</span><div class="k">${esc(r.moment.slice(0,16))} · ${esc(r.name)} · МойСклад</div><div class="k">${esc(r.owner||'')}${r.store?' · '+esc(r.store):''}</div>${r.cmt?`<div class="k">💬 ${esc(r.cmt.text.slice(0,80))}</div>`:''}</div><b style="white-space:nowrap;text-align:right">${r.kind=='return'?'−':''}${r.usd==null?'—':fu(r.usd)}${r.cur&&r.cur!='USD'?`<div class="k">${fm(r.sum,r.cur)}</div>`:''}</b></div></summary><div class="in">${r.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${i.usd==null?'—':fu(i.usd)}</span></div>`).join('')||'<div class="k">Позиции не загружены</div>'}${cmtLine(r.cmt)}<div class="bar">${cmtBtn('ms',r.id,r.cmt)}</div></div></details>`;
+const po2=p=>{const A=adm(),dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(today()))/864e5):null;
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Заказ '+p.name)}</b> ${p.state?`<span class="tag">${esc(p.state)}</span>`:''}${p.edited?' <span class="tag f">изменён вручную</span>':''}<div class="k">${A&&p.agent?'Заказ '+esc(p.name)+' · ':''}${esc((p.moment||'').slice(0,10).split('-').reverse().join('.'))} · ${p.items.length} поз.${A&&p.cur&&p.cur!='USD'?' · '+p.cur:''}</div></div><div style="text-align:right;white-space:nowrap">${A&&p.usd!=null?`<b>${fu(p.usd)}</b>`:''}<div class="k">${p.eta?'прибытие '+dmy(p.eta):'без даты'}</div></div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">× ${i.qty}${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}${i.qty-i.wait>0?` <span class="k" style="color:var(--ok,#1a7f37)">принято ${Math.round((i.qty-i.wait)*100)/100}</span>`:''}${i.wait>0?` <span class="k">ждём ${i.wait}</span>`:''}</span></div>`).join('')}${cmtLine(p.cmt)}${A?`<div class="bar">${cmtBtn('po',p.id,p.cmt)}<button class="btn o sm" data-act="poedit" data-id="${esc(p.id)}">Изменить</button></div>`:''}</div></details>`};
+const feedBar=(st,S,extra)=>`<div class="bar"><input data-fd="${st}:q" placeholder="Поиск: номер, клиент или товар" value="${esc(S.q)}" style="flex:1;min-width:170px"></div><div class="bar"><input type="date" data-fd="${st}:from" value="${S.from}" style="width:auto" aria-label="С"><span class="k">—</span><input type="date" data-fd="${st}:to" value="${S.to}" style="width:auto" aria-label="По">${extra||''}</div>`;
+function poHist(){if(!pfd.loaded&&!pfd.busy)setTimeout(()=>loadPo(true),0);
+  return `<h3 style="margin-top:22px">История заказов поставщикам (МойСклад)${pfd.loaded?' · '+pfd.total:''}</h3>${feedBar('pfd',pfd,`<select data-fd="pfd:state" style="width:auto"><option value="">Все статусы</option>${pfd.states.map(x=>`<option ${x==pfd.state?'selected':''}>${esc(x)}</option>`).join('')}</select>`)}
+${pfd.rows.map(po2).join('')||`<div class="card k">${pfd.busy||!pfd.loaded?'Загружаю…':'Заказов поставщикам нет. Они загружаются из МойСклад при синхронизации.'}</div>`}
+${pfd.rows.length<pfd.total?'<div class="bar"><button class="btn o" data-act="pomore">Показать ещё</button></div>':''}`}
+const su1=p=>{const A=adm(),qn=p.items.reduce((a,i)=>a+i.qty,0);
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Приёмка '+p.name)}</b> <span class="tag">${esc(p.store||'склад')}</span><div class="k">${A&&p.agent?'Приёмка '+esc(p.name)+' · ':''}${esc((p.moment||'').slice(0,10).split('-').reverse().join('.'))} · ${qn} шт.${p.po_name?' · по заказу '+esc(p.po_name):''}</div></div><div style="text-align:right;white-space:nowrap">${A&&p.usd!=null?`<b>${fu(p.usd)}</b>`:''}</div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">× ${i.qty}${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}</span></div>`).join('')}</div></details>`};
+function supHist(){if(!sud.loaded&&!sud.busy)setTimeout(()=>loadSup(true),0);
+  return `<h3 style="margin-top:22px">Приёмки на склад (МойСклад)${sud.loaded?' · '+sud.total:''}</h3><div class="k">Товар, который уже доехал и принят на склад.</div>${feedBar('sud',sud)}
+${sud.rows.map(su1).join('')||`<div class="card k">${sud.busy||!sud.loaded?'Загружаю…':'Приёмок нет. Они загружаются из МойСклад при синхронизации.'}</div>`}
+${sud.rows.length<sud.total?'<div class="bar"><button class="btn o" data-act="sumore">Показать ещё</button></div>':''}`}
+let polling=false;
+async function pollSync(){if(polling)return;polling=true;try{for(let i=0;i<900&&D&&D.syncing;i++){await new Promise(r=>setTimeout(r,3000));await load()}sfd.loaded=false;pfd.loaded=false;sud.loaded=false;if(tab=='sale')loadToday();if(tab=='an'){await loadAn()}draw()}catch(_){}polling=false}
+const addD=(d,n)=>new Date(Date.parse(d+'T00:00:00Z')+n*864e5).toISOString().slice(0,10);
+const PRE={today:['Сегодня',()=>[today(),today()]],w:['7 дней',()=>[addD(today(),-6),today()]],d30:['30 дней',()=>[addD(today(),-29),today()]],m:['Месяц',()=>[today().slice(0,8)+'01',today()]],pm:['Прошлый месяц',()=>{const f=today().slice(0,8)+'01',e=addD(f,-1);return [e.slice(0,8)+'01',e]}],y:['Год',()=>[today().slice(0,4)+'-01-01',today()]],all:['Всё время',()=>['2000-01-01',today()]]};
+let an={pre:'m',from:'',to:'',data:null,docs:null,rows:[],q:'',busy:false};
+const qp=()=>'from='+an.from+'&to='+an.to;
+async function loadAn(){if(!adm())return;if(!an.from){[an.from,an.to]=PRE[an.pre][1]()}an.busy=true;try{an.data=await api('/api/analytics?'+qp());await loadDocs(0);api('/api/profit?'+qp()).then(r=>{an.pp=r;if(tab=='an')draw()}).catch(()=>{})}catch(_){}an.busy=false;if(tab=='an'){animNext=!an.shown;an.shown=1;draw()}}
+async function loadDocs(off){const r=await api('/api/ms-docs?'+qp()+'&q='+encodeURIComponent(an.q)+'&offset='+off);an.docs=r;an.rows=off?an.rows.concat(r.rows):r.rows}
+const pct=(c,p)=>p?((c-p)/Math.abs(p)*100):null;
+const dl=(c,p)=>{const x=pct(c,p);return x===null?'':`<div class="${x>=0?'g':'w'}">${x>=0?'▲':'▼'} ${Math.abs(x).toFixed(0)}% к прошлому периоду</div>`};
+const KT={demand:'Отгрузка',retail:'Розница',return:'Возврат'};
+function chart(a){const m=Math.max(1,...a.series.map(x=>Math.abs(x.rev)));
+return `<div style="display:flex;align-items:flex-end;gap:3px;height:150px;overflow-x:auto;padding-bottom:2px">${a.series.map((x,i)=>`<div title="${x.b}: ${fu(x.rev)} · ${x.cnt} шт.${a.month?'':' · нажмите, чтобы открыть день'}" ${a.month?'':`data-act="anday" data-d="${x.b}"`} class="bar-a" style="cursor:${a.month?'default':'pointer'};animation-delay:${Math.min(i,60)*14}ms;flex:1;max-width:80px;min-width:${a.series.length>60?5:12}px;height:${Math.max(2,Math.abs(x.rev)/m*100)}%;background:var(--ink);border-radius:3px 3px 0 0;opacity:${x.rev<0?.35:1}"></div>`).join('')}</div>
+<div class="r" style="border:0;padding:4px 0 0"><span class="k">${a.series.length?a.series[0].b:''}</span><span class="k">${a.series.length>1?a.series[a.series.length-1].b:''}</span></div>`}
+function profitBlock(){const P=an.pp;if(!P)return `<div class="card"><h3>Прибыльность товаров</h3><div class="k">Считаю…</div></div>`;
+  const so=an.pso||'profit',q=(flt.pq||'').toLowerCase(),T=P.total,key={profit:r=>r.profit,loss:r=>-r.profit,margin:r=>r.margin,unit:r=>r.unit,rev:r=>r.rev,q:r=>r.q}[so]||(r=>r.profit);
+  let L=P.rows.filter(r=>!q||(r.n+' '+r.c).toLowerCase().includes(q));const kn=L.filter(r=>r.profit!=null),un=L.filter(r=>r.profit==null);
+  kn.sort((a,b)=>(key(b)??-1e18)-(key(a)??-1e18));L=kn.concat(un);const lim=an.pall?L.length:60;
+  const B=[['profit','Самые прибыльные'],['loss','Самые неприбыльные'],['margin','По марже'],['unit','Прибыль с 1 шт.'],['rev','По выручке'],['q','По количеству']];
+  return `<div class="card"><h3>Прибыльность товаров</h3><div class="k">${P.src=='ms'?'Отчёт о прибыльности МойСклад по себестоимости проданного товара.':'Оценка: выручка минус текущая себестоимость со склада (отчёт МойСклад недоступен'+(P.err?': '+esc(P.err):'')+').'}</div>
+<div class="grid" style="margin-top:10px"><div class="card"><div class="k">Общая прибыль</div><div class="v ${T.profit<0?'w':''}">${fu(T.profit)}</div><div class="k">маржа ${T.margin}%</div></div><div class="card"><div class="k">Выручка / себестоимость</div><div class="v" style="font-size:20px">${fu(T.rev)}</div><div class="k">себестоимость ${fu(T.cost)}</div></div><div class="card"><div class="k">Средняя прибыль с товара</div><div class="v">${fu(T.avgItem)}</div><div class="k">на одну позицию, ${T.n-T.nNoCost} поз.</div></div><div class="card"><div class="k">Средняя прибыль с 1 шт.</div><div class="v">${fu(T.unit)}</div><div class="k">продано ${T.q} шт.</div></div></div>
+<div class="seg" style="flex-wrap:wrap">${B.map(([k,v])=>`<button class="${so==k?'on':''}" data-act="anpso" data-v="${k}">${v}</button>`).join('')}</div>
+<input placeholder="Поиск товара" data-flt="pq" value="${esc(flt.pq||'')}">
+<div class="t" style="margin-top:8px"><table style="min-width:720px"><tr><th>#</th><th>Товар</th><th>Продано</th><th>Выручка</th><th>Себестоимость</th><th>Прибыль</th><th>Маржа</th><th>С 1 шт.</th></tr>${L.slice(0,lim).map((r,i)=>`<tr><td class="k">${i+1}</td><td style="overflow-wrap:anywhere">${esc(r.n)}${r.c?`<div class="k">${esc(r.c)}</div>`:''}</td><td>${r.q}</td><td>${fu(r.rev)}</td><td>${r.cost==null?'—':fu(r.cost)}</td><td><b class="${r.profit<0?'w':r.profit>0?'g':''}">${r.profit==null?'нет себестоимости':fu(r.profit)}</b></td><td>${r.margin==null?'—':r.margin+'%'}</td><td>${r.unit==null?'—':fu(r.unit)}</td></tr>`).join('')||'<tr><td colspan="8" class="k">Нет данных за период</td></tr>'}</table></div>
+${L.length>lim?`<div class="bar"><button class="btn o sm" data-act="anpall">Показать все ${L.length}</button></div>`:''}</div>`}
+async function dayDialog(d){let a,docs;try{[a,docs]=await Promise.all([api('/api/analytics?from='+d+'&to='+d),api('/api/ms-docs?from='+d+'&to='+d+'&offset=0')])}catch(_){return}
+  const pf=a.profit;
+  dlg('Продажи за '+dmy(d),`<div class="grid c2"><div class="card"><div class="k">Выручка</div><div class="v">${fu(a.rev)}</div><div class="k">${a.cnt} продаж · средний чек ${fu(a.avg)}</div></div><div class="card"><div class="k">Прибыль</div><div class="v">${pf&&pf.profit!==undefined?fu(pf.profit):'—'}</div><div class="k">${pf&&pf.profit!==undefined?'маржа '+pf.margin+'%':''}${a.ret?' · возвраты '+fu(a.ret):''}</div></div></div>
+<h3>Товары</h3>${a.top.slice(0,15).map(r=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(r.n)} <span class="k">× ${r.q}</span></span><b>${fu(r.s)}</b></div>`).join('')||'<div class="k">Нет</div>'}
+<h3 style="margin-top:12px">Сотрудники</h3>${a.emp.map(r=>`<div class="r"><span>${esc(r.n)} <span class="k">${r.c} продаж</span></span><b>${fu(r.s)}</b></div>`).join('')||'<div class="k">Нет</div>'}
+<h3 style="margin-top:12px">Документы · ${docs.total}</h3>${docs.rows.map(r=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(r.agent||'Без клиента')}<div class="k">${esc(r.moment.slice(11,16))} · ${KT[r.kind]} ${esc(r.name)} · ${r.items.slice(0,3).map(i=>esc(i.name)+' × '+i.qty).join(', ')}${r.items.length>3?'…':''}</div></span><b style="white-space:nowrap">${r.kind=='return'?'−':''}${fu(r.usd)}</b></div>`).join('')}${docs.total>docs.rows.length?`<div class="k">Показаны первые ${docs.rows.length}. Полный список — в «Документах продаж» ниже.</div>`:''}`,async()=>{},'Закрыть');
+  $('#dcancel').hidden=true}
+function rank(title,rows,qtyKey){const t=rows.reduce((a,r)=>a+Math.max(0,r.s),0)||1;
+return `<div class="card"><h3>${title}</h3>${rows.map(r=>`<div style="padding:6px 0"><div class="r" style="border:0;padding:0"><span style="overflow-wrap:anywhere">${esc(r.n)}${r.c&&qtyKey?` <span class="k">${esc(r.c)}</span>`:''}</span><b style="white-space:nowrap">${fu(r.s)}</b></div><div style="height:4px;background:var(--line);border-radius:2px;margin-top:4px"><div class="rk" style="height:4px;width:${Math.max(0,r.s)/t*100}%;background:var(--ink);border-radius:2px"></div></div><div class="k">${qtyKey?r.q+' шт.':r.c+' продаж'} · ${(Math.max(0,r.s)/t*100).toFixed(0)}%</div></div>`).join('')||'<div class="k">Нет данных</div>'}</div>`}
+const rateOf=c=>c=='USD'?1:(D.eff&&D.eff[c]>0?D.eff[c]:(D.rates&&D.rates[c]>0?D.rates[c]:(D.fx&&D.fx.perUsd&&D.fx.perUsd[c])||0));
+function usdc(m){let t=0,miss=false,other=false;for(const [c,v] of Object.entries(m)){if(!(Math.abs(v)>.009))continue;if(c!='USD')other=true;const r=rateOf(c);if(r)t+=v/r;else miss=true}
+return (Object.keys(m).length?fu(t)+(miss?'*':''):'—')+(other?`<div class="k" style="font-weight:400">${fmMap(m)}${miss?' · * без курса — задайте в «Баланс»':''}</div>`:'')}
+
+let bl={data:null,day:'',from:'',to:'',links:null,rub:null,aed:null,busy:false};
+const dmy=d=>String(d).split('-').reverse().join('.');
+async function waitSheet(t0){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));await load();if(!D.sbusy&&D.sheet_status&&D.sheet_status.t!==t0)break}await loadBal();const ss=D.sheet_status;if(ss)toast(ss.ok?'Таблица загружена, дней: '+ss.days:ss.err,!ss.ok)}
+async function loadBal(){if(D.me.role!='owner')return;bl.busy=true;try{bl.data=await api('/api/balance?'+(bl.day?'day='+bl.day+'&':'')+(bl.from?'from='+bl.from+'&':'')+(bl.to?'to='+bl.to:''))}catch(_){}bl.busy=false;if(tab=='bal'){if(!bl.shown){bl.shown=1;animNext=true}draw()}}
+const dd=x=>x?`<div class="${x.abs>=0?'g':'w'}">${x.abs>=0?'▲':'▼'} ${fu(Math.abs(x.abs))}${x.pct!=null?' ('+(x.pct>=0?'+':'')+x.pct+'%)':''}</div><div class="k">с ${dmy(x.from)}</div>`:'<div class="k">нет данных</div>';
+function line(days,bad){bad=bad||{};const n=days.length;if(n<2)return '<div class="k">Для графика нужно минимум два дня</div>';
+const v=days.map(x=>x.t),mn=Math.min(...v),mx=Math.max(...v),pad=(mx-mn)*.15||1,lo=mn-pad,hi=mx+pad,W=600,H=180,X=i=>10+i*(W-20)/(n-1),Y=t=>H-10-(t-lo)/(hi-lo)*(H-20);
+return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Баланс по дням"><polyline class="ln" pathLength="1" points="${days.map((x,i)=>X(i).toFixed(1)+','+Y(x.t).toFixed(1)).join(' ')}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>${days.map((x,i)=>`<circle cx="${X(i).toFixed(1)}" cy="${Y(x.t).toFixed(1)}" r="${bad[x.d]?(n>40?3.5:6):(n>40?2:4)}" fill="${bad[x.d]?(bad[x.d][0]?'#e5484d':'#e0a84a'):'currentColor'}"><title>${dmy(x.d)}: ${fu(x.t)}</title></circle>`).join('')}</svg><div class="r" style="border:0;padding:4px 0 0"><span class="k">${dmy(days[0].d)} · ${fu(days[0].t)}</span><span class="k">${dmy(days[n-1].d)} · ${fu(days[n-1].t)}</span></div>`}
+function balSettings(){const ss=D.sheet_status,fx=D.fx&&D.fx.perUsd||{};
+return `<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
+<textarea data-bl="links" rows="3" style="margin-top:8px" placeholder="https://docs.google.com/spreadsheets/d/…">${esc(bl.links!=null?bl.links:(D.sheets||[]).map(i=>'https://docs.google.com/spreadsheets/d/'+i).join('\n'))}</textarea>
+<div class="k" style="padding:6px 0">${D.sbusy?'Загружаю таблицу…':ss?(ss.ok?'Обновлено '+new Date(ss.t).toLocaleString('ru-RU')+' · дней: '+ss.days+(ss.manual?' (из файла)':''):`<span class="w">${esc(ss.err)}</span>`):'Ещё не загружалась'}</div>
+<div class="bar"><button class="btn sm" data-act="blsave">Сохранить и загрузить</button><button class="btn sm o" data-act="blsync">Обновить сейчас</button><label class="btn sm o" style="cursor:pointer">Загрузить файл .xlsx<input type="file" id="bxl" accept=".xlsx" hidden></label></div>
+<h3 style="margin-top:16px">Курсы для пересчёта в доллары</h3><div class="k">Сколько единиц валюты в 1 долларе. Нужны для продаж и долгов, которые вы вносите в этом сайте в рублях или дирхамах. Продажи из МойСклад считаются по курсу в самом документе.${fx.RUB?' Курс рубля из МойСклад: '+(+fx.RUB).toFixed(2)+'.':''}</div>
+${(()=>{const R=D.rapira||{};const au=bl.auto!=null?bl.auto:R.auto!==false;return `<div class="card" style="margin-top:10px;background:var(--bg2,transparent)"><div class="r" style="border:0;padding:0"><div><b>Курс USDT с Рапиры</b><div class="k">${R.v?`На бирже: ${(+R.v).toFixed(2)} ₽ · с наценкой ${R.mk}%: <b>${(+R.rub||0).toFixed(2)} ₽</b> · обновлено ${new Date(R.t).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}`:'Курс ещё не получен'}${R.err?` · <span class="w">${esc(R.err)}</span>`:''}</div></div></div>
+<label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" data-bl="auto" ${au?'checked':''} style="width:auto"> Брать курс рубля с Рапиры автоматически (обновляется каждые 5 минут)</label>
+<label>Наценка к курсу Рапиры, %<input inputmode="decimal" data-bl="mk" value="${esc(bl.mk!=null?bl.mk:(R.mk!=null?R.mk:0.3))}"></label>
+<div class="k">Сейчас в софте: <b>${(D.eff&&D.eff.RUB||0).toFixed?(+(D.eff&&D.eff.RUB||0)).toFixed(2):'—'} ₽ за 1 $</b>${au?' (Рапира). Чтобы задать курс вручную, снимите галочку и впишите курс ниже.':' (вручную).'}</div></div>`})()}
+<div class="fg" style="margin-top:8px"><label>RUB за 1 $<input inputmode="decimal" data-bl="rub" value="${esc(bl.rub!=null?bl.rub:(D.rates&&D.rates.RUB||''))}" placeholder="${fx.RUB?(+fx.RUB).toFixed(2):'например 80'}"></label><label>AED за 1 $<input inputmode="decimal" data-bl="aed" value="${esc(bl.aed!=null?bl.aed:(D.rates&&D.rates.AED||3.6725))}"></label><label>EUR за 1 $<input inputmode="decimal" data-bl="eur" value="${esc(bl.eur!=null?bl.eur:(D.rates&&D.rates.EUR||''))}" placeholder="${D.fx&&D.fx.perUsd&&D.fx.perUsd.EUR?(+D.fx.perUsd.EUR).toFixed(4):'например 0.92'}"></label><label>CNY за 1 $<input inputmode="decimal" data-bl="cny" value="${esc(bl.cny!=null?bl.cny:(D.rates&&D.rates.CNY||''))}" placeholder="${D.fx&&D.fx.perUsd&&D.fx.perUsd.CNY?(+D.fx.perUsd.CNY).toFixed(3):'например 7.2'}"></label></div>
+<div class="bar"><button class="btn sm" data-act="blrates">Сохранить курсы</button></div></div>`}
+
+/* ---------- ежедневный баланс: ввод в софте ---------- */
+let bd=null;
+const SECS=['Деньги','Товар','В пути','Долги нам','Наши долги','Прочее'];
+const bdUsd=(a,c)=>{const v=N(a);return c=='USD'?v:(rateOf(c)?v/rateOf(c):0)};
+const sg=v=>(v>0?'+':v<0?'−':'')+fu(Math.abs(v));
+function bdCalc(){const d=bd,total=d.items.reduce((s,i)=>s+bdUsd(i.amt,i.cur),0),ex=d.exp.reduce((s,i)=>s+bdUsd(i.amt,i.cur),0),pr=d.profit===''||d.profit==null?null:N(d.profit),adj=N(d.adj);
+  const delta=d.prevTotal!=null?total-d.prevTotal:null,exp=pr!==null?pr-ex+adj:null,diff=exp!==null&&delta!==null?delta-exp:null;return {total,ex,pr,adj,delta,exp,diff}}
+function bdSum(){const c=bdCalc(),d=bd,tol=c.pr!=null?Math.max(300,Math.abs(c.pr)*.5):300,tol2=c.pr!=null?Math.max(100,Math.abs(c.pr)*.2):100;const msg=[];
+  const miss=[...new Set([...d.items,...d.exp].filter(i=>i.cur!='USD'&&N(i.amt)&&!rateOf(i.cur)).map(i=>i.cur))];
+  if(miss.length)msg.push(['o','Не задан курс '+miss.join(', ')+'. Сумма в долларах посчитана как 0. Владелец указывает курс ниже, в «Курсах».']);
+  if(c.diff!==null){const ad=Math.abs(c.diff);
+    if(ad>tol)msg.push(['o',`Баланс изменился на ${sg(c.delta)}, а по прибыли ${fu(c.pr)} минус расходы ${fu(c.ex)}${c.adj?' и прочее '+sg(c.adj):''} должен был на ${sg(c.exp)}. Расхождение ${sg(c.diff)}. Проверьте суммы, расходы или внесите вывод/вложение в поле «Прочее».`]);
+    else if(ad>tol2)msg.push(['m',`Небольшое расхождение ${sg(c.diff)}: баланс изменился на ${sg(c.delta)}, ожидалось ${sg(c.exp)}.`]);
+    else msg.push(['g',`Сходится: баланс изменился на ${sg(c.delta)}, ожидалось ${sg(c.exp)}.`])}
+  else if(c.pr===null)msg.push(['m','Укажите прибыль за день, тогда я сверю с ней изменение баланса.']);
+  else if(d.prevTotal==null)msg.push(['k','Это первый день, сверять не с чем.']);
+  if(!(c.ex>0))msg.push(['m','Расходы за день не указаны. Если расходов не было, всё в порядке.']);
+  const neg=d.items.filter(i=>/касс|налич|cash/i.test(i.sec+' '+i.name)&&bdUsd(i.amt,i.cur)<0);if(neg.length)msg.push(['o','Отрицательный остаток в «'+neg[0].name+'»']);
+  if(d.hints&&d.hints.revenue!=null&&c.pr!=null&&c.pr>d.hints.revenue+1&&d.hints.revenue>0)msg.push(['m','Прибыль больше выручки МойСклад за этот день ('+fu(d.hints.revenue)+')']);
+  const cl={o:'w',m:'k',g:'g',k:'k'};
+  $('#bdsum').innerHTML=`<div class="grid c3"><div class="card"><div class="k">Итого баланс</div><div class="v">${fu(c.total)}</div></div><div class="card"><div class="k">К прошлому дню</div><div class="v ${c.delta==null?'':c.delta>=0?'g':'w'}">${c.delta==null?'—':sg(c.delta)}</div></div><div class="card"><div class="k">Расходы дня</div><div class="v">${fu(c.ex)}</div></div></div>`+msg.map(([k,t])=>`<div class="card ${k=='o'?'bad':k=='m'?'amb':''}"><span class="${cl[k]}">${k=='o'?'⚠ ':k=='m'?'• ':k=='g'?'✓ ':''}${esc(t)}</span></div>`).join('')}
+function balEditor(){const d=bd,secs=[...new Set(d.items.map(i=>i.sec))];
+  const row=(i,k)=>`<div class="it2"><input placeholder="Название" data-bd="${k}" data-i="${i}" data-k="name" value="${esc((k=='item'?d.items:d.exp)[i].name)}" ${k=='exp'?'list="expn"':''} autocomplete="off"><input inputmode="decimal" placeholder="Сумма" data-bd="${k}" data-i="${i}" data-k="amt" value="${esc((k=='item'?d.items:d.exp)[i].amt)}"><select data-bd="${k}" data-i="${i}" data-k="cur" aria-label="Валюта">${curOpt((k=='item'?d.items:d.exp)[i].cur)}</select><button type="button" class="x" aria-label="Убрать" data-act="bdrm" data-k="${k}" data-i="${i}">×</button></div>`;
+  return `<div class="card"><h3>${d.exists?'Изменить баланс за день':'Внести баланс за день'}</h3>
+${d.day==today()?'<div class="card" style="padding:10px 14px;margin-bottom:10px"><b>Сегодня, в реальном времени.</b> <span class="k">Меняйте суммы в течение дня: каждое изменение сохраняется само.</span> <span class="k" id="bdauto"></span></div>':''}<div class="fg"><label>Дата<input type="date" id="bddate" value="${d.day}" max="${today()}"></label><div style="align-self:end"><button type="button" class="btn sm o" data-act="bdload">Загрузить день</button></div></div>
+<div class="k">${d.exists?'Данные этого дня уже есть, вы их редактируете.':(d.from?'Позиции скопированы с '+dmy(d.from)+'. Обновите суммы за сегодняшний день.':'Заполните позиции. Для каждой позиции укажите сумму и валюту, всё пересчитается в доллары по курсу софта.')}</div>
+${d.hints?`<div class="bar" style="margin-top:8px">${d.hints.stock>0?`<button type="button" class="btn sm o" data-act="bdfill" data-v="stock">Склад МойСклад: ${fu(d.hints.stock)}</button>`:''}${d.hints.transit>0?`<button type="button" class="btn sm o" data-act="bdfill" data-v="transit">Заказы поставщикам: ${fu(d.hints.transit)}</button>`:''}</div><div class="k">${d.hints.revenue!=null?'Выручка за этот день по МойСклад: '+fu(d.hints.revenue)+'. ':''}Кнопки подставляют сумму в соответствующую позицию.</div>`:''}
+${secs.map(sec=>`<div class="bsec"><div class="r" style="border:0;padding:6px 0 0"><input class="sec" data-bd="sec" data-sec="${esc(sec)}" value="${esc(sec)}" aria-label="Название раздела"><button type="button" class="btn sm o" data-act="bdadd" data-sec="${esc(sec)}">+ строка</button></div>${d.items.map((x,i)=>x.sec==sec?row(i,'item'):'').join('')}</div>`).join('')}
+<div class="bar"><button type="button" class="btn sm o" data-act="bdsec">+ Новый раздел</button></div>
+<h3 style="margin-top:14px">Расходы за день</h3><datalist id="expn">${((d.hints&&d.hints.expNames)||[]).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>
+${d.exp.map((x,i)=>row(i,'exp')).join('')}<div class="bar"><button type="button" class="btn sm o" data-act="bdadd" data-sec="__exp">+ Расход</button></div>
+<div class="fg"><label>Прибыль за день, $<input inputmode="decimal" data-bd="f" data-k="profit" value="${esc(d.profit??'')}" placeholder="для проверки баланса"></label><label>Прочее движение, $<input inputmode="decimal" data-bd="f" data-k="adj" value="${esc(d.adj||'')}" placeholder="вывод − / вложение +"></label><label class="full">Комментарий<input data-bd="f" data-k="note" value="${esc(d.note||'')}"></label></div>
+<div id="bdsum"></div>
+<div class="bar"><button class="btn" data-act="bdsave">Сохранить день</button><button class="btn o" data-act="bdcancel">Отмена</button>${d.exists?'<button class="btn o" data-act="bddel">Удалить день</button>':''}</div></div>`}
+const bdPayload=()=>({day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
+let bdT=null;function bdAuto(){if(!bd||bd.day!=today())return;clearTimeout(bdT);const st=$('#bdauto');if(st)st.textContent='Изменения сохраняются…';
+  bdT=setTimeout(async()=>{if(!bd||bd.day!=today())return;const s=$('#bdauto');try{const p=bdPayload();if(!p.items.length){if(s)s.textContent='Добавьте хотя бы одну позицию';return}
+    const r=await fetch('/api/day',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(p)});const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(j.err||j.error||'ошибка');bd.exists=true;bl.data=null;if(s)s.innerHTML='<span class="g">Сохранено в '+new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'})+'</span>'}
+    catch(e){if(s)s.innerHTML='<span class="w">Не сохранено: '+esc(e.message)+'</span>'}},1800)}
+async function bdOpen(day){try{if(!bl.data)await loadBal();const r=await api('/api/day-draft?day='+(day||''));
+  const prev=(bl.data&&bl.data.days||[]).filter(x=>x.d<r.day).pop();
+  const items=r.items.length?r.items.map(i=>({sec:i.sec,name:i.name,amt:String(i.amt),cur:i.cur})):SECS.map(s=>({sec:s,name:'',amt:'',cur:'USD'}));
+  bd={day:r.day,exists:r.exists,from:r.from,items,exp:r.exp.map(i=>({name:i.name,amt:String(i.amt),cur:i.cur})),profit:r.profit,adj:r.adj,note:r.note,hints:r.hints,prevTotal:prev?prev.t:null};
+  tab='bal';draw();bdSum();scrollTo(0,0)}catch(_){}}
+const PR=['Низкий','Обычный','Срочно'],TST={todo:'К выполнению',doing:'В работе',done:'Готово'};
+const KIND={task:['Задача','✅'],note:['Заметка','📝'],reminder:['Напоминание','🔔']},COLS=[['','Без цвета'],['y','Жёлтый'],['g','Зелёный'],['b','Синий'],['p','Фиолетовый'],['r','Красный']];
+const nowHM=()=>new Date(Date.now()+3*36e5).toISOString().slice(11,16);
+const tOver=t=>t.status!='done'&&t.due&&(t.due<today()||(t.due==today()&&t.due_time&&t.due_time<nowHM()&&t.kind=='reminder'));
+const tItems=t=>{try{return JSON.parse(t.items||'[]')}catch{return []}};
+function dueLabel(t){if(!t.due)return '';const d=Math.round((Date.parse(t.due)-Date.parse(today()))/864e5),tm=t.due_time?' '+t.due_time:'';
+  return d<0?'просрочено · '+dmy(t.due)+tm:d==0?'сегодня'+tm:d==1?'завтра'+tm:dmy(t.due)+tm}
+function taskDialog(t,kind){t=t||{prio:1,kind:kind||'task',title:'',color:''};const its=tItems(t),k=t.kind||'task';
+  dlg(t.id?'Изменить':'Новая запись',`<label>Тип<select name="kind">${Object.entries(KIND).map(([v,l])=>`<option value="${v}" ${v==k?'selected':''}>${l[1]} ${l[0]}</option>`).join('')}</select></label>
+<label>Заголовок<input name="title" required maxlength="200" value="${esc(t.title||'')}"></label>
+<label>Текст<textarea name="descr" rows="3" maxlength="3000">${esc(t.descr||'')}</textarea></label>
+<label>Чек-лист (каждый пункт с новой строки, «✓ » в начале — уже сделано)<textarea name="items" rows="3" placeholder="Позвонить поставщику&#10;Проверить инвойс">${esc(its.map(i=>(i.d?'✓ ':'')+i.t).join('\n'))}</textarea></label>
+${adm()?`<label>Кому<select name="assignee">${D.team.map(u=>`<option value="${u.id}" ${u.id==(t.assignee||D.me.id)?'selected':''}>${esc(u.name)} · ${ROLE[u.role]}</option>`).join('')}</select></label>`:''}
+<div class="fg"><label>Дата<input type="date" name="due" value="${esc(t.due||'')}"></label><label>Время<input type="time" name="due_time" value="${esc(t.due_time||'')}"></label></div>
+<div class="fg"><label>Повтор<select name="repeat"><option value="">Не повторять</option><option value="daily" ${t.repeat=='daily'?'selected':''}>Каждый день</option><option value="weekly" ${t.repeat=='weekly'?'selected':''}>Каждую неделю</option><option value="monthly" ${t.repeat=='monthly'?'selected':''}>Каждый месяц</option></select></label><label>Важность<select name="prio">${PR.map((p,i)=>`<option value="${i}" ${i==(t.prio??1)?'selected':''}>${p}</option>`).join('')}</select></label></div>
+<label>Цвет<select name="color">${COLS.map(([v,l])=>`<option value="${v}" ${v==(t.color||'')?'selected':''}>${l}</option>`).join('')}</select></label>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="pinned" style="width:auto" ${t.pinned?'checked':''}> Закрепить сверху</label>`,
+  async f=>{const items=String(f.items||'').split('\n').map(x=>x.trim()).filter(Boolean).map(x=>x.startsWith('✓')?{t:x.replace(/^✓\s*/,''),d:1}:{t:x,d:0});
+    const r=await api('/api/task',{...f,items,pinned:f.pinned?1:0,id:t.id||0,prio:+f.prio});toast('Сохранено');animNext=false;flt.fresh=r.id;await load()})}
+function note1(t){const A=adm(),who=(D.team.find(u=>u.id==t.assignee)||{}).name||'—',can=A||t.creator==D.me.id||t.kind=='note',its=tItems(t),dn=its.filter(i=>i.d).length,k=KIND[t.kind||'task'],done=t.status=='done',over=tOver(t);
+const nx=t.kind=='note'?[[done?'todo':'done',done?'Вернуть':'В архив']]:t.status=='todo'?[['doing','В работу'],['done','Готово']]:t.status=='doing'?[['done','Готово'],['todo','Вернуть']]:[['todo','Вернуть']];
+return `<div class="note ${t.color?'c-'+t.color:''} ${done?'done':''} ${over?'over':''} ${flt.fresh==t.id?'fresh':''}" data-nid="${t.id}">
+<div class="nh"><span class="ni ${over&&t.kind=='reminder'?'ring':''}">${k[1]}</span><b class="nt">${esc(t.title)}</b>${t.pinned?'<span class="pin" title="Закреплено">📌</span>':''}</div>
+${t.descr?`<div class="nd">${esc(t.descr)}</div>`:''}
+${its.length?`<div class="cl"><div class="pg"><i style="width:${Math.round(dn/its.length*100)}%"></i></div>${its.map((i,n)=>`<button class="ck ${i.d?'on':''} ${flt.just==t.id+'-'+n?'just':''}" data-act="tcheck" data-id="${t.id}" data-i="${n}"><span class="bx">${i.d?'✓':''}</span><span class="tx">${esc(i.t)}</span></button>`).join('')}<div class="k">${dn} из ${its.length}</div></div>`:''}
+<div class="nm">${t.due?`<span class="dchip ${over?'o':t.due==today()?'m':''}">${dueLabel(t)}</span>`:''}${t.repeat?`<span class="dchip">↻ ${{daily:'каждый день',weekly:'каждую неделю',monthly:'каждый месяц'}[t.repeat]}</span>`:''}${t.prio==2&&!done?'<span class="tag f">Срочно</span>':''}${t.kind=='task'&&t.status=='doing'?'<span class="dchip">в работе</span>':''}${A&&t.kind!='note'?`<span class="k">${esc(who)}</span>`:''}</div>
+<div class="bar na">${nx.map(([v,l])=>`<button class="btn sm ${v=='done'?'':'o'}" data-act="tstatus" data-id="${t.id}" data-v="${v}">${l}</button>`).join('')}<button class="btn sm o" data-act="tpin" data-id="${t.id}" aria-label="${t.pinned?'Открепить':'Закрепить'}">${t.pinned?'Открепить':'📌'}</button>${can?`<button class="btn sm o" data-act="edittask" data-id="${t.id}">Изменить</button><button class="btn sm o" data-act="deltask" data-id="${t.id}">Удалить</button>`:''}</div></div>`}
+function remBar(){const el=$('#rem');if(!el||!D)return;const n=D.tasks.filter(t=>t.kind=='reminder'&&t.status!='done'&&t.assignee==D.me.id&&t.due&&(t.due<today()||(t.due==today()&&(!t.due_time||t.due_time<=nowHM())))).length;
+  el.innerHTML=n?`<button data-act="tab" data-v="task" class="rem"><span class="ring">🔔</span> Напоминаний к выполнению: ${n}</button>`:''}
+setInterval(()=>{if(D)remBar()},60000);
+
 const V={
-dash(){if(!D.status||!D.stock.length&&!D.sales.length)return wait();
-const m=new Date().toISOString().slice(0,7),ms=D.sales.filter(s=>s.d.startsWith(m)),rev=ms.reduce((a,s)=>a+s.sum,0),st=D.stock.filter(x=>x.q>0),cost=st.reduce((a,x)=>a+x.q*x.cost,0),ret=st.reduce((a,x)=>a+x.q*x.p,0);
-const day={};D.sales.forEach(s=>day[s.d]=(day[s.d]||0)+s.sum);const ks=Object.keys(day).sort().slice(-14),mx=Math.max(1,...ks.map(k=>day[k]));
-const cl={};ms.forEach(s=>cl[s.cl]=(cl[s.cl]||0)+s.sum);const top=Object.entries(cl).sort((a,b)=>b[1]-a[1]).slice(0,6);
-const low=st.filter(x=>x.q<=3).sort((a,b)=>a.q-b.q).slice(0,8),tr=D.stock.filter(x=>x.tr>0).sort((a,b)=>b.tr-a.tr).slice(0,8);
-return `<div class="hero"><div style="opacity:.65;font-size:13px">Отгрузки за месяц</div><div class="big">${R(rev)}</div><div class="bars">${ks.map(k=>`<div><i style="height:${day[k]/mx*80}%"></i>${k.slice(5)}</div>`).join('')}</div></div>
-<div class="g"><div class="c"><div class="k">Отгрузок</div><div class="v">${ms.length}</div></div><div class="c"><div class="k">Средний чек</div><div class="v">${R(ms.length?rev/ms.length:0)}</div></div><div class="c"><div class="k">Склад по себестоимости</div><div class="v">${R(cost)}</div></div><div class="c"><div class="k">Склад по цене продажи</div><div class="v">${R(ret)}</div></div></div>
-<div class="g g2"><div class="c"><h3>Заканчивается</h3>${low.map(x=>`<div class="r"><span>${esc(x.n)}</span><b class="w">${x.q} шт.</b></div>`).join('')||'<span class="k">Нет</span>'}</div><div class="c"><h3>В пути</h3>${tr.map(x=>`<div class="r"><span>${esc(x.n)}</span><b>${x.tr} шт.</b></div>`).join('')||'<span class="k">Нет</span>'}</div></div>
-<div class="c"><h3>Лучшие клиенты месяца</h3>${top.map(x=>`<div class="r"><span>${esc(x[0])}</span><b>${R(x[1])}</b></div>`).join('')||'<span class="k">Нет данных</span>'}</div>`},
-sales(){return `<h2>Продажи</h2><p class="k">Отгрузки из «МойСклад» за 90 дней</p><input id="q" placeholder="Поиск по номеру или клиенту"><div class="t"><table><tr><th>Дата</th><th>Номер</th><th>Клиент</th><th>Сумма</th></tr><tbody id="tb"></tbody></table></div>`},
-stock(){return `<h2>Склад</h2><p class="k">Остатки из «МойСклад»</p><input id="q" placeholder="Поиск по названию или коду"><div class="t"><table><tr><th>Товар</th><th>Код</th><th>Остаток</th><th>Резерв</th><th>В пути</th><th>Себестоимость</th><th>Цена</th></tr><tbody id="tb"></tbody></table></div>`},
-adm(){const s=D.status;return `<h2>Управление</h2><div class="c" style="margin:12px 0"><div class="r"><span>Последняя синхронизация</span><b>${s?new Date(s.t).toLocaleString('ru-RU'):'ещё не было'}</b></div><div class="r"><span>Статус</span><b class="${s&&!s.ok?'w':''}">${s?(s.ok?'успешно':'ошибка'):'—'}</b></div>${s&&s.err?`<div class="r"><span class="w">${esc(s.err)}</span></div>`:''}<div class="r"><span>Автообновление</span><b>каждые ${D.every} мин</b></div><div class="r"><span>Товаров / отгрузок</span><b>${D.stock.length} / ${D.sales.length}</b></div></div><div style="display:flex;gap:8px"><button class="btn" id="sy">Синхронизировать</button><button class="btn o" id="lo">Выйти</button></div><p class="k" style="margin-top:18px">Скоро: загрузка файла выгрузки Авито и баланс из Google Таблицы.</p>`}};
-load();
+bal(){const b=bl.data,head=`<div class="bar" style="justify-content:space-between"><h2>Баланс компании, $</h2><div class="bar" style="margin:0"><button class="btn sm" data-act="bdopen" data-v="${today()}">Баланс на сегодня</button><button class="btn sm o" data-act="bdopen" data-v="">Другой день</button>${b&&b.days&&b.days.length?`<button class="btn sm o" data-act="bdopen" data-v="${b.day}">Изменить этот день</button>`:''}</div></div>`;
+if(bd)return head+balEditor();
+if(!b)return head+`<div class="card k">${bl.busy?'Загружаю…':'Нет данных'}</div>`+balSettings();
+if(!b.days.length)return head+`<div class="card"><b>Данных из таблицы пока нет.</b><div class="k" style="margin-top:6px">Нажмите «Внести день» и ведите баланс прямо здесь, без таблицы. Или подключите Google Таблицу ниже.</div></div>`+balSettings();
+const pos=b.sections.reduce((a,x)=>a+Math.max(0,x.usd),0)||1;
+return head+`<div class="hero"><div style="opacity:.65;font-size:13px">Итого на ${dmy(b.day)}</div><div class="big">${fu(b.total)}</div><div style="opacity:.65;font-size:13px">Активы ${fu(b.assets)} · Обязательства ${fu(b.liab)}</div></div>
+<div class="bar"><input type="date" id="bday" value="${b.day}" min="${b.first}" max="${b.last}" style="width:auto"><button class="btn sm" data-act="blday">Показать день</button><button class="btn sm o" data-act="bllast">Последний</button></div>
+<div class="grid"><div class="card"><div class="k">За день</div>${dd(b.d1)}</div><div class="card"><div class="k">За неделю</div>${dd(b.d7)}</div><div class="card"><div class="k">За 30 дней</div>${dd(b.d30)}</div><div class="card"><div class="k">С начала данных</div>${dd(b.dfirst)}</div></div>
+${Math.abs(b.diff)>1?`<div class="card w">Итог в таблице отличается от суммы статей на ${fu(b.diff)}. Проверьте строки таблицы.</div>`:''}
+<div class="card ${b.issues.some(x=>x.lvl=='err')?'bad':b.issues.length?'amb':''}"><h3>Проверка дня ${b.srcOf?`<span class="tag">${b.srcOf.src=='app'?'внесён в софте':'из таблицы'}</span>`:''}</h3>${b.issues.map(x=>`<div class="r"><span class="${x.lvl=='err'?'w':'k'}">${x.lvl=='err'?'⚠ ':'• '}${esc(x.text)}</span></div>`).join('')||'<span class="g">✓ Замечаний нет</span>'}${Object.keys(b.bad).length?`<div class="k" style="margin-top:10px">Дни с замечаниями:</div><div class="nm" style="margin-top:4px">${Object.entries(b.bad).sort().reverse().slice(0,14).map(([d,[e,w]])=>`<button class="dchip ${e?'o':'m'}" data-act="bdgo" data-v="${d}" style="cursor:pointer;background:none">${dmy(d).slice(0,5)} ${e?'⚠'+e:''}${w?' •'+w:''}</button>`).join('')}</div>`:''}</div>
+<div class="card"><h3>Динамика баланса</h3>${line(b.days,b.bad)}</div>
+<h3 style="margin-top:20px">Из чего состоит баланс</h3>
+${b.sections.map(x=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(x.n)}</b>${x.prev!==null&&Math.abs(x.usd-x.prev)>=1?`<div class="${x.usd>=x.prev?'g':'w'}">${x.usd>=x.prev?'▲':'▼'} ${fu(Math.abs(x.usd-x.prev))} за день</div>`:''}</div><b class="${x.usd<0?'w':''}" style="white-space:nowrap">${fu(x.usd)}</b></div><div style="height:4px;background:var(--line);border-radius:2px;margin-top:8px"><div class="rk" style="height:4px;width:${Math.max(0,x.usd)/pos*100}%;background:var(--ink);border-radius:2px"></div></div></summary><div class="in">${x.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)}${i.local?` <span class="k">${esc(i.local)}</span>`:''}</span><span class="${i.usd<0?'w':''}" style="white-space:nowrap">${fu(i.usd)}</span></div>`).join('')}</div></details>`).join('')}
+${b.changes.length?`<div class="card"><h3>Что изменилось с предыдущего дня</h3>${b.changes.map(c=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(c.n)} <span class="k">${esc(c.sec)}</span></span><span style="text-align:right;white-space:nowrap"><b class="${c.d>=0?'g':'w'}">${c.d>=0?'+':'−'}${fu(Math.abs(c.d))}</b><div class="k">${fu(c.to)}</div></span></div>`).join('')}</div>`:''}
+<div class="card"><h3>Расходы</h3><div class="bar"><input type="date" id="bef" value="${b.exp.from}" style="width:auto"><span class="k">—</span><input type="date" id="bet" value="${b.exp.to}" style="width:auto"><button class="btn sm" data-act="blexp">Показать</button></div>
+<div class="r"><span class="k">Всего за период</span><b>${fu(b.exp.total)}</b></div>
+${b.exp.byName.map(x=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(x.n)} <span class="k">${x.c} раз</span></span><span>${fu(x.u)}</span></div>`).join('')||'<div class="k" style="padding-top:8px">Нет расходов за период</div>'}
+${b.exp.list.length?`<details style="margin-top:10px"><summary class="k" style="cursor:pointer">Все записи (${b.exp.list.length})</summary>${b.exp.list.map(x=>`<div class="r"><span>${dmy(x.d)} · ${esc(x.n)}${x.l?` <span class="k">${esc(x.l)}</span>`:''}</span><span>${fu(x.u)}</span></div>`).join('')}</details>`:''}</div>`+balSettings()},
+an(){const a=an.data,st=D.status;
+const head=`<div class="bar" style="justify-content:space-between"><h2>Аналитика продаж</h2><div class="bar" style="margin:0">${D.syncing?`<span class="k">Загрузка: ${esc(D.prog||'')}</span>`:''}<button class="btn sm o" data-act="sync" ${D.syncing?'disabled':''}>Обновить из МойСклад</button></div></div>`;
+if(!a)return head+`<div class="card k">${an.busy?'Считаю…':'Нет данных'}</div>`;
+if(!a.total_docs)return head+`<div class="card"><b>Продажи из МойСклад ещё не загружены.</b><div class="k" style="margin-top:6px">${D.syncing?'Идёт первая загрузка всей истории, это может занять несколько минут. Страница обновится сама.':(st&&st.err?'Ошибка: '+esc(st.err):'Нужен токен МойСклад в файле .env на сервере. После этого нажмите «Обновить из МойСклад».')}</div></div>`;
+const pf=a.profit;const cn=a.curs.length>1?'Валюты документов: '+a.curs.map(x=>x.n+' — '+x.c+' шт.').join(', ')+'. Всё пересчитано в доллары по курсу документа.':'';
+return head+`<div class="seg">${Object.entries(PRE).map(([k,v])=>`<button class="${an.pre==k?'on':''}" data-act="anpre" data-v="${k}">${v[0]}</button>`).join('')}</div>
+<div class="bar"><input type="date" id="anf" value="${an.from}" style="width:auto"><span class="k">—</span><input type="date" id="ant" value="${an.to}" style="width:auto"><button class="btn sm" data-act="anrange">Показать</button><a class="btn sm o" style="text-decoration:none" href="/api/ms-export?${qp()}">Скачать CSV</a></div>
+<div class="grid"><div class="card"><div class="k">Выручка (с учётом возвратов)</div><div class="v">${fu(a.rev)}</div>${dl(a.rev,a.prev_rev)}</div>
+<div class="card"><div class="k">Продаж</div><div class="v">${a.cnt}</div>${dl(a.cnt,a.prev_cnt)}</div>
+<div class="card"><div class="k">Средний чек</div><div class="v">${fu(a.avg)}</div></div>
+<div class="card"><div class="k">Возвраты</div><div class="v">${fu(a.ret)}</div><div class="k">${a.rc} шт.</div></div></div>
+<div class="grid c3"><div class="card"><div class="k">Продано единиц товара</div><div class="v">${a.qty}</div></div>
+<div class="card"><div class="k">Прибыль</div><div class="v">${pf&&pf.profit!==undefined?fu(pf.profit):'—'}</div><div class="k">${pf&&pf.profit!==undefined?'маржа '+pf.margin+'% · себестоимость '+fu(pf.cost):(pf&&pf.err?'отчёт МойСклад недоступен':'нужен токен МойСклад')}</div></div>
+<div class="card"><div class="k">Загружено документов</div><div class="v">${a.total_docs}</div><div class="k">с ${esc(a.first||'')}</div></div></div>${a.nousd?`<div class="card w">Для ${a.nousd} документов не удалось определить курс доллара, они не вошли в суммы.</div>`:''}${cn?`<div class="k">${esc(cn)}</div>`:''}
+<div class="card"><h3>Выручка по ${a.month?'месяцам':'дням'}</h3>${a.series.length?chart(a):'<div class="k">Нет продаж за период</div>'}${!a.month&&a.series.length?`<details style="margin-top:8px"><summary style="cursor:pointer"><b>Ежедневная динамика</b> <span class="k">нажмите на день, чтобы увидеть подробности</span></summary><div class="t"><table><tr><th>День</th><th>Выручка</th><th>Продаж</th><th>К предыдущему дню</th></tr>${[...a.series].reverse().map((x,i,arr)=>{const p=arr[i+1];const d=p&&p.rev?((x.rev-p.rev)/Math.abs(p.rev)*100):null;return `<tr class="clk" data-act="anday" data-d="${x.b}" style="cursor:pointer"><td>${dmy(x.b)}</td><td><b>${fu(x.rev)}</b></td><td>${x.cnt}</td><td class="${d==null?'k':d>=0?'g':'w'}">${d==null?'—':(d>=0?'▲ ':'▼ ')+Math.abs(d).toFixed(0)+'%'}</td></tr>`}).join('')}</table></div></details>`:''}</div>
+${profitBlock()}
+<div class="grid c2">${rank('Топ товаров',a.top,1)}<div>${rank('Тип продаж',a.kinds)}${rank('Склады',a.stores)}</div></div>
+<div class="grid c2">${rank('Сотрудники',a.emp)}${rank('Клиенты',a.cli)}</div>
+<h3 style="margin-top:20px">Документы продаж${an.docs?' ('+an.docs.total+')':''}</h3>
+<div class="bar"><input id="adq" placeholder="Поиск: номер, клиент или товар" value="${esc(an.q)}" style="flex:1;min-width:180px"><button class="btn sm" data-act="ansearch">Найти</button></div>
+${an.rows.map(r=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(r.agent||'Без клиента')}</b><div class="k">${esc(r.moment.slice(0,16))} · ${KT[r.kind]} ${esc(r.name)}</div><div class="k">${esc(r.owner)}${r.store?' · '+esc(r.store):''}</div></div><b style="white-space:nowrap">${r.kind=='return'?'−':''}${fu(r.usd)}${r.cur&&r.cur!='USD'?`<div class="k">${fm(r.sum,r.cur)}</div>`:''}</b></div></summary><div class="in">${r.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${i.usd==null?'—':fu(i.usd)}</span></div>`).join('')||'<div class="k">Позиции не загружены</div>'}</div></details>`).join('')}
+${an.docs&&an.rows.length<an.docs.total?'<div class="bar"><button class="btn o" data-act="anmore">Показать ещё</button></div>':''}`},
+task(){const A=adm(),emp=A?flt.emp||'':String(D.me.id),sh=flt.tshow||'open',kf=flt.tk||'';
+let L=D.tasks.filter(t=>(!emp||t.assignee==emp||t.kind=='note')&&(!kf||(t.kind||'task')==kf));const open=L.filter(t=>t.status!='done'),done=L.filter(t=>t.status=='done');
+const cnt=k=>D.tasks.filter(t=>t.status!='done'&&(t.kind||'task')==k&&(A||t.assignee==D.me.id)).length;
+const sum=A?`<details class="card"><summary style="cursor:pointer"><b>Сотрудники и обязанности</b> <span class="k">нажмите, чтобы раскрыть</span></summary><div class="in" style="padding-top:8px">${D.team.map(u=>{const m=D.tasks.filter(t=>t.assignee==u.id&&t.kind!='note'),o=m.filter(t=>t.status!='done'),ov=o.filter(tOver).length;return `<div class="r"><div><b>${esc(u.name)}</b> <span class="k">${ROLE[u.role]}</span>${u.duties?`<div class="k" style="white-space:pre-wrap">${esc(u.duties)}</div>`:'<div class="k">Обязанности не заданы</div>'}</div><div style="text-align:right"><b>${o.length}</b> <span class="k">открыто</span>${ov?`<div class="w">${ov} просрочено</div>`:''}<div class="k">${m.length-o.length} выполнено</div></div></div>`}).join('')}</div></details>`:(D.me.duties?`<details class="card"><summary style="cursor:pointer"><b>Мои обязанности</b></summary><div class="in" style="padding-top:8px;white-space:pre-wrap">${esc(D.me.duties)}</div></details>`:'');
+const list=(sh=='open'?open:done);
+return `<div class="bar" style="justify-content:space-between"><h2>Заметки и напоминания</h2></div>
+<form class="qa" id="qaf"><input id="qa" placeholder="Быстрая заметка… (Enter — сохранить)" maxlength="200" autocomplete="off"><button class="btn" type="submit">+</button></form>
+<div class="bar"><button class="btn sm o" data-act="newtask" data-v="note">📝 Заметка</button><button class="btn sm o" data-act="newtask" data-v="reminder">🔔 Напоминание</button><button class="btn sm o" data-act="newtask" data-v="task">✅ Задача</button></div>
+${sum}
+<div class="seg"><button class="${!kf?'on':''}" data-act="tk" data-v="">Все</button><button class="${kf=='task'?'on':''}" data-act="tk" data-v="task">Задачи ${cnt('task')}</button><button class="${kf=='note'?'on':''}" data-act="tk" data-v="note">Заметки ${cnt('note')}</button><button class="${kf=='reminder'?'on':''}" data-act="tk" data-v="reminder">Напоминания ${cnt('reminder')}</button></div>
+<div class="bar">${A?`<select data-act="tfilter" style="width:auto"><option value="">Все сотрудники</option>${D.team.map(u=>`<option value="${u.id}" ${emp==u.id?'selected':''}>${esc(u.name)}</option>`).join('')}</select>`:''}<button class="btn sm ${sh=='open'?'':'o'}" data-act="tshow" data-v="open">Открытые (${open.length})</button><button class="btn sm ${sh=='done'?'':'o'}" data-act="tshow" data-v="done">Архив (${done.length})</button></div>
+<div class="notes">${list.map(note1).join('')||'<div class="card k" style="grid-column:1/-1">Здесь пока пусто. Напишите быструю заметку выше или создайте напоминание.</div>'}</div>`},
+chat(){if(!cht.loaded&&!cht.busy)setTimeout(()=>loadChats(),0);chtPoll();const A=adm(),S=cht.st,cur=cht.cur;
+const st=A&&S?`<details class="card" ${!S.tg.token||!S.ai.key||!(S.tg.conn&&S.tg.conn.can)?'open':''}><summary style="cursor:pointer"><b>Подключение и ассистент</b> <span class="k">${S.tg.ok?'Telegram ✓':'Telegram ✗'} · ${S.tg.conn&&S.tg.conn.can?'аккаунт подключён ✓':'аккаунт не подключён'} · ${S.ai.key?(S.cfg.on?'ИИ отвечает ✓':'ИИ выключен'):'нет ключа Claude'}</span></summary><div class="in" style="padding-top:8px">
+<div class="r"><span>Бот Telegram</span><span>${S.tg.token?(S.tg.ok?'<b class="g">работает</b> @'+esc(S.tg.bot||''):'<b class="w">ошибка</b> '+esc(S.tg.err||'')):'<span class="w">токен не задан</span>'}</span></div>
+${S.tg.ok&&S.tg.biz===false?'<div class="card amb">У бота не включён бизнес-режим. @BotFather → /mybots → бот → Bot Settings → Business Mode → Turn on.</div>':''}
+<div class="r"><span>Рабочий аккаунт</span><span>${S.tg.conn?(S.tg.conn.can?'<b class="g">подключён</b>'+(S.tg.conn.name?' · '+esc(S.tg.conn.name):''):'<b class="w">подключён без права ответа</b> — включите «Отвечать на сообщения»'):'<span class="w">не подключён</span> — Telegram → Настройки → Telegram для бизнеса → Чат-боты → @'+esc(S.tg.bot||'бот')}</span></div>
+<div class="r"><span>Ключ Claude API</span><span>${S.ai.key?'<b class="g">задан</b> '+esc(S.ai.mask||''):'<span class="w">не задан</span>'}</span></div>
+${D.me.role=='owner'?`<div class="fg">${S.tg.env?'':`<label>Токен бота от @BotFather<input id="aitg" type="password" autocomplete="off" placeholder="${S.tg.token?'задан, введите новый чтобы заменить':'123456789:AA…'}"></label>`}${S.ai.env?'':`<label>Ключ Claude API (console.anthropic.com)<input id="aikey" type="password" autocomplete="off" placeholder="${S.ai.key?'задан, введите новый чтобы заменить':'sk-ant-…'}"></label>`}</div><div class="bar"><button class="btn sm" data-act="aikeys">Сохранить ключи</button></div><div class="k">Ключи хранятся только на вашем сервере и в браузер обратно не отдаются.</div>`:''}
+<h3 style="margin-top:12px">Ассистент</h3>
+<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="aion" ${S.cfg.on?'checked':''} style="width:auto"> ИИ сам отвечает клиентам</label>
+<label>О компании (адрес, часы работы, доставка, оплата, гарантия — всё, что можно говорить клиентам)<textarea id="aiabout" rows="4" style="width:100%">${esc(S.cfg.about||'')}</textarea></label>
+<label>Особые правила (необязательно)<textarea id="airules" rows="3" style="width:100%" placeholder="Например: предоплата 30% на товары под заказ; скидок не даём">${esc(S.cfg.rules||'')}</textarea></label>
+<div class="fg"><label>Цены в ответах<select id="aiprice"><option value="both" ${S.cfg.price=='both'?'selected':''}>$ и ₽</option><option value="rub" ${S.cfg.price=='rub'?'selected':''}>Только ₽</option><option value="usd" ${S.cfg.price=='usd'?'selected':''}>Только $</option></select></label>
+<label>Ждать перед ответом, сек<input id="aidelay" inputmode="numeric" value="${S.cfg.delay}"></label>
+<label>Пауза ИИ после вашего ответа с телефона, ч<input id="aipause" inputmode="numeric" value="${S.cfg.pause_h}"></label>
+<label>Модель<input id="aimodel" value="${esc(S.cfg.model)}"></label></div>
+<div class="bar"><button class="btn sm" data-act="aisave">Сохранить настройки</button></div></div></details>`:'';
+const L=cht.rows,list=`<div class="seg"><button class="${!cht.f?'on':''}" data-act="chf" data-v="">Все ${cht.cnt.all||''}</button><button class="${cht.f=='flag'?'on':''}" data-act="chf" data-v="flag">Нужен менеджер ${cht.cnt.flag||''}</button><button class="${cht.f=='unread'?'on':''}" data-act="chf" data-v="unread">Непрочитанные ${cht.cnt.unread||''}</button></div>
+<input placeholder="Поиск по имени или тексту" data-chq value="${esc(cht.q)}">
+<div class="chl">${L.map(x=>`<button class="chi ${cur&&cur.id==x.id?'on':''}" data-act="chopen" data-id="${esc(x.id)}"><div class="r" style="border:0;padding:0"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.name)}</b><span class="k">${tago(x.last_t)}</span></div><div class="k" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.last_text||'')}</div><div>${x.unread?`<span class="tag">${x.unread} новых</span> `:''}${x.flag?'<span class="tag f">нужен менеджер</span> ':''}${x.mode=='human'||x.human_until>Date.now()?'<span class="tag f">ведёт человек</span>':'<span class="k">ИИ</span>'}</div></button>`).join('')||`<div class="card k">${cht.loaded?'Диалогов пока нет. Они появятся, когда клиенты напишут в рабочий аккаунт.':'Загружаю…'}</div>`}</div>`;
+const conv=cur?(()=>{const hum=cur.mode=='human'||cur.human_until>Date.now();return `<div class="card chc"><div class="r" style="border:0;padding:0 0 8px"><div><b>${esc(cur.name)}</b>${cur.uname?` <a class="k" href="https://t.me/${esc(cur.uname)}" target="_blank" rel="noopener">@${esc(cur.uname)}</a>`:''}<div class="k">${hum?(cur.mode=='human'?'Ведёт человек, ИИ молчит':'ИИ на паузе до '+new Date(cur.human_until).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})):'Отвечает ИИ'}</div></div><div class="bar" style="margin:0">${hum?`<button class="btn o sm" data-act="chmode" data-v="ai">Вернуть ИИ</button>`:`<button class="btn o sm" data-act="chmode" data-v="human">Взять на себя</button>`}<button class="btn o sm" data-act="chback">← Список</button></div></div>
+${cur.flag?`<div class="card amb" style="margin:0 0 8px"><b>${esc(cur.flag)}</b> <button class="btn o sm" data-act="chunflag">Решено</button></div>`:''}
+<div class="chm" id="chm">${cur.msgs.map(m=>`<div class="mb ${m.dir}"><div>${esc(m.text)}</div><div class="k">${m.dir=='out'?({ai:'ИИ',staff:esc(m.uname||'сотрудник'),owner:'с телефона'}[m.who]||'')+' · ':''}${new Date(m.t).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</div></div>`).join('')}</div>
+<textarea id="chtxt" rows="3" style="width:100%" placeholder="Ответ клиенту…">${esc(cht.draft||'')}</textarea>
+<div class="bar"><button class="btn" data-act="chsend">Отправить</button><button class="btn o sm" data-act="chdraft">${cht.drafting?'ИИ пишет…':'✨ Предложить ответ ИИ'}</button><label class="k" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="chtake" style="width:auto" ${hum?'':'checked'}> после ответа ИИ молчит в этом чате</label></div></div>`})():'';
+return `<div class="bar" style="justify-content:space-between"><h2>Диалоги</h2><span class="k">Telegram${cht.st&&cht.st.tg.ok?' · на связи':''}</span></div>${st}<div class="chw ${cur?'open':''}"><div class="chlw">${list}</div><div class="chcw">${conv||'<div class="card k">Выберите диалог слева</div>'}</div></div>`},
+dash(){const A=adm(),ym=today().slice(0,7),td=today();
+const st=D.stock.filter(x=>x.q>0),cost=st.reduce((a,x)=>a+x.q*(x.cost||0),0),units=st.reduce((a,x)=>a+x.q,0);
+const old=[...st].filter(x=>x.days>=30).sort((x,y)=>y.days-x.days||y.q-x.q),oldV=st.filter(x=>x.days>60).reduce((a,x)=>a+x.q*(x.cost||0),0),oldN=st.filter(x=>x.days>60).length;
+const top=[...st].sort((x,y)=>y.q-x.q).slice(0,8),mq=top[0]?top[0].q:1,low=st.filter(x=>x.q<=3).sort((a,b)=>a.q-b.q).slice(0,6);
+const po=(D.po||[]).filter(p=>p.eta||p.items.length).slice(0,5);
+const my=D.tasks.filter(t=>t.status!='done'&&t.kind!='note'&&(t.assignee==D.me.id)).sort((a,b)=>(a.due||'9999').localeCompare(b.due||'9999')||b.prio-a.prio);
+const myAll=A?D.tasks.filter(t=>t.status!='done'&&t.kind!='note'&&t.assignee==D.me.id):my,over=my.filter(tOver);
+const daysTag=d=>`<span class="dchip ${d>90?'o':d>45?'m':''}">${d} дн.</span>`;
+const stale=old.slice(0,8);
+const tasksCard=`<div class="card"><h3>Мои задачи и напоминания</h3>${my.slice(0,6).map(t=>`<div class="r"><span>${t.kind=='reminder'?'🔔 ':''}${esc(t.title)}${t.prio==2?' <span class="tag f">Срочно</span>':''}</span><span class="${tOver(t)?'w':'k'}">${t.due?dmy(t.due)+(t.due_time?' '+t.due_time:''):''}${tOver(t)?' · просрочено':''}</span></div>`).join('')||'<span class="k">Открытых задач нет</span>'}${my.length>6?`<div class="k" style="padding-top:6px">и ещё ${my.length-6}</div>`:''}<div class="bar"><button class="btn sm o" data-act="tab" data-v="task">Открыть заметки</button></div></div>`;
+const staleCard=`<div class="card"><h3>Нужно продать в первую очередь</h3><div class="k">Дольше всего лежат на складе</div>${stale.map(x=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(x.n)}<div class="k">${x.q} шт.${x.p?' · цена '+fu(x.p):''}${A&&x.cost?' · себестоимость '+fu(x.cost):''}</div></span>${daysTag(x.days)}</div>`).join('')||'<span class="k">Нет данных по складу</span>'}</div>`;
+const topCard=`<div class="card"><h3>Больше всего в наличии</h3>${top.map(x=>`<div style="padding:6px 0"><div class="r" style="border:0;padding:0"><span style="overflow-wrap:anywhere">${esc(x.n)}</span><b>${x.q} шт.</b></div><div style="height:4px;background:var(--line);border-radius:2px;margin-top:4px"><div class="rk" style="height:4px;width:${x.q/mq*100}%;background:var(--ink);border-radius:2px"></div></div></div>`).join('')||'<span class="k">Нет данных по складу</span>'}</div>`;
+const poCard=`<div class="card"><h3>Ближайшие поставки</h3>${po.map(p=>{const dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(td))/864e5):null;return `<div class="r"><span style="overflow-wrap:anywhere">${esc(A&&p.agent?p.agent:p.name)}<div class="k">${p.items.slice(0,2).map(i=>esc(i.name)+' × '+i.wait).join(', ')}${p.items.length>2?' и ещё '+(p.items.length-2):''}</div></span><span style="text-align:right;white-space:nowrap">${p.eta?dmy(p.eta):'без даты'}${dd!=null?`<div class="${dd<0?'w':'k'}">${dd<0?'опаздывает на '+(-dd)+' дн.':dd==0?'сегодня':'через '+dd+' дн.'}</div>`:''}</span></div>`}).join('')||'<span class="k">Заказов поставщикам нет</span>'}<div class="bar"><button class="btn sm o" data-act="tab" data-v="inc">Все поставки</button></div></div>`;
+const recCard=`<div class="card"><h3>Рекомендовано к заказу</h3><div class="k">Хорошо продаются за 30 дней, а на складе меньше 50 шт. или нет совсем</div>${(D.rec||[]).slice(0,12).map(x=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(x.n)}<div class="k">продано ${x.sold} шт. за 30 дн.${x.way?' · в дороге '+x.way:''}${x.cover!=null&&x.stock>0?' · хватит ~'+x.cover+' дн.':''}</div></span><b class="${x.stock<=0?'w':''}" style="white-space:nowrap">${x.stock<=0?'нет в наличии':x.stock+' шт.'}</b></div>`).join('')||'<span class="k">Пока нечего рекомендовать</span>'}</div>`;
+const lowCard=`<div class="card"><h3>Заканчивается на складе</h3>${low.map(x=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(x.n)}</span><b class="w">${x.q} шт.</b></div>`).join('')||'<span class="k">Всё в наличии</span>'}</div>`;
+if(!A)return `<h2>Привет, ${esc(D.me.name)}</h2>${over.length?`<div class="card w">Просрочено: ${over.length}. ${esc(over[0].title)}</div>`:''}<div class="grid c2">${tasksCard}${recCard}</div><div class="grid c2">${staleCard}${poCard}</div><div class="grid c2">${topCard}${lowCard}</div>`;
+const ms=(D.mssales||[]).filter(s=>s.d.startsWith(ym)),msr=ms.reduce((a,s)=>a+s.sum,0),owe=D.debts.filter(d=>d.dir=='owe_us'),we=D.debts.filter(d=>d.dir=='we_owe');
+const poSum=transitUsd().usd,poU=(D.po||[]).reduce((a,p)=>a+p.items.reduce((q,i)=>q+i.wait,0),0);
+return `<h2>Дашборд</h2>${over.length?`<div class="card w">Просрочено задач и напоминаний: ${over.length}</div>`:''}
+<div class="hero"><div style="opacity:.65;font-size:13px">Склад по себестоимости</div><div class="big">${fu(cost)}</div><div style="opacity:.65;font-size:13px">${units} шт. · ${st.length} позиций · дольше 60 дней: ${oldN} поз. на ${fu(oldV)}</div></div>
+<div class="grid"><div class="card"><div class="k">Отгрузки за месяц</div><div class="v">${fu(msr)}</div><div class="k">${ms.length} документов</div></div><div class="card"><div class="k">В пути у поставщиков</div><div class="v">${fu(poSum)}</div><div class="k">${poU} шт. · ${(D.po||[]).length} заказов</div></div><div class="card"><div class="k">Нам должны</div><div class="v">${usdc(sumBy(owe))}</div></div><div class="card"><div class="k">Мы должны</div><div class="v">${usdc(sumBy(we))}</div></div></div>
+${D.balsum&&D.balsum.iss?`<div class="card"><div class="r" style="border:0;padding:0"><span><b class="w">В балансе есть замечания: ${D.balsum.iss}</b><div class="k">за ${dmy(D.balsum.day)}</div></span><button class="btn sm o" data-act="tab" data-v="bal">Проверить</button></div></div>`:''}
+<div class="grid c2">${recCard}${staleCard}</div><div class="grid c2">${poCard}${tasksCard}</div><div class="grid c2">${topCard}${lowCard}</div>`},
+inc(){const A=adm(),td=today(),po=D.po||[],trP=A?D.purchases.filter(p=>p.status!='Получен'&&p.status!='Отменён'):[],doneP=A?D.purchases.filter(p=>p.status=='Получен'||p.status=='Отменён'):[];
+const units=po.reduce((a,p)=>a+p.items.reduce((q,i)=>q+i.wait,0),0)+trP.reduce((a,p)=>a+p.items.reduce((q,i)=>q+(+i.qty||0),0),0);
+const way=transitUsd(),stk=D.stock.filter(x=>x.q>0),stv=stk.reduce((a,x)=>a+x.q*(x.cost||0),0),stu=stk.reduce((a,x)=>a+x.q,0);
+const err=(()=>{const w=D.status&&D.status.warn?D.status.warn:'',e=D.status&&D.status.err;return e?`<div class="card w">Последняя загрузка из МойСклад не удалась: ${esc(e)}</div>`:(/заказы поставщикам|приёмки/.test(w)?`<div class="card amb"><b>Часть данных не загрузилась:</b> ${esc(w)}</div>`:'')})();
+const poCard=p=>{const dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(td))/864e5):null,w=p.items.reduce((q,i)=>q+i.wait,0);
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Заказ '+p.name)}</b> ${p.state?`<span class="tag">${esc(p.state)}</span>`:''}${p.edited?' <span class="tag f">изменён вручную</span>':''}<div class="k">${A&&p.agent?'Заказ '+esc(p.name)+' · ':''}${p.items.length} поз. · в дороге ${w} шт.</div>${p.cmt?`<div class="k">💬 ${esc(p.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right;white-space:nowrap"><b>${p.eta?dmy(p.eta):'без даты'}</b>${dd!=null?`<div class="${dd<0?'w':'k'}">${dd<0?'опаздывает на '+(-dd)+' дн.':dd==0?'сегодня':'через '+dd+' дн.'}</div>`:''}${A&&p.left?`<div class="k">в дороге на ${fu(p.left)}</div>`:''}</div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">${i.qty-i.wait>0?`<span class="g">доехало ${Math.round((i.qty-i.wait)*100)/100}</span> · `:''}<b>в дороге ${i.wait}</b>${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}</span></div>`).join('')}${A?`${cmtLine(p.cmt)}<div class="bar"><button class="btn sm" data-act="poedit" data-id="${esc(p.id)}">Отметить, что доехало</button>${cmtBtn('po',p.id,p.cmt)}</div>`:''}</div></details>`};
+return `<div class="bar" style="justify-content:space-between"><h2>Поставки</h2><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+${A?(ui.po||pf.id?buyForm():newBar('pfopen','Новая закупка','инвойс поставщика, позиции, PDF и оплата')):''}
+${A?`<div class="grid c3"><div class="card"><div class="k">Товар на складе</div><div class="v">${fu(stv)}</div><div class="k">${stu} шт. · по себестоимости</div></div><div class="card"><div class="k">Товар в дороге</div><div class="v">${fu(way.usd)}</div><div class="k">${units} шт. · ${po.length+trP.length} заказов</div></div><div class="card"><div class="k">Всего товара на балансе</div><div class="v">${fu(stv+way.usd)}</div><div class="k">склад + в дороге</div></div></div>${way.miss?`<div class="k">Для ${way.miss} закупок нет курса доллара, они не вошли в сумму.</div>`:''}`:`<div class="grid c2"><div class="card"><div class="k">Заказов в пути</div><div class="v">${po.length}</div></div><div class="card"><div class="k">Штук в дороге</div><div class="v">${units}</div></div></div>`}
+${err}
+<div class="bar" style="justify-content:space-between;margin-top:18px"><h3 style="margin:0">В дороге · ${po.length+trP.length}</h3>${A?'<button class="btn o sm" data-act="poedit" data-id="">+ Свой заказ поставщику</button>':''}</div>
+<div class="k">Откройте заказ и нажмите «Отметить, что доехало»: доехавший товар уходит из «в дороге», недоехавший остаётся в дороге и на балансе.</div>
+${po.map(poCard).join('')}${trP.map(buy1).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
+${A?`<h3 style="margin-top:22px">Принятые закупки · ${doneP.length}</h3>${doneP.map(buy1).join('')||'<div class="card k">Пока нет</div>'}`:''}
+${supHist()}${poHist()}`},
+sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+${tdy?`<div class="card"><div class="k">Отчёт за сегодня, ${dmy(tdy.day)}</div><div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin-top:4px"><div><b style="font-size:26px">${fu(tdy.usd)}</b><div class="k">продаж: ${tdy.n}${tdy.ret_n?' · возвратов: '+tdy.ret_n:''}</div></div><div class="k">из МойСклад: ${tdy.ms_n} (${fu(tdy.ms_usd)})<br>внесено здесь: ${tdy.app_n} (${fu(tdy.app_usd)})</div></div><div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div></div>`:''}
+<datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
+<h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
+<div class="seg"><button class="${sfd.src=='all'?'on':''}" data-act="sfsrc" data-v="all">Все</button><button class="${sfd.src=='ms'?'on':''}" data-act="sfsrc" data-v="ms">Из МойСклад</button><button class="${sfd.src=='app'?'on':''}" data-act="sfsrc" data-v="app">Внесены здесь</button></div>
+${feedBar('sfd',sfd)}
+${sfd.rows.map(r=>r.src=='ms'?msale1(r):sale1(r)).join('')||`<div class="card k">${sfd.busy||!sfd.loaded?'Загружаю…':'Продаж не найдено'}</div>`}
+${sfd.rows.length<sfd.total?'<div class="bar"><button class="btn o" data-act="sfmore">Показать ещё</button></div>':''}`},
+buy(){tab='inc';return V.inc()},
+buyOld(){return `<h2>Закупки</h2><p class="k">Инвойсы поставщиков: позиции, файл и оплата.</p>${buyForm()}<h3 style="margin-top:22px">История закупок</h3>${D.purchases.map(buy1).join('')||'<div class="card k">Закупок пока нет</div>'}${poHist()}`},
+cp(){const q=flt.q.toLowerCase(),bal={},A=adm(),S=D.cpstat||{},gf=flt.grp||'all',so=flt.cso||(A?'u':'name');
+if(A)D.debts.forEach(d=>{const b=bal[d.cp_id]||(bal[d.cp_id]={o:{},w:{}});(d.dir=='owe_us'?b.o:b.w)[d.cur]=((d.dir=='owe_us'?b.o:b.w)[d.cur]||0)+d.left});
+const G=c=>c.type=='supplier'?'sup':(c.grp||(S[c.id]&&S[c.id].auto)||'standard');
+const cnt={};D.cps.forEach(c=>{const g=G(c);cnt[g]=(cnt[g]||0)+1});
+let list=D.cps.filter(c=>(!q||(c.name+' '+(c.phone||'')+' '+(c.note||'')).toLowerCase().includes(q))&&(gf=='all'||G(c)==gf));
+if(so=='u')list=list.slice().sort((a,b)=>((S[b.id]||{}).u||0)-((S[a.id]||{}).u||0)||a.name.localeCompare(b.name));
+const seg=[['all','Все',D.cps.length],...Object.entries(CPG).map(([k,v])=>[k,v,cnt[k]||0]),...(A?[['sup','Поставщики',cnt.sup||0]]:[])];
+return `<div class="bar" style="justify-content:space-between"><h2>Контрагенты</h2><button class="btn" data-act="newcp">+ Добавить</button></div>
+<div class="seg" style="flex-wrap:wrap">${seg.map(([k,v,n])=>`<button class="${gf==k?'on':''}" data-act="cpgrp" data-v="${k}">${v} <span class="k">${n}</span></button>`).join('')}</div>
+<input placeholder="Поиск по имени, телефону или заметке" data-flt="q" value="${esc(flt.q)}">
+<div class="bar" style="justify-content:space-between;margin-top:6px"><div class="k">Найдено: ${list.length}${list.length>150?' · показаны первые 150, уточните поиск':''}</div>${A?`<div class="seg" style="margin:0"><button class="${so=='u'?'on':''}" data-act="cpso" data-v="u">По обороту</button><button class="${so=='name'?'on':''}" data-act="cpso" data-v="name">По имени</button></div>`:''}</div>
+${A&&gf!='all'&&gf!='sup'&&list.length?`<div class="k" style="margin:4px 0 8px">Группа «${CPG[gf]}». Группу можно поменять у каждого контрагента ниже. «Авто» — софт сам распределяет по обороту за 90 дней: 10 самых крупных — «Топ», следующие 20% — «Крупные», кто покупает 8+ дней в месяц — «Ежедневные», нижние 30% — «Мелкие».</div>`:''}
+${list.slice(0,150).map(c=>{const b=bal[c.id],s=S[c.id],g=G(c);
+return `<div class="card"><div class="r" style="border:0;padding:0"><div style="min-width:0"><b>${esc(c.name)}</b> <span class="tag">${CPT[c.type]}</span>${g!='sup'?` <span class="tag ${g=='top'||g=='big'?'':'f'}">${CPG[g]}${!c.grp?' · авто':''}</span>`:''}<div class="k">${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''} ${esc(c.note||'')}</div>${A&&s?`<div class="k">За 90 дней: <b>${fu(s.u)}</b> · покупок ${s.n} · дней с покупками за месяц ${s.d}</div>`:''}</div>${A?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${c.type!='supplier'?`<select data-cpg="${c.id}" style="width:auto" aria-label="Группа"><option value="">Авто${s?' ('+CPG[s.auto]+')':''}</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select>`:''}<button class="btn o sm" data-act="editcp" data-id="${c.id}">Изменить</button> <button class="x" aria-label="Удалить" data-act="delcp" data-id="${c.id}">×</button></div>`:''}</div>${b?`${fmMap(b.o)!='—'?`<div class="k" style="margin-top:6px">Должен нам: <b class="g">${fmMap(b.o)}</b></div>`:''}${fmMap(b.w)!='—'?`<div class="k">Мы должны: <b class="w">${fmMap(b.w)}</b></div>`:''}`:''}</div>`}).join('')||'<div class="card k">Никого не найдено</div>'}`},
+debt(){const dir=flt.debt,rows=D.debts.filter(d=>d.dir==dir),g={};
+rows.forEach(d=>{const k=d.cp_id||('n'+(d.cp_name||''));(g[k]||(g[k]={name:d.cp_name||'Без контрагента',rows:[]})).rows.push(d)});
+const groups=Object.values(g).sort((a,b)=>b.rows.length-a.rows.length);
+return `<div class="bar" style="justify-content:space-between"><h2>Долги</h2><button class="btn o sm" data-act="newdebt">+ Долг вручную</button></div>
+<div class="grid c2"><div class="card"><div class="k">Нам должны</div><div class="v g">${fmMap(sumBy(D.debts.filter(d=>d.dir=='owe_us')))}</div></div><div class="card"><div class="k">Мы должны</div><div class="v w">${fmMap(sumBy(D.debts.filter(d=>d.dir=='we_owe')))}</div></div></div>
+<div class="seg"><button data-act="dir" data-v="owe_us" class="${dir=='owe_us'?'on':''}">Должники</button><button data-act="dir" data-v="we_owe" class="${dir=='we_owe'?'on':''}">Наши долги</button></div>
+${groups.map(x=>`<div class="card"><div class="r" style="padding-top:0"><b>${esc(x.name)}</b><b>${fmMap(sumBy(x.rows))}</b></div>${x.rows.sort((a,b)=>a.date.localeCompare(b.date)).map(d=>`<div class="r"><div><div>${esc(d.note)}</div><div class="k">${d.date} · всего ${fm(d.total,d.cur)}, оплачено ${fm(d.paid,d.cur)}</div></div><div style="text-align:right"><b>${fm(d.left,d.cur)}</b><div><button class="btn o sm" data-act="pay" data-kind="${d.kind}" data-id="${d.ref}" data-left="${d.left}" data-cur="${d.cur}">${dir=='owe_us'?'Принять':'Оплатить'}</button>${d.kind=='debt'?` <button class="x" aria-label="Удалить" data-act="deldebt" data-id="${d.ref}">×</button>`:''}</div></div></div>`).join('')}</div>`).join('')||'<div class="card k">Открытых долгов нет</div>'}`},
+stock(){const q=flt.q.toLowerCase(),a=adm(),so=flt.sso||'val',oldOnly=flt.sold;
+let L=[...D.stock].filter(x=>x.q>0).filter(x=>!q||(x.n+x.c).toLowerCase().includes(q));
+if(oldOnly)L=L.filter(x=>x.days>60);
+const val=x=>x.q*(x.cost||x.p||0);L.sort(so=='days'?(x,y)=>y.days-x.days||val(y)-val(x):so=='qty'?(x,y)=>y.q-x.q:(x,y)=>val(y)-val(x));
+const tot=L.reduce((s,x)=>s+x.q*(x.cost||0),0),tq=L.reduce((s,x)=>s+x.q,0),dchip=d=>`<span class="dchip ${d>90?'o':d>45?'m':''}">${d}</span>`;
+return `<h2>Склад</h2><p class="k">${D.stock.length?'Остатки из «МойСклад», все суммы в долларах':'Данных из «МойСклад» пока нет'}. «Дней» показывает, сколько позиция лежит на складе.</p>
+<div class="seg"><button data-act="sso" data-v="val" class="${so=='val'?'on':''}">По стоимости</button><button data-act="sso" data-v="days" class="${so=='days'?'on':''}">Дольше всего лежат</button><button data-act="sso" data-v="qty" class="${so=='qty'?'on':''}">Больше всего</button><button data-act="sold" class="${oldOnly?'on':''}">Дольше 60 дней</button></div>
+<input placeholder="Поиск по названию или коду" data-flt="q" value="${esc(flt.q)}">
+<div class="k" style="margin-top:8px">Позиций: ${L.length} · штук: ${tq}${a?' · по себестоимости '+fu(tot):''}${L.length>300?' · показаны первые 300':''}</div>
+<div class="t"><table><tr><th>Товар</th><th>Код</th><th>Остаток</th><th>Дней</th><th>Резерв</th><th>В пути</th>${a?'<th>Себестоимость, $</th>':''}<th>Цена, $</th></tr>${L.slice(0,300).map(x=>`<tr><td>${esc(x.n)}</td><td>${esc(x.c)}</td><td class="${x.q<=3?'w':''}">${x.q}</td><td>${dchip(x.days)}</td><td>${x.res}</td><td>${x.tr}</td>${a?`<td>${x.cost!=null?fm(x.cost,'USD'):'—'}</td>`:''}<td>${x.p?fm(x.p,'USD'):'—'}</td></tr>`).join('')}</table></div>`},
+team(){return `<div class="bar" style="justify-content:space-between"><h2>Команда</h2><button class="btn" data-act="newuser">+ Сотрудник</button></div><p class="k">Роль каждому назначаете вы: «Менеджер» видит склад, поставки, свои продажи и задачи, но не видит баланс, себестоимость, закупки и долги. «Администратор» ведёт продажи, закупки, долги и аналитику, но не баланс. «Владелец» видит всё и управляет командой. Пароль сотруднику задаёте вы в карточке.</p>${D.users.map(u=>`<div class="card"><div class="r" style="border:0;padding:0"><div><b>${esc(u.name)}</b> <span class="tag ${u.active?'':'f'}">${u.active?ROLE[u.role]:'отключён'}</span><div class="k">логин: ${esc(u.login)}${u.last?' · был(а) '+new Date(u.last).toLocaleDateString('ru-RU'):''}</div>${!u.last&&u.id!=D.me.id?'<div class="w">Ещё не входил(а): нажмите «Изменить», выберите роль и задайте пароль</div>':''}</div><button class="btn o sm" data-act="edituser" data-id="${u.id}">Изменить</button></div></div>`).join('')}`},
+cab(){const me=D.me,ym=today().slice(0,7),mine=D.sales.filter(s=>s.user_id==me.id||!adm()),ms=mine.filter(s=>s.date.startsWith(ym)),by={},dbt={};
+ms.forEach(s=>by[s.cur]=(by[s.cur]||0)+s.total);mine.forEach(s=>{const l=s.total-s.paid;if(l>.009)dbt[s.cur]=(dbt[s.cur]||0)+l});
+const st=D.status;
+return `<h2>Мой кабинет</h2><div class="card"><div class="r" style="border:0;padding:0"><div><b>${esc(me.name)}</b><div class="k">логин: ${esc(me.login)}</div></div><span class="tag f">${ROLE[me.role]}</span></div></div>
+${me.duties?`<div class="card"><h3>Мои обязанности</h3><div style="white-space:pre-wrap">${esc(me.duties)}</div></div>`:''}<div class="card"><div class="r" style="border:0;padding:0"><span class="k">Мои открытые задачи</span><b>${D.tasks.filter(t=>t.assignee==me.id&&t.status!='done').length}</b></div></div>
+<div class="grid c3"><div class="card"><div class="k">Мои продажи за месяц</div><div class="v">${Object.entries(by).map(([c,v])=>fm(v,c)).join(' · ')||'—'}</div><div class="k">${ms.length} шт.</div></div><div class="card"><div class="k">Клиенты должны мне</div><div class="v">${fmMap(dbt)}</div></div><div class="card"><div class="k">Всего моих продаж</div><div class="v">${mine.length}</div></div></div>
+<h3 style="margin-top:20px">Последние продажи</h3>${mine.slice(0,8).map(sale1).join('')||'<div class="card k">Пока нет</div>'}
+<div class="card"><h3>Сменить пароль</h3><form id="pwf" style="display:grid;gap:10px"><label>Текущий пароль<input type="password" name="old" autocomplete="current-password" required></label><label>Новый пароль (от 8 символов)<input type="password" name="new" autocomplete="new-password" minlength="8" required></label><div><button class="btn">Сменить пароль</button></div></form></div>
+${adm()?`<div class="card"><h3>МойСклад</h3><div class="r"><span class="k">Последняя синхронизация</span><b>${st?new Date(st.t).toLocaleString('ru-RU'):'не было'}</b></div><div class="r"><span class="k">Статус</span><b class="${st&&!st.ok?'w':''}">${st?(st.ok?'успешно':'ошибка'):'—'}</b></div>${st&&st.err?`<div class="w" style="padding:6px 0">${esc(st.err)}</div>`:''}${st&&st.warn?`<div class="k" style="padding:6px 0">Не загрузилось (нет прав или нет такого раздела): ${esc(st.warn)}</div>`:''}<div class="r"><span class="k">Валюта учёта в МойСклад</span><b>${esc(D.fx?D.fx.base:'—')}</b></div><div class="r"><span class="k">Товаров на складе / документов продаж</span><b>${D.stock.length} / ${st&&st.docs!=null?st.docs:0}</b></div>${D.syncing?`<div class="k" style="padding:6px 0">Идёт загрузка из МойСклад: ${esc(D.prog||'')} Это может занять несколько минут.</div>`:''}<div class="bar"><button class="btn sm" id="sy" data-act="sync" ${D.syncing?'disabled':''}>${D.syncing?'Загружаю…':'Обновить'}</button><button class="btn sm o" data-act="syncfull" ${D.syncing?'disabled':''}>Загрузить всё заново</button></div></div>`:''}
+<button class="btn o" data-act="logout">Выйти</button>`}};
+const LOGO='data:image/png;base64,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';
+function themeIcons(){const d=document.documentElement.dataset.theme=='dark';document.querySelectorAll('.th').forEach(b=>{b.innerHTML=d?'<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>':'<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';b.title=d?'Светлая тема':'Тёмная тема'})}
+function setTheme(t,anim){const go=()=>{document.documentElement.dataset.theme=t;themeIcons()};try{localStorage.setItem('sm-theme',t)}catch(_){}
+  if(anim&&document.startViewTransition&&!matchMedia('(prefers-reduced-motion:reduce)').matches)document.startViewTransition(go);else go()}
+matchMedia('(prefers-color-scheme:dark)').addEventListener&&matchMedia('(prefers-color-scheme:dark)').addEventListener('change',e=>{let t=null;try{t=localStorage.getItem('sm-theme')}catch(_){}if(!t)setTheme(e.matches?'dark':'light')});
+function placeInd(prev){const tb=$('#tabs');if(!tb)return;const on=tb.querySelector('button.on'),ind=tb.querySelector('.ind');if(!on||!ind)return;
+  const x=on.offsetLeft,w=on.offsetWidth;ind.style.width=w+'px';
+  if(prev&&prev.x!=null){ind.style.transition='none';ind.style.transform=`translateX(${prev.x}px)`;ind.style.width=prev.w+'px';void ind.offsetWidth;ind.style.transition='';ind.style.width=w+'px'}
+  ind.style.transform=`translateX(${x}px)`;window._ind={x,w};tb.scrollTo({left:Math.max(0,x-tb.clientWidth/2+w/2),behavior:prev?'smooth':'auto'})}
+document.addEventListener('pointerdown',e=>{const b=e.target.closest('.btn');if(!b||b.disabled)return;const r=b.getBoundingClientRect(),d=Math.max(r.width,r.height),sp=document.createElement('span');sp.className='rip';sp.style.cssText=`width:${d}px;height:${d}px;left:${e.clientX-r.left-d/2}px;top:${e.clientY-r.top-d/2}px`;b.appendChild(sp);setTimeout(()=>sp.remove(),600)});
+document.addEventListener('pointermove',e=>{if(e.pointerType!='mouse')return;const h=e.target.closest&&e.target.closest('.hero');if(!h)return;const r=h.getBoundingClientRect(),x=(e.clientX-r.left)/r.width-.5,y=(e.clientY-r.top)/r.height-.5;h.style.transform=`perspective(900px) rotateX(${(-y*4).toFixed(2)}deg) rotateY(${(x*6).toFixed(2)}deg)`});
+document.addEventListener('pointerout',e=>{const h=e.target.closest&&e.target.closest('.hero');if(h&&!h.contains(e.relatedTarget))h.style.transform=''});
+document.querySelector('#lgl').src=LOGO;themeIcons();
+
+/* ---------- Финансы: касса и смены ---------- */
+let fin={data:null,day:'',busy:false};
+const CURS=p=>p=='Кошелёк USDT'?['USDT']:['USD','RUB'];
+const FSYM={USD:'$',RUB:'₽',AED:'AED',USDT:'USDT'};
+const fmc=(v,c)=>{const n=Math.round((+v||0)*100)/100;return n.toLocaleString('ru-RU',{maximumFractionDigits:2})+' '+(FSYM[c]||c)};
+const sgn=(v,c)=>(v>0?'+':v<0?'−':'')+fmc(Math.abs(v),c);
+async function loadFin(day){if(day)fin.day=day;if(!fin.day)fin.day=today();fin.busy=true;fin.err='';try{fin.data=await api('/api/fin?day='+fin.day)}catch(e){fin.err=String(e&&e.message||'ошибка')}fin.busy=false;if(tab=='fin')draw()}
+function shiftDialog(mode,pl){const p=fin.data.places.find(x=>x.place==pl),cs=CURS(pl),open=mode=='open';
+  const base=open?p.sug:p.exp;
+  dlg((open?'Открыть смену · ':'Закрыть смену · ')+pl+' · '+dmy(fin.data.day),`<div class="k">${open?(p.sug&&Object.values(p.sug).some(v=>v)?'Подставлен остаток с закрытия прошлой смены. Пересчитайте деньги в кассе и поправьте, если отличается.':'Пересчитайте деньги в кассе и впишите, сколько есть на утро.'):'Пересчитайте деньги в кассе и впишите факт. Ниже сразу видно разницу с расчётом.'}</div>
+<div class="fg">${cs.map(c=>`<label>${open?'Утром':'Факт'}, ${FSYM[c]}<input inputmode="decimal" name="${c}" data-calc="${c}" value="${base[c]||''}" placeholder="0"></label>`).join('')}</div>
+${open?'':`<div id="dd" class="card" style="margin:0"></div><label>Комментарий<input name="note" maxlength="500" value="${esc(p.note||'')}"></label>`}`,
+  async f=>{const o={};cs.forEach(c=>o[c]=f[c]===''?0:N(f[c]));if(open)await api('/api/shift-open',{day:fin.day,place:pl,o});else{const r=await api('/api/shift-close',{day:fin.day,place:pl,c:o,note:f.note});toast(r.bad?'Смена закрыта. Есть несход: '+sgn(r.diffUsd,'USD'):'Смена закрыта, всё сходится',!!r.bad)}
+    await loadFin()},open?'Открыть смену':'Закрыть смену');
+  if(!open){const form=$('#dform'),calc=()=>{let tot=0,h='';cs.forEach(c=>{const fact=N(form.elements[c].value),d=Math.round((fact-p.exp[c])*100)/100;h+=`<div class="r"><span>${FSYM[c]}: ожидалось ${fmc(p.exp[c],c)}</span><b class="${Math.abs(d)<0.005?'g':'w'}">${Math.abs(d)<0.005?'сходится':(d>0?'излишек ':'недостача ')+fmc(Math.abs(d),c)}</b></div>`});$('#dd').innerHTML=h};form.addEventListener('input',calc);calc()}}
+function moveDialog(pl,kind){const cs=CURS(pl);
+  dlg((kind=='in'?'Приход · ':'Расход · ')+pl,`<label>Что это<input name="title" required maxlength="120" list="mt" placeholder="${kind=='in'?'Например: приём оплаты вне системы':'Например: аренда, выдача, инкассация, обмен'}"><datalist id="mt">${(kind=='in'?['Приход вручную','Обмен валюты','Внесение денег']:['Расходы офиса','Выдача зарплаты','Инкассация','Оплата поставщику','Обмен валюты']).map(x=>`<option value="${x}">`).join('')}</datalist></label><div class="fg"><label>Сумма<input name="amount" inputmode="decimal" required></label><label>Валюта<select name="cur">${cs.map(c=>`<option>${c}</option>`).join('')}</select></label></div>`,
+  async f=>{await api('/api/cash-move',{day:fin.day,place:pl,kind,cur:f.cur,amount:N(f.amount),title:f.title});toast('Записано');await loadFin()},'Записать')}
+function placeCard(p){const cs=CURS(p.place),A=D.me.role=='owner',closed=p.status=='closed',open=p.status=='open',none=p.status=='none';
+  const active=p.lines.length||p.moves.length;
+  if(none&&!active)return `<div class="card"><div class="r" style="border:0;padding:0"><div><b>${esc(p.place)}</b> <span class="tag">смена не открыта</span></div><button class="btn sm" data-act="shopen" data-p="${esc(p.place)}">Открыть смену</button></div></div>`;
+  const row=c=>`<tr><td><b>${FSYM[c]}</b></td><td>${fmc(p.o[c],c)}</td><td>${p.auto[c]?'+'+fmc(p.auto[c],c):'—'}</td><td>${p.mi[c]?'+'+fmc(p.mi[c],c):'—'}</td><td>${p.mo[c]?'−'+fmc(p.mo[c],c):'—'}</td><td><b>${fmc(p.exp[c],c)}</b></td><td>${closed?fmc(p.cl[c],c):'—'}</td><td class="${closed&&Math.abs(p.diff[c])>=.005?'w':''}">${closed?(Math.abs(p.diff[c])<.005?'✓':sgn(p.diff[c],c)):''}</td></tr>`;
+  return `<div class="card ${p.bad&&!p.resolved?'bad':''}"><div class="r" style="border:0;padding:0"><div><b>${esc(p.place)}</b> <span class="tag ${closed?'f':''}">${none?'смена не открыта':open?'открыта':'закрыта'}</span>${p.bad?` <span class="dchip o">${p.resolved?'несход, разобран':'несход'}</span>`:''}</div></div>
+${none?`<div class="k w" style="padding-top:6px">Есть движения за день, но смена не открыта. Откройте смену, чтобы касса сошлась.</div>`:''}
+<div class="t"><table style="min-width:560px"><tr><th></th><th>Утро</th><th>Продажи</th><th>Приход</th><th>Расход</th><th>Ожидается</th><th>Факт</th><th>Разница</th></tr>${cs.map(row).join('')}</table></div>
+${p.openDiff&&Object.keys(p.openDiff).length?`<div class="w" style="padding-top:8px">Утренний остаток не совпадает с закрытием прошлой смены: ${Object.entries(p.openDiff).map(([c,d])=>sgn(d,c)).join(', ')}. Проверьте, что было между сменами.</div>`:''}
+${closed&&p.bad&&!p.resolved?`<div class="w" style="padding-top:8px"><b>Несход ${sgn(p.diffUsd,'USD')}.</b> Где искать:</div>${(p.cand||[]).map(k=>`<div class="r"><span>${esc(k.t)}</span></div>`).join('')||'<div class="k">Подсказок нет. Сверьте продажи за день, расходы и обмены в этом разделе и в МойСклад.</div>'}`:''}
+${p.lines.length?`<details style="margin-top:8px"><summary class="k" style="cursor:pointer">Продажи наличными/USDT за день (${p.lines.length})</summary>${p.lines.map(l=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(l.label)}</span><span>+${fmc(l.amount,l.cur)}</span></div>`).join('')}</details>`:''}
+${p.moves.length?`<div class="k" style="margin-top:8px">Движения денег</div>${p.moves.map(m=>`<div class="r"><span>${m.kind=='in'?'+':'−'} ${esc(m.title)}</span><span>${m.kind=='in'?'+':'−'}${fmc(m.amount,m.cur)}${!closed?` <button class="x" aria-label="Удалить" data-act="mvdel" data-id="${m.id}">×</button>`:''}</span></div>`).join('')}`:''}
+<div class="bar">${none?`<button class="btn sm" data-act="shopen" data-p="${esc(p.place)}">Открыть смену</button>`:''}${open?`<button class="btn sm" data-act="shclose" data-p="${esc(p.place)}">Закрыть смену</button>`:''}${!closed?`<button class="btn sm o" data-act="mvnew" data-k="in" data-p="${esc(p.place)}">+ Приход</button><button class="btn sm o" data-act="mvnew" data-k="out" data-p="${esc(p.place)}">− Расход</button>`:''}${closed&&A?`<button class="btn sm o" data-act="shreopen" data-id="${p.id}">Переоткрыть</button>`:''}</div>
+${p.bad?`<div class="fg" style="margin-top:8px"><label class="full">Причина несхода / комментарий<input data-fn="${p.id}" value="${esc(p.note||'')}" maxlength="500" placeholder="Например: продажа №12 не оплачена, клиент должен 200"></label></div><div class="bar"><button class="btn sm o" data-act="shnote" data-id="${p.id}" data-r="${p.resolved?0:1}">${p.resolved?'Снова пометить нерешённым':'Сохранить и пометить решённым'}</button><button class="btn sm o" data-act="shnote" data-id="${p.id}" data-r="${p.resolved?1:0}">Сохранить комментарий</button></div>`:''}</div>`}
+V.fin=function(){const d=fin.data;if(!d){if(fin.err&&!fin.busy)return `<h2>Финансы</h2><div class="card w"><b>Не удалось загрузить раздел</b><div class="k">${esc(fin.err)}</div><div class="bar"><button class="btn" data-act="finretry">Повторить</button></div></div>`;if(!fin.busy)setTimeout(()=>loadFin(),0);return `<h2>Финансы</h2><div class="card k">Загружаю…</div>`}
+  const c=d.current,td=today(),A=D.me.role=='owner';
+  const stale=c.per.filter(x=>!x.none&&x.stale>0&&!(x.status=='closed'&&x.stale==0)).map(x=>x.place+' (последняя смена '+dmy(x.day)+')');
+  return `<div class="bar" style="justify-content:space-between"><h2>Финансы</h2></div>
+<div class="bar"><button class="btn sm o" data-act="finday" data-d="-1" aria-label="Предыдущий день">‹</button><input type="date" id="fday" value="${d.day}" max="${td}" style="width:auto"><button class="btn sm o" data-act="finday" data-d="1" aria-label="Следующий день">›</button>${d.day!=td?'<button class="btn sm" data-act="fintoday">Сегодня</button>':''}</div>
+<div class="hero"><div style="opacity:.65;font-size:13px">Наличные в кассах сейчас, в долларах</div><div class="big">${fu(c.cashUsd)}</div><div style="opacity:.65;font-size:13px">${['USD','RUB'].map(k=>fmc(c.cur[k],k)).join(' · ')}</div></div>
+<div class="grid"><div class="card"><div class="k">Нам должны</div><div class="v g">${fu(d.debts.owe_us)}</div><div class="k">${d.debts.n_us} долгов</div></div><div class="card"><div class="k">Мы должны</div><div class="v w">${fu(d.debts.we_owe)}</div><div class="k">${d.debts.n_we} долгов</div></div><div class="card"><div class="k">Наличные + долги нам − наши долги</div><div class="v">${fu(c.cashUsd+d.debts.owe_us-d.debts.we_owe)}</div></div></div>
+${stale.length?`<div class="card amb"><b>Смена за сегодня не открыта:</b> ${esc(stale.join(', '))}. Показан остаток по последней смене.</div>`:''}
+${d.unresolved.length?`<div class="card bad"><h3 class="w">Несходы, которые ещё не разобраны</h3>${d.unresolved.map(u=>`<div class="r"><span>${dmy(u.day)} · ${esc(u.place)}</span><span><b class="w">${sgn(u.diffUsd||u.openUsd,'USD')}</b> <button class="btn sm o" data-act="fingo" data-d="${u.day}">Открыть</button></span></div>`).join('')}</div>`:''}
+<h3 style="margin-top:18px">Смены за ${dmy(d.day)}</h3>${d.places.map(placeCard).join('')}
+<h3 style="margin-top:20px">Общий отчёт по кассе за 30 дней</h3><div class="k">Продажи, приход наличными и расходы по дням, касса на закрытии и несходы. Нажмите на строку, чтобы открыть день.</div>
+<div class="t"><table style="min-width:720px"><tr><th>Дата</th><th>Продажи МойСклад</th><th>Продажи здесь</th><th>Наличными</th><th>Расходы</th><th>Касса на закрытие</th><th>Несход</th></tr>${[...d.report].reverse().map(r=>`<tr class="clk" data-act="fingo" data-d="${r.d}" style="cursor:pointer;${r.d==d.day?'background:var(--soft)':''}"><td>${dmy(r.d)}</td><td>${r.ms?fu(r.ms):'—'}</td><td>${r.ap?fu(r.ap):'—'}</td><td>${r.cin?fu(r.cin):'—'}</td><td>${r.out?fu(r.out):'—'}</td><td>${r.nsh?fu(r.close):'не закрыта'}</td><td class="${Math.abs(r.diff)>=1?'w':''}">${r.nsh?(Math.abs(r.diff)>=1?sgn(r.diff,'USD'):'✓'):'—'}</td></tr>`).join('')}
+<tr><td><b>Итого</b></td><td><b>${fu(d.report.reduce((a,r)=>a+r.ms,0))}</b></td><td><b>${fu(d.report.reduce((a,r)=>a+r.ap,0))}</b></td><td><b>${fu(d.report.reduce((a,r)=>a+r.cin,0))}</b></td><td><b>${fu(d.report.reduce((a,r)=>a+r.out,0))}</b></td><td></td><td></td><td class="${d.report.some(r=>Math.abs(r.diff)>=1)?'w':''}"><b>${sgn(d.report.reduce((a,r)=>a+r.diff,0),'USD')}</b></td></tr></table></div>
+${A?`<div class="card"><label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" id="msc" style="width:auto" ${d.settings.ms_cash?'checked':''} data-act="msc"> Учитывать наличные из розницы МойСклад в ожидаемой кассе</label><div class="k" style="margin-top:6px">Работает, если МойСклад отдаёт разбивку оплаты розничных продаж. Если ожидаемая касса завышена, выключите и вносите такие приходы вручную кнопкой «+ Приход».</div></div>`:''}`};
+let animNext=true;
+function countUps(root){if(matchMedia('(prefers-reduced-motion:reduce)').matches)return;
+  root.querySelectorAll('.hero .big,.grid .card .v').forEach(el=>{if(el.children.length)return;const t=el.textContent,m=t.match(/^([−-]?)(\d[\d\s]*)(.*)$/);if(!m)return;
+    const target=+m[2].replace(/\s/g,'');if(!(target>=10)||target>1e12)return;const t0=performance.now(),D=900;
+    (function f(now){const k=Math.min(1,(now-t0)/D),e=1-Math.pow(1-k,3);el.textContent=k<1?m[1]+Math.round(target*e).toLocaleString('ru-RU')+m[3].replace(/^[,.]\d+/,''):t;if(k<1)requestAnimationFrame(f)})(t0)})}
+function draw(){
+  const ae=document.activeElement,AT=['data-form','data-i','data-k','data-f','data-cb','data-fd','data-bd','data-bl','data-flt','data-sec','data-oe','id','name'];let sel=null,sp=null,ep=null;
+  if(ae&&ae!==document.body&&$('#main')&&$('#main').contains(ae)&&/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)&&ae.type!='file'){sel=ae.tagName.toLowerCase()+AT.filter(a=>ae.hasAttribute(a)).map(a=>'['+a+'="'+CSS.escape(ae.getAttribute(a))+'"]').join('');try{sp=ae.selectionStart;ep=ae.selectionEnd}catch(_){}}
+  draw0();
+  if(sel){const n=document.querySelector('#main '+sel);if(n&&document.activeElement!==n){n.focus({preventScroll:true});try{if(sp!=null)n.setSelectionRange(sp,ep)}catch(_){}}}
+}
+function draw0(){
+  const prevInd=window._ind;
+  $('#nav').innerHTML=`<img class="lgi" src="${LOGO}" alt="Space Market"><div class="tabs" id="tabs"><i class="ind"></i>${tabs().map(k=>`<button data-act="tab" data-v="${k}" class="${k==tab?'on':''}">${NAV[k]}${k=='chat'&&D.chats&&(D.chats.unread||D.chats.flag)?` <span class="nb">${D.chats.flag||D.chats.unread}</span>`:''}</button>`).join('')}</div><span class="me">${esc(D.me.name)}</span><button class="th" data-act="theme" aria-label="Сменить тему"></button>`;
+  placeInd(prevInd);themeIcons();
+  if(!sf)sf=newSale();if(!pf&&adm())pf=newBuy();
+  const mn=$('#main');mn.classList.remove('enter');mn.innerHTML=V[tab]();
+  [...mn.children].forEach((e,i)=>e.style.setProperty('--i',Math.min(i,12)));mn.querySelectorAll('tbody tr,table tr').forEach((e,i)=>e.style.setProperty('--r',Math.min(i,20)));
+  if(animNext){animNext=false;void mn.offsetWidth;mn.classList.add('enter');countUps(mn)}
+  flt.fresh='';remBar();const qf=$('#qaf');if(qf)qf.onsubmit=async e=>{e.preventDefault();const v=$('#qa').value.trim();if(!v)return;try{await api('/api/task',{title:v,kind:'note',prio:1});$('#qa').value='';toast('Заметка сохранена');await load()}catch(_){}};
+  const f=$('#pwf');if(f)f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(f));try{await api('/api/password',d);toast('Пароль изменён');f.reset()}catch(_){}};
+}
+
+/* ---------- действия ---------- */
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
+  const run=async fn=>{try{await fn()}catch(_){}};
+  if(a=='tab'){tab=b.dataset.v;flt.q='';animNext=true;draw();scrollTo(0,0);if(tab=='an')loadAn();if(tab=='bal')loadBal();if(tab=='fin')loadFin()}
+  else if(a=='theme'){const n=document.documentElement.dataset.theme=='dark'?'light':'dark';b.classList.remove('spin');void b.offsetWidth;b.classList.add('spin');setTheme(n,true)}
+  else if(a=='cbpick'){const o=f=='sf'?sf:pf;o.cp_id=String(id);o.cp_q='';draw()}
+  else if(a=='cbclear'){const o=f=='sf'?sf:pf;o.cp_id='';o.cp_q='';draw()}
+  else if(a=='cbnew'){const o=f=='sf'?sf:pf,nm=b.dataset.name;cpDialog({type:f=='sf'?'client':'supplier',name:nm},nid=>{o.cp_id=String(nid);o.cp_q='';draw()})}
+  else if(a=='pomore')loadPo(false,true);
+  else if(a=='sftoday'){sfd.from=sfd.to=today();sfd.src='all';loadFeed(true)}
+  else if(a=='chopen')run(async()=>{cht.draft='';cht.cur=await api('/api/chat?read=1&id='+encodeURIComponent(b.dataset.id));cht.scroll=1;const x=cht.rows.find(r=>r.id==b.dataset.id);if(x)x.unread=0;chDraw()});
+  else if(a=='chback'){cht.cur=null;draw()}
+  else if(a=='chf'){cht.f=b.dataset.v;loadChats()}
+  else if(a=='chsend')run(async()=>{const t=$('#chtxt').value.trim();if(!t)return;cht.cur=await api('/api/chat-send',{id:cht.cur.id,text:t,take:$('#chtake').checked});cht.draft='';cht.scroll=1;chDraw();loadChats()});
+  else if(a=='chdraft'){if(cht.drafting)return;cht.drafting=true;chDraw();(async()=>{try{const r=await api('/api/chat-draft',{id:cht.cur.id});cht.draft=r.reply+(r.handoff?'':'');if(r.handoff)toast('ИИ советует передать менеджеру: '+(r.reason||''))}catch(_){}cht.drafting=false;chDraw()})()}
+  else if(a=='chmode')run(async()=>{cht.cur=await api('/api/chat-mode',{id:cht.cur.id,mode:b.dataset.v,reply:b.dataset.v=='ai'});chDraw();loadChats()});
+  else if(a=='chunflag')run(async()=>{await api('/api/chat-flag',{id:cht.cur.id});cht.cur.flag='';chDraw();loadChats()});
+  else if(a=='aikeys')run(async()=>{const p={},t=$('#aitg'),k=$('#aikey');if(t&&t.value.trim())p.tg=t.value.trim();if(k&&k.value.trim())p.ai=k.value.trim();if(!Object.keys(p).length){toast('Введите токен или ключ');return}cht.st=await api('/api/ai',p);toast('Ключи сохранены');draw();setTimeout(async()=>{cht.st=await api('/api/ai');if(tab=='chat')draw()},4000)});
+  else if(a=='aisave')run(async()=>{cht.st=await api('/api/ai',{cfg:{on:$('#aion').checked,about:$('#aiabout').value,rules:$('#airules').value,price:$('#aiprice').value,delay:$('#aidelay').value,pause_h:$('#aipause').value,model:$('#aimodel').value}});toast('Настройки ассистента сохранены');draw()});
+  else if(a=='anpso'){an.pso=b.dataset.v;an.pall=false;draw()}
+  else if(a=='anpall'){an.pall=true;draw()}
+  else if(a=='anday')dayDialog(b.dataset.d);
+  else if(a=='cpgrp'){flt.grp=b.dataset.v;draw()}
+  else if(a=='cpso'){flt.cso=b.dataset.v;draw()}
+  else if(a=='poedit')poDialog(b.dataset.id);
+  else if(a=='sumore')loadSup(false,true);
+  else if(a=='sfmore')loadFeed(false,true);
+  else if(a=='sfsrc'){sfd.src=b.dataset.v;loadFeed(true)}
+  else if(a=='shopen')shiftDialog('open',b.dataset.p);
+  else if(a=='shclose')shiftDialog('close',b.dataset.p);
+  else if(a=='mvnew')moveDialog(b.dataset.p,b.dataset.k);
+  else if(a=='mvdel'){if(confirm('Удалить запись?'))run(async()=>{await api('/api/delete',{t:'move',id});await loadFin()})}
+  else if(a=='shreopen'){if(confirm('Переоткрыть смену? Факт закрытия будет сброшен.'))run(async()=>{await api('/api/shift-reopen',{id});await loadFin()})}
+  else if(a=='shnote')run(async()=>{const i=document.querySelector('[data-fn="'+id+'"]');await api('/api/shift-note',{id,note:i?i.value:'',resolved:+b.dataset.r});toast('Сохранено');await loadFin()});
+  else if(a=='finday'){const x=new Date(Date.parse(fin.data.day+'T00:00:00Z')+(+b.dataset.d)*864e5).toISOString().slice(0,10);if(x<=today())run(()=>loadFin(x))}
+  else if(a=='finretry'){fin.err='';loadFin()}
+  else if(a=='fintoday')run(()=>loadFin(today()));
+  else if(a=='fingo'){run(async()=>{await loadFin(b.dataset.d);scrollTo(0,0)})}
+  else if(a=='msc'){run(async()=>{await api('/api/fin-settings',{ms_cash:b.checked});await loadFin();toast('Сохранено')})}
+  else if(a=='dir'){flt.debt=b.dataset.v;draw()}
+  else if(a=='sso'){flt.sso=b.dataset.v;draw()}
+  else if(a=='sold'){flt.sold=!flt.sold;draw()}
+  else if(a=='addrow'){o.items.push({name:'',qty:'1',price:''});draw()}
+  else if(a=='delrow'){o.items.splice(+b.dataset.i,1);if(!o.items.length)o.items.push({name:'',qty:'1',price:''});draw();updTot(f)}
+  else if(a=='newcp')cpDialog(null,nid=>{if(f){o.cp_id=String(nid);draw()}});
+  else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
+  else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
+  else if(a=='savesale')run(async()=>{const p={...sf,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
+    await api('/api/sale',p);toast(sf.id?'Продажа обновлена':'Продажа проведена');sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
+  else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
+  else if(a=='cancelsale'){sf=newSale();ui.so=false;draw()}
+  else if(a=='sfopen'){ui.so=true;draw();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
+  else if(a=='sfclose'){ui.so=false;draw()}
+  else if(a=='pfopen'){ui.po=true;draw()}
+  else if(a=='pfclose'){ui.po=false;draw()}
+  else if(a=='cmt')cmtDialog(b.dataset.kind,b.dataset.ref,b.dataset.t)
+  else if(a=='delsale'){if(confirm('Удалить продажу и её оплаты?'))run(async()=>{await api('/api/delete',{t:'sale',id});toast('Удалено');await load()})}
+  else if(a=='savebuy')run(async()=>{const p={...pf,cp_id:+pf.cp_id||null,items:pf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:N(pf.paid),rate:N(pf.rate)||0};
+    await api('/api/purchase',p);toast('Закупка сохранена');pf=newBuy();ui.po=false;await load();scrollTo(0,0)});
+  else if(a=='editbuy'){const p=D.purchases.find(x=>x.id==id);pf={id:p.id,date:p.date,cp_id:p.cp_id||'',inv_no:p.inv_no||'',cur:p.cur,rate:p.rate&&p.cur!='USD'?String(p.rate):'',status:p.status,eta:p.eta||'',items:p.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',note:p.note||'',file_id:p.file_id||'',file_name:p.file_name||''};ui.po=true;tab='inc';draw();scrollTo(0,0)}
+  else if(a=='cancelbuy'){pf=newBuy();ui.po=false;draw()}
+  else if(a=='delbuy'){if(confirm('Удалить закупку, её оплаты и файл инвойса?'))run(async()=>{await api('/api/delete',{t:'purchase',id});toast('Удалено');await load()})}
+  else if(a=='pay')payDialog(b.dataset.kind,id,+b.dataset.left,b.dataset.cur);
+  else if(a=='delpay'){if(confirm('Удалить запись об оплате?'))run(async()=>{await api('/api/delete',{t:'payment',id});toast('Удалено');await load()})}
+  else if(a=='newdebt')debtDialog();
+  else if(a=='deldebt'){if(confirm('Удалить долг?'))run(async()=>{await api('/api/delete',{t:'debt',id});await load()})}
+  else if(a=='anpre'){an.pre=b.dataset.v;[an.from,an.to]=PRE[an.pre][1]();an.q='';run(loadAn)}
+  else if(a=='anrange'){an.from=$('#anf').value||an.from;an.to=$('#ant').value||an.to;an.pre='';an.q='';run(loadAn)}
+  else if(a=='ansearch'){an.q=$('#adq').value.trim();run(async()=>{await loadDocs(0);draw()})}
+  else if(a=='anmore')run(async()=>{await loadDocs(an.rows.length);draw()});
+  else if(a=='blsave'||a=='blsync')run(async()=>{const t0=D.sheet_status?D.sheet_status.t:0;b.disabled=true;b.textContent='Загружаю…';
+    try{if(a=='blsave'||bl.links!=null){await api('/api/sheet-config',{links:bl.links!=null?bl.links:(D.sheets||[]).join('\n')});bl.links=null}else await api('/api/sheet-sync',{})}catch(e){b.disabled=false;b.textContent=a=='blsave'?'Сохранить и загрузить':'Обновить сейчас';throw e}
+    toast('Загружаю таблицу…');await waitSheet(t0)});
+  else if(a=='blrates')run(async()=>{const R=D.rapira||{};await api('/api/rates',{RUB:N(bl.rub!=null?bl.rub:(D.rates.RUB||0)),AED:N(bl.aed!=null?bl.aed:(D.rates.AED||0)),EUR:N(bl.eur!=null?bl.eur:(D.rates.EUR||0)),CNY:N(bl.cny!=null?bl.cny:(D.rates.CNY||0)),auto:bl.auto!=null?bl.auto:R.auto!==false,mk:N(bl.mk!=null?bl.mk:(R.mk!=null?R.mk:0.3))});bl.rub=bl.aed=bl.eur=bl.cny=bl.auto=bl.mk=null;toast('Курсы сохранены');await load()});
+  else if(a=='blday'){bl.day=$('#bday').value;run(loadBal)}
+  else if(a=='bllast'){bl.day='';run(loadBal)}
+  else if(a=='blexp'){bl.from=$('#bef').value;bl.to=$('#bet').value;run(loadBal)}
+  else if(a=='bdopen')bdOpen(b.dataset.v||'');
+  else if(a=='bdgo'){bl.day=b.dataset.v;run(loadBal)}
+  else if(a=='bdload')run(()=>bdOpen($('#bddate').value||bd.day));
+  else if(a=='bdcancel'){bd=null;draw()}
+  else if(a=='bdsec'){const n=prompt('Название нового раздела');if(n&&n.trim()){bd.items.push({sec:n.trim().slice(0,60),name:'',amt:'',cur:'USD'});draw();bdSum()}}
+  else if(a=='bdadd'){if(b.dataset.sec=='__exp')bd.exp.push({name:'',amt:'',cur:'USD'});else bd.items.push({sec:b.dataset.sec,name:'',amt:'',cur:'USD'});draw();bdSum()}
+  else if(a=='bdrm'){(b.dataset.k=='item'?bd.items:bd.exp).splice(+b.dataset.i,1);draw();bdSum();bdAuto()}
+  else if(a=='bdfill'){const st=b.dataset.v=='stock',sec=st?'Товар':'В пути',nm=st?'Склад (МойСклад, себестоимость)':'Заказы поставщикам (МойСклад)',val=String(Math.round(st?bd.hints.stock:bd.hints.transit));
+    let it=bd.items.find(i=>i.name==nm)||bd.items.find(i=>i.sec==sec&&!i.name.trim()&&!N(i.amt));if(!it){it={sec,name:nm,amt:'',cur:'USD'};bd.items.push(it)}it.name=nm;it.amt=val;it.cur='USD';draw();bdSum();bdAuto()}
+  else if(a=='bdsave')run(async()=>{b.disabled=true;try{const r=await api('/api/day',{day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
+    const e=r.issues.filter(x=>x.lvl=='err').length,w=r.issues.length-e;bl.day=bd.day;bd=null;toast(e?'Сохранено. Ошибок: '+e+', замечаний: '+w:w?'Сохранено. Замечаний: '+w:'Сохранено, ошибок нет',!!e);await load();await loadBal();scrollTo(0,0)}catch(err){b.disabled=false;throw err}});
+  else if(a=='bddel'){if(confirm('Удалить баланс за '+dmy(bd.day)+'?'))run(async()=>{await api('/api/day-del',{day:bd.day});bl.day='';bd=null;toast('День удалён');await load();await loadBal()})}
+  else if(a=='newtask'){const t=$('#qa');const v=t?t.value.trim():'';taskDialog(v?{title:v,prio:1,kind:b.dataset.v}:null,b.dataset.v)}
+  else if(a=='tk'){flt.tk=b.dataset.v;animNext=true;draw()}
+  else if(a=='tpin')run(async()=>{const t=D.tasks.find(x=>x.id==id);await api('/api/task-status',{id,pin:t.pinned?0:1});await load()})
+  else if(a=='tcheck')run(async()=>{const t=D.tasks.find(x=>x.id==id),its=tItems(t),n=+b.dataset.i;its[n].d=its[n].d?0:1;flt.just=id+'-'+n;await api('/api/task-status',{id,items:its});await load();flt.just=''})
+  else if(a=='edittask')taskDialog(D.tasks.find(t=>t.id==id));
+  else if(a=='deltask'){if(confirm('Удалить задачу?'))run(async()=>{await api('/api/delete',{t:'task',id});await load()})}
+  else if(a=='tstatus')run(async()=>{const r=await api('/api/task-status',{id,status:b.dataset.v});if(r.next)toast('Выполнено. Следующий раз: '+dmy(r.next));await load()});
+  else if(a=='tshow'){flt.tshow=b.dataset.v;draw()}
+  else if(a=='newuser')userDialog();
+  else if(a=='edituser')userDialog(D.users.find(u=>u.id==id));
+  else if(a=='sync'||a=='syncfull')run(async()=>{if(a=='syncfull'&&!confirm('Удалить загруженные продажи и загрузить всю историю из МойСклад заново?'))return;await api('/api/sync',{full:a=='syncfull'});await load();pollSync()});
+  else if(a=='logout'){await fetch('/api/logout');AS={open:false,msgs:[],busy:false};['#asb','#asp'].forEach(s=>{const n=$(s);if(n)n.remove()});showLogin()}
+});
+load().catch(()=>{});
 </script></body></html>
 SM_EOF
 command -v docker >/dev/null || curl -fsSL https://get.docker.com | sh
 if [ ! -f .env ]; then
   echo
   echo "=== Настройка. Вводите текст прямо здесь и нажимайте Enter ==="
-  [ -n "${MOYSKLAD_TOKEN:-}" ] || read -r -p "Токен МойСклад (только чтение): " MOYSKLAD_TOKEN </dev/tty
-  [ -n "${ADMIN_PASSWORD:-}" ] || read -r -p "Придумайте пароль для входа на сайт: " ADMIN_PASSWORD </dev/tty
+  [ -n "${MOYSKLAD_TOKEN:-}" ] || read -r -p "Токен МойСклад только для чтения (Enter - пропустить): " MOYSKLAD_TOKEN </dev/tty || true
+  while [ ${#ADMIN_PASSWORD} -lt 8 ]; do
+    read -r -p "Придумайте пароль владельца (логин будет owner, минимум 8 символов): " ADMIN_PASSWORD </dev/tty
+  done
   SECRET=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  printf 'MOYSKLAD_TOKEN=%s\nADMIN_PASSWORD=%s\nSESSION_SECRET=%s\nSYNC_MIN=10\nDOMAIN=\n' "$MOYSKLAD_TOKEN" "$ADMIN_PASSWORD" "$SECRET" > .env
+  printf 'MOYSKLAD_TOKEN=%s\nADMIN_PASSWORD=%s\nSESSION_SECRET=%s\nSYNC_MIN=10\nDOMAIN=\n' "${MOYSKLAD_TOKEN:-}" "$ADMIN_PASSWORD" "$SECRET" > .env
   chmod 600 .env
 fi
+grep -q '^HTTP_PORT=' .env || { if ss -ltnp 2>/dev/null | grep -E ':80[[:space:]]' | grep -qv docker-proxy; then echo 'HTTP_PORT=3001' >> .env; else echo 'HTTP_PORT=80' >> .env; fi; }
 docker compose up -d --build
+HP=$(grep '^HTTP_PORT=' .env | cut -d= -f2)
 IP=$(curl -s https://api.ipify.org || echo IP-сервера)
 clear 2>/dev/null || true
-echo "Готово. Откройте на телефоне: http://$IP:3000"
+if [ "$HP" = "80" ]; then URL="http://$IP"; else URL="http://$IP:$HP"; fi
+echo "Готово. Откройте: $URL"
+echo "(запасной адрес: http://$IP:3000)"
+echo "Логин: owner, пароль - тот, что вы только что задали."
+
