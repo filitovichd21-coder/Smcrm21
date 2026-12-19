@@ -64,6 +64,7 @@ for(const a of ["sales ADD COLUMN rate REAL","purchases ADD COLUMN rate REAL","d
 try{db.exec('CREATE UNIQUE INDEX IF NOT EXISTS i_cpms ON cps(ms_id) WHERE ms_id IS NOT NULL')}catch{}
 const put=(k,v)=>db.prepare('INSERT INTO snap(k,v,t) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,t=excluded.t').run(k,JSON.stringify(v),Date.now());
 const get=(k,d)=>{const r=db.prepare('SELECT v FROM snap WHERE k=?').get(k);return r?JSON.parse(r.v):d};
+if(!get("po_v3",0)){db.prepare("INSERT INTO snap(k,v,t) VALUES('po_full','0',0) ON CONFLICT(k) DO UPDATE SET v='0'").run();db.prepare("INSERT INTO snap(k,v,t) VALUES('po_v3','1',0) ON CONFLICT(k) DO UPDATE SET v='1'").run()}
 const tx=f=>{db.exec('BEGIN');try{const r=f();db.exec('COMMIT');return r}catch(e){db.exec('ROLLBACK');throw e}};
 
 class Bad extends Error{constructor(m,c=400){super(m);this.code=c}}
@@ -205,6 +206,15 @@ function poRecalc(){
     for(const it of db.prepare('SELECT i.id,i.doc,i.aid,i.qty,i.wait FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE COALESCE(p.edited,0)=0').all()){
       const rc=got.get(it.doc+'|'+it.aid)||0,w=Math.max(0,r2(it.qty-rc));
       if(rc>0)db.prepare('UPDATE ms_po_items SET wait=MIN(wait,?) WHERE id=?').run(w,it.id)}
+    /* приёмки без привязки к заказу: списываем с самых старых заказов того же поставщика по тому же товару */
+    const pool=new Map();
+    for(const r of db.prepare("SELECT s.agent,s.moment,i.aid,i.name,i.qty FROM ms_sup s JOIN ms_sup_items i ON i.doc=s.id WHERE s.applicable=1 AND (s.po_id='' OR s.po_id IS NULL) ORDER BY s.moment").all()){
+      for(const k of [String(r.agent).toLowerCase()+'|'+(r.aid||r.name)]){(pool.get(k)||pool.set(k,[]).get(k)).push({m:r.moment,q:r.qty})}}
+    if(pool.size){
+      for(const it of db.prepare("SELECT i.id,i.aid,i.name,i.wait,p.agent,p.moment FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE COALESCE(p.edited,0)=0 AND p.applicable=1 AND i.wait>0 ORDER BY p.moment").all()){
+        const L=pool.get(String(it.agent).toLowerCase()+'|'+(it.aid||it.name));if(!L)continue;let w=it.wait;const from=String(it.moment).slice(0,10);
+        for(const e of L){if(w<=0)break;if(e.q<=0||String(e.m).slice(0,10)<from)continue;const take=Math.min(e.q,w);e.q-=take;w-=take}
+        if(w!=it.wait)db.prepare('UPDATE ms_po_items SET wait=? WHERE id=?').run(r2(Math.max(0,w)),it.id)}}
   });
 }
 async function syncPO(st){
@@ -215,8 +225,9 @@ async function syncPO(st){
     const {iso,f}=docUsd(r),sum=(r.sum||0)/100;
     db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(r.id);
     db.prepare('INSERT OR REPLACE INTO ms_po(id,name,moment,eta,agent,state,stype,sum,cur,usd,applicable,run) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,r.name||'',r.moment||'',(r.deliveryPlannedMoment||'').slice(0,10),r.agent?.name||'',r.state?.name||'',r.state?.stateType||'',sum,iso,f==null?null:r2(sum*f),r.applicable===false?0:1,run);
+    const allIn=(r.sum||0)>0&&(r.shippedSum||0)>=(r.sum||0)-1;
     for(const p of r.positions?.rows||[]){const a=p.assortment||{},q=p.quantity||0,pr=(p.price||0)/100;
-      const got=Math.max(+p.received||0,+p.shipped||0),wait=Math.max(0,r2(q-got));
+      const got=Math.max(+p.received||0,+p.shipped||0),wait=allIn?0:Math.max(0,r2(q-got));
       db.prepare('INSERT INTO ms_po_items(doc,name,code,qty,price,wait,usd,aid) VALUES(?,?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,wait,f==null?null:r2(pr*f),hid(a.meta)||a.code||a.name||'')}
     n++}}));
   if(full)tx(()=>{db.prepare('DELETE FROM ms_po_items WHERE doc IN (SELECT id FROM ms_po WHERE run!=? AND COALESCE(edited,0)=0)').run(run);db.prepare('DELETE FROM ms_po WHERE run!=? AND COALESCE(edited,0)=0').run(run)});
@@ -514,7 +525,7 @@ function poList(adm){
   const it=group('ms_po_items','doc',rows.map(r=>r.id));
   if(adm)cmtAttach('po',rows);
   return rows.map(r=>{const items=(it[r.id]||[]).filter(i=>i.wait>0).map(i=>adm?i:{name:i.name,code:i.code,qty:i.qty,wait:i.wait});
-    return adm?{...r,items,left:r2((it[r.id]||[]).filter(i=>i.wait>0).reduce((a,i)=>a+i.wait*(i.usd||0),0))}:{id:r.id,name:r.name,eta:r.eta,agent:'',state:r.state,items}}).filter(r=>r.items.length);
+    return adm?{...r,items,left:r2((it[r.id]||[]).filter(i=>i.wait>0).reduce((a,i)=>a+i.wait*(i.usd||0),0))}:{id:r.id,name:r.name,eta:r.eta,moment:r.moment,agent:'',state:r.state,items}}).filter(r=>r.items.length);
 }
 function purchasesAll(){
   const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('purchase')} paid FROM purchases X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id ORDER BY X.date DESC,X.id DESC LIMIT 1000`).all().map(r=>({...r}));
@@ -597,6 +608,13 @@ function poEdit(u,b){
     return poOne(id);
   });
 }
+function poBulk(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const ids=(Array.isArray(b.ids)?b.ids:[]).map(x=>str(x,64)).filter(Boolean).slice(0,2000);if(!ids.length)throw new Bad('Ничего не выбрано');
+  const act=b.action=='transit'?'transit':b.action=='revert'?'revert':'received';let n=0;
+  tx(()=>{for(const id of ids){const p=db.prepare('SELECT id FROM ms_po WHERE id=?').get(id);if(!p)continue;n++;
+    if(act=='revert'){if(!id.startsWith('man-'))db.prepare('UPDATE ms_po SET edited=0 WHERE id=?').run(id);continue}
+    db.prepare("UPDATE ms_po_items SET wait="+(act=='received'?'0':'qty')+" WHERE doc=?").run(id);
+    db.prepare('UPDATE ms_po SET edited=1,state=?,stype=? WHERE id=?').run(act=='received'?'Получен':'В пути',act=='received'?'Successful':'Regular',id)}});
+  if(act=='revert')put('po_full',0);REC.t=0;return {n}}
 function poRevert(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const id=str(b.id,64);const r=db.prepare('SELECT id FROM ms_po WHERE id=?').get(id);if(!r)throw new Bad('Заказ не найден',404);
   tx(()=>{if(id.startsWith('man-')){db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(id);db.prepare('DELETE FROM ms_po WHERE id=?').run(id)}else{db.prepare('UPDATE ms_po SET edited=0 WHERE id=?').run(id);put('po_full',0)}});return {ok:1}}
 /* ---------- разбор PDF-инвойса ---------- */
@@ -1348,6 +1366,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/today')return j(200,todayRep(me,url.searchParams));
     if(p=='/api/po-one'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,poOne(url.searchParams.get('id')))}
     if(p=='/api/po-edit'&&POST)return j(200,poEdit(me,await json(q)));
+    if(p=='/api/po-bulk'&&POST)return j(200,poBulk(me,await json(q)));
     if(p=='/api/po-revert'&&POST)return j(200,poRevert(me,await json(q)));
     if(p=='/api/invoice-parse'&&POST)return j(200,await invoiceParse(me,await json(q)));
     if(p=='/api/cp-group'&&POST)return j(200,cpGroup(me,await json(q)));
@@ -1509,6 +1528,7 @@ main{max-width:1100px;margin:0 auto;padding:18px 14px 80px}
 @media(max-width:600px){.asp{right:6px;left:6px;width:auto;bottom:76px;height:calc(100vh - 96px)}.asb{right:12px;bottom:12px}}
 .nb{display:inline-block;min-width:16px;padding:0 5px;border-radius:9px;background:#d33;color:#fff;font-size:11px;line-height:16px;text-align:center}
 .chw{display:grid;grid-template-columns:320px 1fr;gap:14px;align-items:start}.chl{display:flex;flex-direction:column;gap:6px;max-height:70vh;overflow:auto;margin-top:8px}.chi{text-align:left;background:var(--card,#fff);border:1px solid var(--line);border-radius:12px;padding:8px 10px;cursor:pointer;color:inherit;font:inherit}.chi.on{border-color:var(--ink)}.chm{display:flex;flex-direction:column;gap:6px;max-height:55vh;overflow:auto;padding:6px 2px;margin-bottom:8px}.mb{max-width:80%;padding:8px 11px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft,rgba(0,0,0,.05))}.mb.out{align-self:flex-end;background:var(--ink);color:var(--bg,#fff)}.mb.out .k{color:inherit;opacity:.7}@media(max-width:820px){.chw{grid-template-columns:1fr}.chw.open .chlw{display:none}.chw:not(.open) .chcw{display:none}}
+.posel{display:flex;gap:10px;align-items:flex-start;margin:10px 0}.posel>input{margin-top:18px;width:18px;height:18px;flex:none}.posbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;position:sticky;top:64px;z-index:5}
 .newbar{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:var(--card,#fff);border:1px dashed var(--line);border-radius:14px;padding:10px 14px;margin:6px 0 14px;cursor:pointer;color:inherit;font:inherit;transition:border-color .2s,transform .15s}.newbar:hover{border-color:var(--ink);transform:translateY(-1px)}.newbar .plus{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:50%;background:var(--ink);color:var(--bg,#fff);font-weight:700}.newbar .k{margin-left:auto}
 .slide{animation:slideDown .28s ease}@keyframes slideDown{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
 .cmt{margin-top:8px;padding:8px 10px;border-left:3px solid var(--ink);background:var(--soft,rgba(0,0,0,.04));border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -1674,6 +1694,7 @@ async function asAsk(q){q=String(q||'').trim();if(!q||AS.busy)return;const t=$('
   catch(e){AS.msgs.push({role:'assistant',content:'⚠️ '+e.message,err:1})}AS.busy=false;asMsgs()}
 function asBtn(){if($('#asb'))return;const b=document.createElement('button');b.id='asb';b.className='asb';b.title='ИИ-ассистент';b.setAttribute('aria-label','ИИ-ассистент');b.textContent='✨';b.onclick=()=>{AS.open=!AS.open;asRender()};document.body.appendChild(b)}
 let ui={so:false,po:false};
+const psel=new Set();
 const PSRC=v=>[['opt','Оптовый прайс SM OPT Price'],['site','С сайта, Москва (₽)'],['ms','Со склада МойСклад'],['both','Сайт, а если нет — склад'],['none','Не называть, прайс пришлёт менеджер']].map(([k,t])=>`<option value="${k}" ${v==k?'selected':''}>${t}</option>`).join('');
 const TONE={wholesale:'🤝 Опт',retail:'🛍 Розница'};
 let cht={rows:[],cnt:{},q:'',f:'',cur:null,loaded:false,busy:false,st:null,draft:'',drafting:false,tm:null};
@@ -1763,6 +1784,8 @@ document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   else{o[t.dataset.f]=t.value;if(t.dataset.f=='paid')o.paidTouched=true;if(t.dataset.f=='city'&&f=='sf')localStorage.setItem('sm-city',t.value)}
   updTot(f)});
 document.addEventListener('change',async e=>{const t=e.target;
+  if(t.dataset.posel){t.checked?psel.add(t.dataset.posel):psel.delete(t.dataset.posel);draw();return}
+  if(t.dataset.poall!==undefined){psel.clear();if(t.checked)(D.po||[]).forEach(p=>psel.add(p.id));draw();return}
   if(t.dataset.chcp!==undefined){const v=t.value.trim(),cp=D.cps.find(x=>x.name==v);if(v&&!cp){toast('Выберите контрагента из списка');return}try{cht.cur=await api('/api/chat-set',{id:cht.cur.id,cp_id:cp?cp.id:0});toast(cp?'Привязан: '+cp.name:'Отвязан');chDraw();loadChats()}catch(_){}return}
   if(t.id=='fday'&&t.value){loadFin(t.value);return}
   if(t.dataset.fd&&(t.tagName=='SELECT'||t.type=='date')){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;LF(true);return}
@@ -2126,14 +2149,15 @@ inc(){const A=adm(),td=today(),po=D.po||[],trP=A?D.purchases.filter(p=>p.status!
 const units=po.reduce((a,p)=>a+p.items.reduce((q,i)=>q+i.wait,0),0)+trP.reduce((a,p)=>a+p.items.reduce((q,i)=>q+(+i.qty||0),0),0);
 const way=transitUsd(),stk=D.stock.filter(x=>x.q>0),stv=stk.reduce((a,x)=>a+x.q*(x.cost||0),0),stu=stk.reduce((a,x)=>a+x.q,0);
 const err=(()=>{const w=D.status&&D.status.warn?D.status.warn:'',e=D.status&&D.status.err;return e?`<div class="card w">Последняя загрузка из МойСклад не удалась: ${esc(e)}</div>`:(/заказы поставщикам|приёмки/.test(w)?`<div class="card amb"><b>Часть данных не загрузилась:</b> ${esc(w)}</div>`:'')})();
-const poCard=p=>{const dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(td))/864e5):null,w=p.items.reduce((q,i)=>q+i.wait,0);
-return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Заказ '+p.name)}</b> ${p.state?`<span class="tag">${esc(p.state)}</span>`:''}${p.edited?' <span class="tag f">изменён вручную</span>':''}<div class="k">${A&&p.agent?'Заказ '+esc(p.name)+' · ':''}${p.items.length} поз. · в дороге ${w} шт.</div>${p.cmt?`<div class="k">💬 ${esc(p.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right;white-space:nowrap"><b>${p.eta?dmy(p.eta):'без даты'}</b>${dd!=null?`<div class="${dd<0?'w':'k'}">${dd<0?'опаздывает на '+(-dd)+' дн.':dd==0?'сегодня':'через '+dd+' дн.'}</div>`:''}${A&&p.left?`<div class="k">в дороге на ${fu(p.left)}</div>`:''}</div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">${i.qty-i.wait>0?`<span class="g">доехало ${Math.round((i.qty-i.wait)*100)/100}</span> · `:''}<b>в дороге ${i.wait}</b>${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}</span></div>`).join('')}${A?`${cmtLine(p.cmt)}<div class="bar"><button class="btn sm" data-act="poedit" data-id="${esc(p.id)}">Отметить, что доехало</button>${cmtBtn('po',p.id,p.cmt)}</div>`:''}</div></details>`};
+const poCard=p=>{const dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(td))/864e5):null,w=p.items.reduce((q,i)=>q+i.wait,0),od=(p.moment||'').slice(0,10),age=od?Math.round((Date.parse(td)-Date.parse(od))/864e5):0;
+return `<div class="posel">${A?`<input type="checkbox" data-posel="${esc(p.id)}" ${psel.has(p.id)?'checked':''} aria-label="Выбрать заказ">`:''}<details class="card" style="flex:1;margin:0"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Заказ '+p.name)}</b> ${p.state?`<span class="tag">${esc(p.state)}</span>`:''}${p.edited?' <span class="tag f">изменён вручную</span>':''}<div class="k">${A&&p.agent?'Заказ '+esc(p.name)+' · ':''}${od?'от '+dmy(od)+' ('+age+' дн. назад) · ':''}${p.items.length} поз. · в дороге ${w} шт.</div>${p.cmt?`<div class="k">💬 ${esc(p.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right;white-space:nowrap"><b>${p.eta?'прибытие '+dmy(p.eta):'дата прибытия не указана'}</b>${dd!=null?`<div class="${dd<0?'w':'k'}">${dd<0?'опаздывает на '+(-dd)+' дн.':dd==0?'сегодня':'через '+dd+' дн.'}</div>`:''}${A&&p.left?`<div class="k">в дороге на ${fu(p.left)}</div>`:''}</div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">${i.qty-i.wait>0?`<span class="g">доехало ${Math.round((i.qty-i.wait)*100)/100}</span> · `:''}<b>в дороге ${i.wait}</b>${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}</span></div>`).join('')}${A?`${cmtLine(p.cmt)}<div class="bar"><button class="btn sm" data-act="poedit" data-id="${esc(p.id)}">Отметить, что доехало</button>${cmtBtn('po',p.id,p.cmt)}</div>`:''}</div></details></div>`};
 return `<div class="bar" style="justify-content:space-between"><h2>Поставки</h2><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${A?(ui.po||pf.id?buyForm():newBar('pfopen','Новая закупка','инвойс поставщика, позиции, PDF и оплата')):''}
 ${A?`<div class="grid c3"><div class="card"><div class="k">Товар на складе</div><div class="v">${fu(stv)}</div><div class="k">${stu} шт. · по себестоимости</div></div><div class="card"><div class="k">Товар в дороге</div><div class="v">${fu(way.usd)}</div><div class="k">${units} шт. · ${po.length+trP.length} заказов</div></div><div class="card"><div class="k">Всего товара на балансе</div><div class="v">${fu(stv+way.usd)}</div><div class="k">склад + в дороге</div></div></div>${way.miss?`<div class="k">Для ${way.miss} закупок нет курса доллара, они не вошли в сумму.</div>`:''}`:`<div class="grid c2"><div class="card"><div class="k">Заказов в пути</div><div class="v">${po.length}</div></div><div class="card"><div class="k">Штук в дороге</div><div class="v">${units}</div></div></div>`}
 ${err}
 <div class="bar" style="justify-content:space-between;margin-top:18px"><h3 style="margin:0">В дороге · ${po.length+trP.length}</h3>${A?'<button class="btn o sm" data-act="poedit" data-id="">+ Свой заказ поставщику</button>':''}</div>
 <div class="k">Откройте заказ и нажмите «Отметить, что доехало»: доехавший товар уходит из «в дороге», недоехавший остаётся в дороге и на балансе.</div>
+${A&&po.length?`<div class="card posbar"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" data-poall ${psel.size&&psel.size==po.length?'checked':''}> Выбрать все</label><button class="btn o sm" data-act="poold" data-v="30">Старше 30 дней</button><button class="btn o sm" data-act="poold" data-v="60">Старше 60 дней</button><span class="k">Выбрано: <b>${psel.size}</b>${psel.size?' · на '+fu(po.filter(p=>psel.has(p.id)).reduce((a,p)=>a+(p.left||0),0)):''}</span><button class="btn sm" data-act="pobulk" data-v="received" ${psel.size?'':'disabled'}>✓ Отметить принятыми</button>${psel.size?'<button class="btn o sm" data-act="poclr">Снять выбор</button>':''}</div>`:''}
 ${po.map(poCard).join('')}${trP.map(buy1).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 ${A?`<h3 style="margin-top:22px">Принятые закупки · ${doneP.length}</h3>${doneP.map(buy1).join('')||'<div class="card k">Пока нет</div>'}`:''}
 ${supHist()}${poHist()}`},
@@ -2301,6 +2325,9 @@ document.addEventListener('click',async e=>{
   else if(a=='anday')dayDialog(b.dataset.d);
   else if(a=='cpgrp'){flt.grp=b.dataset.v;draw()}
   else if(a=='cpso'){flt.cso=b.dataset.v;draw()}
+  else if(a=='poold'){const d=+b.dataset.v,td=today();psel.clear();(D.po||[]).forEach(p=>{const od=(p.moment||'').slice(0,10);if(od&&(Date.parse(td)-Date.parse(od))/864e5>d)psel.add(p.id)});draw()}
+  else if(a=='poclr'){psel.clear();draw()}
+  else if(a=='pobulk')run(async()=>{const ids=[...psel];if(!ids.length)return;const sum=(D.po||[]).filter(p=>psel.has(p.id)).reduce((s,p)=>s+(p.left||0),0);if(!confirm('Отметить принятыми '+ids.length+' заказ(ов) на '+fu(sum)+'? Товар уйдёт из «в дороге». Вернуть данные МойСклад можно в карточке заказа.'))return;const r=await api('/api/po-bulk',{ids,action:'received'});psel.clear();toast('Отмечено принятыми: '+r.n);pfd.loaded=false;await load()});
   else if(a=='poedit')poDialog(b.dataset.id);
   else if(a=='sumore')loadSup(false,true);
   else if(a=='sfmore')loadFeed(false,true);
