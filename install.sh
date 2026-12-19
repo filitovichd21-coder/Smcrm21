@@ -752,24 +752,29 @@ async function tgSend(cid,text,who,uname){const ch=db.prepare('SELECT * FROM cha
 /* --- цены с сайта (WooCommerce) --- */
 let SITEST={t:0,n:0,err:'',src:''};
 const decH=s=>String(s||'').replace(/<[^>]+>/g,'').replace(/&#8211;|&ndash;/g,'–').replace(/&#8212;|&mdash;/g,'—').replace(/&amp;/g,'&').replace(/&quot;|&#8221;|&#8220;/g,'"').replace(/&#039;|&#8217;/g,"'").replace(/&nbsp;|&#160;/g,' ').replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(+n)).replace(/\s+/g,' ').trim();
-async function siteSync(){const run=Date.now();let n=0,src='';
+const UA={'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36','Accept-Language':'ru-RU,ru;q=0.9'};
+function parseShop(h){const out=[],seen=new Set();const re=/href="([^"]*\/product\/[^"\/?#]+\/?)"/g;let m;
+  while((m=re.exec(h))){const url=m[1];if(seen.has(url))continue;const seg=h.slice(m.index,m.index+3000);
+    const am=[...seg.matchAll(/woocommerce-Price-amount[^>]*>([\s\S]*?)<\/span>\s*<\/(?:bdi|span)>/g)].map(x=>+decH(x[1]).replace(/[^\d.,]/g,'').replace(',','.')).filter(v=>v>0);
+    let t=(seg.match(/(?:woocommerce-loop-product__title|product-title|product__title|card__title|entry-title)[^>]*>([\s\S]*?)<\//)||[])[1]||(seg.match(/<a[^>]*>([^<]{6,160})<\/a>/)||[])[1]||(seg.match(/alt="([^"]{6,160})"/)||[])[1];
+    if(!t||!am.length)continue;seen.add(url);out.push({url,name:decH(t),price:/<ins/.test(seg.slice(0,1500))?am[Math.min(1,am.length-1)]:am[0],stock:/outofstock|нет в наличии/i.test(seg.slice(0,1500))?0:1})}
+  return out}
+async function siteSync(){const run=Date.now();let n=0,src='',notes=[];
   try{
-    try{for(let p=1;p<=60;p++){const r=await fetch(SITE+'/wp-json/wc/store/v1/products?per_page=100&page='+p,{headers:{Accept:'application/json','User-Agent':'SM-CRM'},signal:AbortSignal.timeout(30000)});
-        if(!r.ok){if(p==1)throw new Error('Store API '+r.status);break}const L=await r.json();if(!Array.isArray(L))throw new Error('Store API: не список');
+    try{for(let p=1;p<=60;p++){const r=await fetch(SITE+'/wp-json/wc/store/v1/products?per_page=100&page='+p,{headers:{Accept:'application/json',...UA},signal:AbortSignal.timeout(30000)});
+        const body=await r.text();if(!r.ok){if(p==1)throw new Error('Store API '+r.status);break}
+        let L;try{L=JSON.parse(body)}catch{throw new Error('Store API отдал не JSON ('+body.slice(0,60).replace(/\s+/g,' ')+')')}
+        if(!Array.isArray(L))throw new Error('Store API: не список');if(p==1&&!L.length)throw new Error('Store API: пустой список');
         tx(()=>{for(const x of L){const pr=x.prices||{},mu=10**(+pr.currency_minor_unit||0),price=pr.price!=null&&pr.price!==''?(+pr.price)/mu:null,reg=pr.regular_price?(+pr.regular_price)/mu:null;
           db.prepare('INSERT OR REPLACE INTO site_products(id,name,price,regular,stock,url,sku,run) VALUES(?,?,?,?,?,?,?,?)').run('w'+x.id,decH(x.name),price||null,reg,x.is_in_stock===false?0:1,x.permalink||'',x.sku||'',run);n++}});
         if(L.length<100)break;await sleep(300)}src='api'}
-    catch(e1){/* запасной путь: страницы каталога */n=0;
-      for(let p=1;p<=60;p++){const r=await fetch(SITE+'/shop/'+(p>1?'page/'+p+'/':''),{headers:{'User-Agent':'Mozilla/5.0 SM-CRM'},signal:AbortSignal.timeout(30000)});if(!r.ok){if(p==1)throw new Error(e1.message+'; каталог '+r.status);break}
-        const h=await r.text(),items=h.split(/<li[^>]*class="[^"]*\bproduct\b/).slice(1);if(!items.length)break;
-        tx(()=>{for(const it of items){const url=(it.match(/href="([^"]*\/product\/[^"]+)"/)||[])[1]||'',t=(it.match(/class="[^"]*(?:woocommerce-loop-product__title|product-title|entry-title)[^"]*"[^>]*>([\s\S]*?)<\/(?:h\d|a|div)>/)||[])[1];if(!t)continue;
-          const am=[...it.matchAll(/woocommerce-Price-amount[^>]*>([\s\S]*?)<\/span>\s*<\/(?:bdi|span)>/g)].map(x=>+decH(x[1]).replace(/[^\d.,]/g,'').replace(/\s/g,'').replace(',','.')).filter(v=>v>0);
-          const price=am.length?(/<ins/.test(it)?am[am.length-1]:am[0]):null;
-          db.prepare('INSERT OR REPLACE INTO site_products(id,name,price,regular,stock,url,sku,run) VALUES(?,?,?,?,?,?,?,?)').run('u'+(url||decH(t)),decH(t),price,am.length>1?Math.max(...am):price,/outofstock/.test(it)?0:1,url,'',run);n++}});
-        if(!/class="[^"]*next/.test(h))break;await sleep(400)}src='html'}
+    catch(e1){notes.push(e1.message);n=0;
+      for(let p=1;p<=80;p++){const r=await fetch(SITE+'/shop/'+(p>1?'page/'+p+'/':''),{headers:UA,signal:AbortSignal.timeout(30000)});if(!r.ok){if(p==1)notes.push('каталог '+r.status);break}
+        const L=parseShop(await r.text());if(!L.length){if(p==1)notes.push('в каталоге не нашёл товары');break}
+        tx(()=>{for(const x of L){db.prepare('INSERT OR REPLACE INTO site_products(id,name,price,regular,stock,url,sku,run) VALUES(?,?,?,?,?,?,?,?)').run('u'+x.url,x.name,x.price,x.price,x.stock,x.url,'',run);n++}});await sleep(400)}src='html'}
     if(n>0)db.prepare('DELETE FROM site_products WHERE run!=?').run(run);
-    SITEST={t:Date.now(),n:db.prepare('SELECT COUNT(*) n FROM site_products').get().n,err:n?'':'товары на сайте не найдены',src};put('site_st',SITEST)}
-  catch(e){SITEST={...get('site_st',{}),err:String(e.message||e).slice(0,160)}}}
+    SITEST={t:Date.now(),n:db.prepare('SELECT COUNT(*) n FROM site_products').get().n,err:n?'':('товары не загрузились: '+notes.join('; ')).slice(0,240),src};put('site_st',SITEST)}
+  catch(e){SITEST={...get('site_st',{}),err:String(e.message||e).slice(0,200)}}}
 /* --- ИИ --- */
 const words=t=>String(t||'').toLowerCase().replace(/ё/g,'е').replace(/[^a-zа-я0-9+ ]/gi,' ').split(/\s+/).filter(w=>w.length>=2);
 function aiContext(cid){
