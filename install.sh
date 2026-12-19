@@ -1112,7 +1112,7 @@ function dataFor(u){
   const stock=get('stock',[]).map(x=>adm?x:{n:x.n,c:x.c,q:x.q,res:x.res,tr:x.tr,p:x.p,days:x.days});
   const cps=db.prepare('SELECT * FROM cps ORDER BY name COLLATE NOCASE').all().map(c=>({...c})).filter(c=>adm||c.type!='supplier');
   const duties=id=>db.prepare('SELECT duties FROM users WHERE id=?').get(id)?.duties||'';
-  const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 ORDER BY id').all().map(x=>adm||x.id==u.id?{...x}:{id:x.id,name:x.name,role:x.role}),tasks:db.prepare('SELECT t.*,cu.name creator_name,au.name assignee_name FROM tasks t LEFT JOIN users cu ON cu.id=t.creator LEFT JOIN users au ON au.id=t.assignee WHERE (COALESCE(t.kind,\'task\')=\'note\' AND t.creator=?) OR (COALESCE(t.kind,\'task\')!=\'note\' AND (?=1 OR t.creator=? OR t.assignee=?)) ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(u.id,u.role=='owner'?1:0,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
+  const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 ORDER BY id').all().map(x=>adm||x.id==u.id?{...x}:{id:x.id,name:x.name,role:x.role}),tasks:db.prepare('SELECT t.*,cu.name creator_name,au.name assignee_name FROM tasks t LEFT JOIN users cu ON cu.id=t.creator LEFT JOIN users au ON au.id=t.assignee WHERE (?=1 OR t.creator=? OR t.assignee=?) ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(u.role=='owner'?1:0,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
   if(adm){d.cpstat=cpStats()}
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
@@ -1258,8 +1258,8 @@ const TS=['todo','doing','done'];
 const TK=['task','note','reminder'],COL=['','y','g','b','p','r'],REP=['','daily','weekly','monthly'];
 function cleanItems(x){let a=x;if(typeof a=='string'){try{a=JSON.parse(a)}catch{a=[]}}if(!Array.isArray(a))return '[]';
   return JSON.stringify(a.slice(0,60).map(i=>({t:str(i&&i.t,160),d:i&&i.d?1:0})).filter(i=>i.t))}
-const canSeeTask=(u,o)=>o.kind=='note'?o.creator==u.id:(u.role=='owner'||o.creator==u.id||o.assignee==u.id);
-const canEditTask=(u,o)=>o.kind=='note'?o.creator==u.id:(u.role=='owner'||o.creator==u.id);
+const canSeeTask=(u,o)=>u.role=='owner'||o.creator==u.id||o.assignee==u.id;
+const canEditTask=(u,o)=>u.role=='owner'||o.creator==u.id;
 function saveTask(u,b){
   const id=+b.id||0,title=str(b.title,200),descr=str(b.descr,3000),due=DATE.test(b.due)?b.due:'',prio=[0,1,2].includes(+b.prio)?+b.prio:1;
   const kind=TK.includes(b.kind)?b.kind:'task',color=COL.includes(b.color)?b.color:'',pinned=b.pinned?1:0,items=cleanItems(b.items);
@@ -1267,11 +1267,10 @@ function saveTask(u,b){
   if(!title)throw new Bad('Напишите заголовок');
   if(rep&&!due)throw new Bad('Для повтора укажите дату');
   let as=+b.assignee||u.id;
-  if(kind=='note')as=u.id;
   const t=db.prepare('SELECT id FROM users WHERE id=? AND active=1').get(as);if(!t)throw new Bad('Сотрудник не найден');
   if(id){
     const o=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!o)throw new Bad('Не найдено',404);
-    if(!canEditTask(u,o))throw new Bad(o.kind=='note'?'Это личная заметка другого сотрудника':'Изменять задачу может только тот, кто её поставил',403);
+    if(!canEditTask(u,o))throw new Bad('Изменять может только автор',403);
     db.prepare('UPDATE tasks SET title=?,descr=?,assignee=?,due=?,prio=?,kind=?,color=?,pinned=?,items=?,due_time=?,repeat=? WHERE id=?').run(title,descr,as,due,prio,kind,color,pinned,items,tm,rep,id);return {id};
   }
   return {id:Number(db.prepare('INSERT INTO tasks(title,descr,assignee,creator,due,prio,status,created,kind,color,pinned,items,due_time,repeat) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(title,descr,as,u.id,due,prio,'todo',Date.now(),kind,color,pinned,items,tm,rep).lastInsertRowid)};
@@ -2016,20 +2015,20 @@ function taskDialog(t,kind){t=t||{prio:1,kind:kind||'task',title:'',color:''};co
 <label>Заголовок<input name="title" required maxlength="200" value="${esc(t.title||'')}"></label>
 <label>Текст<textarea name="descr" rows="3" maxlength="3000">${esc(t.descr||'')}</textarea></label>
 <label>Чек-лист (каждый пункт с новой строки, «✓ » в начале — уже сделано)<textarea name="items" rows="3" placeholder="Позвонить поставщику&#10;Проверить инвойс">${esc(its.map(i=>(i.d?'✓ ':'')+i.t).join('\n'))}</textarea></label>
-<label>Кому <span class="k">(задачу видят только автор, исполнитель и владелец; заметки — только автор)</span><select name="assignee">${D.team.map(u=>`<option value="${u.id}" ${u.id==(t.assignee||D.me.id)?'selected':''}>${u.id==D.me.id?'Себе':esc(u.name)} · ${ROLE[u.role]}</option>`).join('')}</select></label>
+<label>Кому <span class="k">(видят только автор, получатель и владелец)</span><select name="assignee">${D.team.map(u=>`<option value="${u.id}" ${u.id==(t.assignee||D.me.id)?'selected':''}>${u.id==D.me.id?'Себе':esc(u.name)} · ${ROLE[u.role]}</option>`).join('')}</select></label>
 <div class="fg"><label>Дата<input type="date" name="due" value="${esc(t.due||'')}"></label><label>Время<input type="time" name="due_time" value="${esc(t.due_time||'')}"></label></div>
 <div class="fg"><label>Повтор<select name="repeat"><option value="">Не повторять</option><option value="daily" ${t.repeat=='daily'?'selected':''}>Каждый день</option><option value="weekly" ${t.repeat=='weekly'?'selected':''}>Каждую неделю</option><option value="monthly" ${t.repeat=='monthly'?'selected':''}>Каждый месяц</option></select></label><label>Важность<select name="prio">${PR.map((p,i)=>`<option value="${i}" ${i==(t.prio??1)?'selected':''}>${p}</option>`).join('')}</select></label></div>
 <label>Цвет<select name="color">${COLS.map(([v,l])=>`<option value="${v}" ${v==(t.color||'')?'selected':''}>${l}</option>`).join('')}</select></label>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="pinned" style="width:auto" ${t.pinned?'checked':''}> Закрепить сверху</label>`,
   async f=>{const items=String(f.items||'').split('\n').map(x=>x.trim()).filter(Boolean).map(x=>x.startsWith('✓')?{t:x.replace(/^✓\s*/,''),d:1}:{t:x,d:0});
     const r=await api('/api/task',{...f,items,pinned:f.pinned?1:0,id:t.id||0,prio:+f.prio});toast('Сохранено');animNext=false;flt.fresh=r.id;await load()})}
-function note1(t){const A=adm(),who=t.assignee_name||(D.team.find(u=>u.id==t.assignee)||{}).name||'—',can=t.kind=='note'?t.creator==D.me.id:(D.me.role=='owner'||t.creator==D.me.id),its=tItems(t),dn=its.filter(i=>i.d).length,k=KIND[t.kind||'task'],done=t.status=='done',over=tOver(t);
+function note1(t){const A=adm(),who=t.assignee_name||(D.team.find(u=>u.id==t.assignee)||{}).name||'—',can=D.me.role=='owner'||t.creator==D.me.id,its=tItems(t),dn=its.filter(i=>i.d).length,k=KIND[t.kind||'task'],done=t.status=='done',over=tOver(t);
 const nx=t.kind=='note'?[[done?'todo':'done',done?'Вернуть':'В архив']]:t.status=='todo'?[['doing','В работу'],['done','Готово']]:t.status=='doing'?[['done','Готово'],['todo','Вернуть']]:[['todo','Вернуть']];
 return `<div class="note ${t.color?'c-'+t.color:''} ${done?'done':''} ${over?'over':''} ${flt.fresh==t.id?'fresh':''}" data-nid="${t.id}">
 <div class="nh"><span class="ni ${over&&t.kind=='reminder'?'ring':''}">${k[1]}</span><b class="nt">${esc(t.title)}</b>${t.pinned?'<span class="pin" title="Закреплено">📌</span>':''}</div>
 ${t.descr?`<div class="nd">${esc(t.descr)}</div>`:''}
 ${its.length?`<div class="cl"><div class="pg"><i style="width:${Math.round(dn/its.length*100)}%"></i></div>${its.map((i,n)=>`<button class="ck ${i.d?'on':''} ${flt.just==t.id+'-'+n?'just':''}" data-act="tcheck" data-id="${t.id}" data-i="${n}"><span class="bx">${i.d?'✓':''}</span><span class="tx">${esc(i.t)}</span></button>`).join('')}<div class="k">${dn} из ${its.length}</div></div>`:''}
-<div class="nm">${t.due?`<span class="dchip ${over?'o':t.due==today()?'m':''}">${dueLabel(t)}</span>`:''}${t.repeat?`<span class="dchip">↻ ${{daily:'каждый день',weekly:'каждую неделю',monthly:'каждый месяц'}[t.repeat]}</span>`:''}${t.prio==2&&!done?'<span class="tag f">Срочно</span>':''}${t.kind=='task'&&t.status=='doing'?'<span class="dchip">в работе</span>':''}${t.kind!='note'&&(t.assignee!=D.me.id||t.creator!=D.me.id)?`<span class="k">${t.creator==D.me.id?'→ '+esc(t.assignee==D.me.id?'себе':who):'от '+esc(t.creator_name||'—')+(t.assignee!=D.me.id?' → '+esc(who):'')}</span>`:''}</div>
+<div class="nm">${t.due?`<span class="dchip ${over?'o':t.due==today()?'m':''}">${dueLabel(t)}</span>`:''}${t.repeat?`<span class="dchip">↻ ${{daily:'каждый день',weekly:'каждую неделю',monthly:'каждый месяц'}[t.repeat]}</span>`:''}${t.prio==2&&!done?'<span class="tag f">Срочно</span>':''}${t.kind=='task'&&t.status=='doing'?'<span class="dchip">в работе</span>':''}${(t.assignee!=D.me.id||t.creator!=D.me.id)?`<span class="k">${t.creator==D.me.id?'→ '+esc(t.assignee==D.me.id?'себе':who):'от '+esc(t.creator_name||'—')+(t.assignee!=D.me.id?' → '+esc(who):'')}</span>`:''}</div>
 <div class="bar na">${nx.map(([v,l])=>`<button class="btn sm ${v=='done'?'':'o'}" data-act="tstatus" data-id="${t.id}" data-v="${v}">${l}</button>`).join('')}<button class="btn sm o" data-act="tpin" data-id="${t.id}" aria-label="${t.pinned?'Открепить':'Закрепить'}">${t.pinned?'Открепить':'📌'}</button>${can?`<button class="btn sm o" data-act="edittask" data-id="${t.id}">Изменить</button><button class="btn sm o" data-act="deltask" data-id="${t.id}">Удалить</button>`:''}</div></div>`}
 function remBar(){const el=$('#rem');if(!el||!D)return;const n=D.tasks.filter(t=>t.kind=='reminder'&&t.status!='done'&&t.assignee==D.me.id&&t.due&&(t.due<today()||(t.due==today()&&(!t.due_time||t.due_time<=nowHM())))).length;
   el.innerHTML=n?`<button data-act="tab" data-v="task" class="rem"><span class="ring">🔔</span> Напоминаний к выполнению: ${n}</button>`:''}
@@ -2077,7 +2076,7 @@ ${profitBlock()}
 ${an.rows.map(r=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(r.agent||'Без клиента')}</b><div class="k">${esc(r.moment.slice(0,16))} · ${KT[r.kind]} ${esc(r.name)}</div><div class="k">${esc(r.owner)}${r.store?' · '+esc(r.store):''}</div></div><b style="white-space:nowrap">${r.kind=='return'?'−':''}${fu(r.usd)}${r.cur&&r.cur!='USD'?`<div class="k">${fm(r.sum,r.cur)}</div>`:''}</b></div></summary><div class="in">${r.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${i.usd==null?'—':fu(i.usd)}</span></div>`).join('')||'<div class="k">Позиции не загружены</div>'}</div></details>`).join('')}
 ${an.docs&&an.rows.length<an.docs.total?'<div class="bar"><button class="btn o" data-act="anmore">Показать ещё</button></div>':''}`},
 task(){const A=D.me.role=='owner',emp=A?flt.emp||'':'',sh=flt.tshow||'open',kf=flt.tk||'';
-let L=D.tasks.filter(t=>(!emp||t.assignee==emp||t.kind=='note')&&(!kf||(t.kind||'task')==kf));const open=L.filter(t=>t.status!='done'),done=L.filter(t=>t.status=='done');
+let L=D.tasks.filter(t=>(!emp||t.assignee==emp||t.creator==emp)&&(!kf||(t.kind||'task')==kf));const open=L.filter(t=>t.status!='done'),done=L.filter(t=>t.status=='done');
 const cnt=k=>D.tasks.filter(t=>t.status!='done'&&(t.kind||'task')==k).length;
 const sum=A?`<details class="card"><summary style="cursor:pointer"><b>Сотрудники и обязанности</b> <span class="k">нажмите, чтобы раскрыть</span></summary><div class="in" style="padding-top:8px">${D.team.map(u=>{const m=D.tasks.filter(t=>t.assignee==u.id&&t.kind!='note'),o=m.filter(t=>t.status!='done'),ov=o.filter(tOver).length;return `<div class="r"><div><b>${esc(u.name)}</b> <span class="k">${ROLE[u.role]}</span>${u.duties?`<div class="k" style="white-space:pre-wrap">${esc(u.duties)}</div>`:'<div class="k">Обязанности не заданы</div>'}</div><div style="text-align:right"><b>${o.length}</b> <span class="k">открыто</span>${ov?`<div class="w">${ov} просрочено</div>`:''}<div class="k">${m.length-o.length} выполнено</div></div></div>`}).join('')}</div></details>`:(D.me.duties?`<details class="card"><summary style="cursor:pointer"><b>Мои обязанности</b></summary><div class="in" style="padding-top:8px;white-space:pre-wrap">${esc(D.me.duties)}</div></details>`:'');
 const list=(sh=='open'?open:done);
