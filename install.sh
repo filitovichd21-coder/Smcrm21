@@ -641,12 +641,23 @@ async function invoiceParse(u,b){if(!isAdm(u))throw new Bad('Нет прав',40
 /* ---------- Диалоги: Telegram Business + ИИ-ассистент ---------- */
 db.exec(`CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,src TEXT,ext TEXT,name TEXT,uname TEXT,bc TEXT,last_t INTEGER,last_text TEXT,unread INTEGER DEFAULT 0,mode TEXT DEFAULT 'ai',flag TEXT DEFAULT '',human_until INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS msgs(id INTEGER PRIMARY KEY,chat TEXT,dir TEXT,who TEXT,text TEXT,t INTEGER,ext TEXT,uname TEXT);
-CREATE INDEX IF NOT EXISTS i_msgs ON msgs(chat,id);`);
-const TG_API=(E.TG_API||'https://api.telegram.org').replace(/\/$/,''),AI_URL=E.ANTHROPIC_URL||'https://api.anthropic.com/v1/messages';
+CREATE INDEX IF NOT EXISTS i_msgs ON msgs(chat,id);
+CREATE TABLE IF NOT EXISTS tg_admins(tg_id TEXT PRIMARY KEY,uid INTEGER,name TEXT,t INTEGER);
+CREATE TABLE IF NOT EXISTS site_products(id TEXT PRIMARY KEY,name TEXT,price REAL,regular REAL,stock INTEGER,url TEXT,sku TEXT,run INTEGER);`);
+for(const a of ["chats ADD COLUMN cp_id INTEGER","chats ADD COLUMN tone TEXT DEFAULT ''","chats ADD COLUMN bot TEXT DEFAULT 'on'","cps ADD COLUMN tg TEXT DEFAULT ''","cps ADD COLUMN tone TEXT DEFAULT ''","cps ADD COLUMN bot TEXT DEFAULT 'on'"])try{db.exec('ALTER TABLE '+a)}catch{}
+const TG_API=(E.TG_API||'https://api.telegram.org').replace(/\/$/,''),AI_URL=E.ANTHROPIC_URL||'https://api.anthropic.com/v1/messages',SITE=(E.SITE_URL||'https://spacemarket21.com').replace(/\/$/,'');
 const sec=()=>get('secrets',{});
 const tgToken=()=>(E.TG_BOT_TOKEN||sec().tg||'').trim(),aiKey=()=>(E.ANTHROPIC_API_KEY||sec().ai||'').trim();
-const AIDEF={on:1,model:'claude-sonnet-5-5',about:'Space Market — магазин электроники в Москве и Иркутске. Сайт spacemarket21.com.',rules:'',price:'both',delay:6,pause_h:2};
-const aiCfg=()=>({...AIDEF,...get('ai_cfg',{})});
+const ABOUT_DEF=`Space Market (ИП Филитович Д. Е.) — магазин электроники. Сайт spacemarket21.com.
+Магазины: Москва — Багратионовский проезд 7к3, ТЦ «Горбушкин Двор», павильон C2-002; Иркутск — ул. 3 Июля, 3. Работаем 11:00–20:00.
+Контакты: +7 993 944-12-79, Telegram @SpaceMarket21 (Москва), @sm_irkutsk1 (Иркутск).
+Оплата: наличные (цена по акции «Формула выгоды»), QR +3%, карта +7%; онлайн по СБП. Чек присылаем после оплаты.
+Доставка: самовывоз бесплатно (Москва, Иркутск); курьер по Москве в пределах МКАД от 1 000 ₽, за МКАД — индивидуально; курьер по Иркутску от 500 ₽; по России транспортной компанией от 300 ₽. Отправка обычно 1–2 рабочих дня после подтверждения менеджером.
+При получении проверяйте комплектность и внешний вид. Условия гарантии и возврата — на сайте, вопросы по ним решает менеджер.`;
+const STYLE={wholesale:'Это свой человек — оптовый партнёр, с которым мы давно и близко работаем. Общайся неформально, на «ты», по-братски и по-дружески, коротко, разговорным языком, можно лёгкий юмор и смайлик. Без канцелярита и без мата. Не пиши длинных приветствий.',
+  retail:'Это розничный клиент магазина. Общайся официально и вежливо, на «Вы», грамотно, без сленга и фамильярности. Поздоровайся в начале диалога, помоги с выбором, расскажи про оплату и доставку, если уместно.'};
+const AIDEF={on:1,model:'claude-sonnet-5-5',about:ABOUT_DEF,rules:'',price:'both',delay:6,pause_h:2,tone_def:'retail',style_w:STYLE.wholesale,style_r:STYLE.retail,price_w:'ms',price_r:'site'};
+const aiCfg=()=>{const c={...AIDEF,...get('ai_cfg',{})};if(!c.about||/^Space Market — магазин электроники в Москве и Иркутске\. Сайт spacemarket21\.com\.?$/.test(c.about.trim()))c.about=ABOUT_DEF;return c};
 let TG={ok:false,err:'',bot:'',conn:null,last:0};
 async function tg(method,body){const t=tgToken();if(!t)throw new Error('Нет токена бота');
   const r=await fetch(TG_API+'/bot'+t+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(method=='getUpdates'?40000:20000)});
@@ -654,62 +665,142 @@ async function tg(method,body){const t=tgToken();if(!t)throw new Error('Нет �
 const pushMsg=(chat,dir,who,text,ext='',uname='')=>{const t=Date.now();db.prepare('INSERT INTO msgs(chat,dir,who,text,t,ext,uname) VALUES(?,?,?,?,?,?,?)').run(chat,dir,who,String(text||'').slice(0,8000),t,String(ext||''),uname||'');
   db.prepare('UPDATE chats SET last_t=?,last_text=?,unread=unread+? WHERE id=?').run(t,String(text||'').slice(0,200),dir=='in'?1:0,chat)};
 const msgText=m=>m.text||m.caption||(m.photo?'[фото]':m.voice?'[голосовое сообщение]':m.video?'[видео]':m.sticker?'[стикер '+(m.sticker.emoji||'')+']':m.document?'[файл '+(m.document.file_name||'')+']':m.contact?'[контакт '+(m.contact.phone_number||'')+']':m.location?'[геопозиция]':'[сообщение]');
+/* профиль чата: контрагент, стиль, бот вкл/выкл */
+const normTg=s=>String(s||'').trim().replace(/^https?:\/\/t\.me\//i,'').replace(/^@/,'').toLowerCase();
+function chatProfile(ch){const cfg=aiCfg();const cp=ch.cp_id?db.prepare('SELECT * FROM cps WHERE id=?').get(ch.cp_id):null;
+  const tone=ch.tone||cp?.tone||cfg.tone_def||'retail',bot=ch.bot=='off'||cp?.bot=='off'?'off':'on';
+  return {cp:cp?{id:cp.id,name:cp.name,grp:cp.grp||'',tone:cp.tone||'',bot:cp.bot||'on'}:null,tone,bot,toneSrc:ch.tone?'chat':cp?.tone?'cp':'def'}}
+function autoLink(cid){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch||ch.cp_id)return;
+  const keys=[normTg(ch.uname),String(ch.ext)].filter(Boolean);
+  for(const c of db.prepare("SELECT id,tg FROM cps WHERE tg!=''").all()){if(keys.includes(normTg(c.tg))){db.prepare('UPDATE chats SET cp_id=? WHERE id=?').run(c.id,cid);return}}}
+const canAi=ch=>{const p=chatProfile(ch);return aiCfg().on&&aiKey()&&ch.mode=='ai'&&!(ch.human_until>Date.now())&&p.bot=='on'};
 const timers=new Map();
+/* --- панель управления в личке бота --- */
+const tgAdmins=()=>db.prepare('SELECT * FROM tg_admins').all();
+const isTgAdmin=id=>{const c=TG.conn||get('tg_conn',null);return (c&&String(c.user)==String(id))||!!db.prepare('SELECT 1 FROM tg_admins WHERE tg_id=?').get(String(id))};
+const TONE_RU={wholesale:'🤝 опт (на «ты»)',retail:'🛍 розница (на «Вы»)'};
+function chatKb(ch){const p=chatProfile(ch),hum=ch.mode=='human'||ch.human_until>Date.now(),x=ch.ext;
+  return {inline_keyboard:[[hum?{text:'🤖 Вернуть ИИ',callback_data:'ai:'+x}:{text:'✋ Возьму сам',callback_data:'me:'+x},p.bot=='on'?{text:'🚫 Бот не пишет этому',callback_data:'off:'+x}:{text:'✅ Бот может писать',callback_data:'on:'+x}],
+    [{text:(p.tone=='wholesale'?'● ':'')+'🤝 Опт',callback_data:'tw:'+x},{text:(p.tone=='retail'?'● ':'')+'🛍 Розница',callback_data:'tr:'+x},{text:'✔️ Решено',callback_data:'ok:'+x}]]}}
+function chatCard(ch,head){const p=chatProfile(ch),last=db.prepare("SELECT text,who,dir FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 3").all(ch.id).reverse();
+  return `${head?head+'\n':''}<b>${escH(ch.name)}</b>${ch.uname?' @'+escH(ch.uname):''}${p.cp?' · '+escH(p.cp.name):''}\nСтиль: ${TONE_RU[p.tone]} · бот: ${p.bot=='on'?(ch.mode=='human'||ch.human_until>Date.now()?'на паузе':'отвечает'):'не пишет'}${ch.flag?'\n⚠️ '+escH(ch.flag):''}\n\n${last.map(m=>(m.dir=='in'?'👤 ':'↪️ ')+escH(String(m.text).slice(0,300))).join('\n')}`}
+const escH=s=>String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function menuText(){const c=aiCfg(),fl=db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n,un=db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n;
+  return `<b>Панель бота Space Market</b>\nИИ: ${c.on?'✅ отвечает клиентам':'⏸ на паузе (никому не отвечает)'}\nЖдут менеджера: ${fl} · непрочитанных: ${un}\nНовые чаты по умолчанию: ${TONE_RU[c.tone_def]}`}
+const menuKb=()=>({inline_keyboard:[[aiCfg().on?{text:'⏸ Пауза ИИ для всех',callback_data:'pause'}:{text:'▶️ Включить ИИ',callback_data:'resume'}],[{text:'🙋 Ждут менеджера',callback_data:'flags'},{text:'💬 Последние диалоги',callback_data:'last'}],[{text:'🔄 Обновить',callback_data:'menu'}]]});
+async function notifyAdmins(text,kb){const ids=new Set(tgAdmins().map(a=>a.tg_id));const c=TG.conn||get('tg_conn',null);if(c&&c.user)ids.add(String(c.user));
+  for(const id of ids)await tg('sendMessage',{chat_id:+id,text,parse_mode:'HTML',reply_markup:kb,disable_web_page_preview:true}).catch(()=>0)}
+async function tgPrivate(m){const from=m.from||{},txt=String(m.text||'').trim();
+  const st=txt.match(/^\/start(?:\s+(\S+))?/);
+  if(st&&st[1]){const codes=get('tg_codes',{}),c=codes[st[1]];if(c&&c.exp>Date.now()){const u=db.prepare('SELECT id,name FROM users WHERE id=?').get(c.uid);if(u&&(()=>{const r=db.prepare('SELECT role FROM users WHERE id=?').get(u.id);return r&&(r.role=='owner'||r.role=='admin')})()){db.prepare('INSERT OR REPLACE INTO tg_admins(tg_id,uid,name,t) VALUES(?,?,?,?)').run(String(from.id),u.id,u.name,Date.now());delete codes[st[1]];put('tg_codes',codes);
+      return tg('sendMessage',{chat_id:m.chat.id,text:'✅ Готово, '+u.name+'. Сюда будут приходить уведомления, когда клиенту нужен менеджер.\n\n'+menuText(),parse_mode:'HTML',reply_markup:menuKb()})}}
+    return tg('sendMessage',{chat_id:m.chat.id,text:'Код не подошёл или устарел. Получите новый в софте: Диалоги → Подключение и ассистент → Панель в Telegram.'})}
+  if(!isTgAdmin(from.id))return tg('sendMessage',{chat_id:m.chat.id,text:'Это служебный бот Space Market. Напишите нам: @SpaceMarket21'});
+  if(/^\/pause/.test(txt)){put('ai_cfg',{...aiCfg(),on:0})}else if(/^\/resume/.test(txt)){put('ai_cfg',{...aiCfg(),on:1})}
+  return tg('sendMessage',{chat_id:m.chat.id,text:menuText(),parse_mode:'HTML',reply_markup:menuKb()})}
+async function tgCallback(q){const from=q.from||{},d=String(q.data||''),chatId=q.message?.chat?.id;const ans=t=>tg('answerCallbackQuery',{callback_query_id:q.id,text:t||''}).catch(()=>0);
+  if(!isTgAdmin(from.id))return ans('Нет доступа');
+  if(d=='pause'||d=='resume'||d=='menu'){if(d!='menu')put('ai_cfg',{...aiCfg(),on:d=='resume'?1:0});await ans(d=='pause'?'ИИ на паузе':d=='resume'?'ИИ включён':'');
+    return tg('editMessageText',{chat_id:chatId,message_id:q.message.message_id,text:menuText(),parse_mode:'HTML',reply_markup:menuKb()}).catch(()=>0)}
+  if(d=='flags'||d=='last'){await ans();const L=db.prepare(d=='flags'?"SELECT * FROM chats WHERE flag!='' ORDER BY last_t DESC LIMIT 8":"SELECT * FROM chats ORDER BY last_t DESC LIMIT 6").all();
+    if(!L.length)return tg('sendMessage',{chat_id:chatId,text:d=='flags'?'Никто не ждёт менеджера 👍':'Диалогов пока нет'});
+    for(const ch of L)await tg('sendMessage',{chat_id:chatId,text:chatCard(ch),parse_mode:'HTML',reply_markup:chatKb(ch)}).catch(()=>0);return}
+  const mm=d.match(/^(ai|me|off|on|tw|tr|ok):(-?\d+)$/);if(!mm)return ans();
+  const cid='tg:'+mm[2],ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch)return ans('Диалог не найден');
+  const A=mm[1];
+  if(A=='ai')db.prepare("UPDATE chats SET mode='ai',human_until=0 WHERE id=?").run(cid);
+  if(A=='me')db.prepare("UPDATE chats SET mode='human',flag='' WHERE id=?").run(cid);
+  if(A=='off'||A=='on'){db.prepare('UPDATE chats SET bot=? WHERE id=?').run(A,cid);if(ch.cp_id)db.prepare('UPDATE cps SET bot=? WHERE id=?').run(A,ch.cp_id)}
+  if(A=='tw'||A=='tr'){const t=A=='tw'?'wholesale':'retail';db.prepare('UPDATE chats SET tone=? WHERE id=?').run(t,cid);if(ch.cp_id)db.prepare('UPDATE cps SET tone=? WHERE id=?').run(t,ch.cp_id)}
+  if(A=='ok')db.prepare("UPDATE chats SET flag='' WHERE id=?").run(cid);
+  await ans({ai:'ИИ снова отвечает',me:'ИИ молчит в этом чате',off:'Бот не будет писать этому клиенту',on:'Бот может писать',tw:'Стиль: опт',tr:'Стиль: розница',ok:'Отмечено'}[A]);
+  const n=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);
+  await tg('editMessageText',{chat_id:chatId,message_id:q.message.message_id,text:chatCard(n),parse_mode:'HTML',reply_markup:chatKb(n)}).catch(()=>0);
+  if(A=='ai')aiReply(cid).catch(()=>0)}
 async function tgHandle(u){
   if(u.business_connection){const c=u.business_connection;TG.conn={id:c.id,user:c.user?.id,name:[c.user?.first_name,c.user?.last_name].filter(Boolean).join(' '),can:!!(c.can_reply||c.rights?.can_reply),on:c.is_enabled!==false};put('tg_conn',TG.conn);return}
-  const m=u.business_message||u.edited_business_message;if(!m){
-    if(u.message&&u.message.chat?.type=='private'&&u.message.text=='/start')await tg('sendMessage',{chat_id:u.message.chat.id,text:'Это служебный бот Space Market. Напишите нам в личные сообщения.'}).catch(()=>0);return}
+  if(u.callback_query)return tgCallback(u.callback_query);
+  const m=u.business_message||u.edited_business_message;if(!m){if(u.message&&u.message.chat?.type=='private')await tgPrivate(u.message).catch(e=>console.error('tg priv',e.message));return}
   if(u.edited_business_message)return;
   const conn=TG.conn||get('tg_conn',null),cid='tg:'+m.chat.id,mine=conn&&m.from&&m.from.id==conn.user;
   const nm=[m.chat.first_name,m.chat.last_name].filter(Boolean).join(' ')||m.chat.title||('Чат '+m.chat.id);
   db.prepare("INSERT INTO chats(id,src,ext,name,uname,bc,last_t) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,uname=excluded.uname,bc=excluded.bc").run(cid,'tg',String(m.chat.id),nm,m.chat.username||'',m.business_connection_id||'',Date.now());
+  autoLink(cid);
   if(mine){if(m.via_bot||m.sender_business_bot||db.prepare('SELECT 1 FROM msgs WHERE chat=? AND ext=?').get(cid,String(m.message_id)))return;
     pushMsg(cid,'out','owner',msgText(m),m.message_id,conn.name||'Владелец');
     const h=aiCfg().pause_h;if(h>0)db.prepare('UPDATE chats SET human_until=? WHERE id=?').run(Date.now()+h*36e5,cid);return}
   pushMsg(cid,'in','client',msgText(m),m.message_id,nm);
   const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);
-  if(aiCfg().on&&aiKey()&&ch.mode=='ai'&&!(ch.human_until>Date.now())){clearTimeout(timers.get(cid));timers.set(cid,setTimeout(()=>{timers.delete(cid);aiReply(cid).catch(e=>console.error('ai',e.message))},Math.max(1,+aiCfg().delay||6)*1000))}
+  if(canAi(ch)){clearTimeout(timers.get(cid));timers.set(cid,setTimeout(()=>{timers.delete(cid);aiReply(cid).catch(e=>console.error('ai',e.message))},Math.max(1,+aiCfg().delay||6)*1000))}
 }
 async function tgLoop(){let off=get('tg_off',0);
   for(;;){if(!tgToken()){TG.ok=false;await sleep(3000);continue}
     try{if(!TG.bot){const me=await tg('getMe');TG.bot=me.username;TG.biz=!!me.can_connect_to_business;TG.ok=true;TG.err=''}
-      const ups=await tg('getUpdates',{offset:off,timeout:30,allowed_updates:['message','business_connection','business_message','edited_business_message']});TG.ok=true;TG.err='';TG.last=Date.now();
+      const ups=await tg('getUpdates',{offset:off,timeout:30,allowed_updates:['message','callback_query','business_connection','business_message','edited_business_message']});TG.ok=true;TG.err='';TG.last=Date.now();
       for(const u of ups){off=u.update_id+1;put('tg_off',off);try{await tgHandle(u)}catch(e){console.error('tg upd',e.message)}}}
     catch(e){TG.ok=false;TG.err=String(e.message||e).slice(0,160);if(/Unauthorized|Not Found/i.test(TG.err))TG.bot='';await sleep(/Conflict/.test(TG.err)?3000:8000)}}}
 async function tgSend(cid,text,who,uname){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch)throw new Bad('Диалог не найден',404);
   const conn=TG.conn||get('tg_conn',null);const bc=ch.bc||conn?.id;if(!bc)throw new Bad('Бот не подключён к рабочему аккаунту (Telegram для бизнеса → Чат-боты)');
   let r;try{r=await tg('sendMessage',{business_connection_id:bc,chat_id:+ch.ext,text:String(text).slice(0,4000)})}catch(e){throw new Bad('Telegram не принял сообщение: '+e.message)}
   pushMsg(cid,'out',who,text,r?.message_id||'',uname);return r}
+/* --- цены с сайта (WooCommerce) --- */
+let SITEST={t:0,n:0,err:'',src:''};
+const decH=s=>String(s||'').replace(/<[^>]+>/g,'').replace(/&#8211;|&ndash;/g,'–').replace(/&#8212;|&mdash;/g,'—').replace(/&amp;/g,'&').replace(/&quot;|&#8221;|&#8220;/g,'"').replace(/&#039;|&#8217;/g,"'").replace(/&nbsp;|&#160;/g,' ').replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(+n)).replace(/\s+/g,' ').trim();
+async function siteSync(){const run=Date.now();let n=0,src='';
+  try{
+    try{for(let p=1;p<=60;p++){const r=await fetch(SITE+'/wp-json/wc/store/v1/products?per_page=100&page='+p,{headers:{Accept:'application/json','User-Agent':'SM-CRM'},signal:AbortSignal.timeout(30000)});
+        if(!r.ok){if(p==1)throw new Error('Store API '+r.status);break}const L=await r.json();if(!Array.isArray(L))throw new Error('Store API: не список');
+        tx(()=>{for(const x of L){const pr=x.prices||{},mu=10**(+pr.currency_minor_unit||0),price=pr.price!=null&&pr.price!==''?(+pr.price)/mu:null,reg=pr.regular_price?(+pr.regular_price)/mu:null;
+          db.prepare('INSERT OR REPLACE INTO site_products(id,name,price,regular,stock,url,sku,run) VALUES(?,?,?,?,?,?,?,?)').run('w'+x.id,decH(x.name),price||null,reg,x.is_in_stock===false?0:1,x.permalink||'',x.sku||'',run);n++}});
+        if(L.length<100)break;await sleep(300)}src='api'}
+    catch(e1){/* запасной путь: страницы каталога */n=0;
+      for(let p=1;p<=60;p++){const r=await fetch(SITE+'/shop/'+(p>1?'page/'+p+'/':''),{headers:{'User-Agent':'Mozilla/5.0 SM-CRM'},signal:AbortSignal.timeout(30000)});if(!r.ok){if(p==1)throw new Error(e1.message+'; каталог '+r.status);break}
+        const h=await r.text(),items=h.split(/<li[^>]*class="[^"]*\bproduct\b/).slice(1);if(!items.length)break;
+        tx(()=>{for(const it of items){const url=(it.match(/href="([^"]*\/product\/[^"]+)"/)||[])[1]||'',t=(it.match(/class="[^"]*(?:woocommerce-loop-product__title|product-title|entry-title)[^"]*"[^>]*>([\s\S]*?)<\/(?:h\d|a|div)>/)||[])[1];if(!t)continue;
+          const am=[...it.matchAll(/woocommerce-Price-amount[^>]*>([\s\S]*?)<\/span>\s*<\/(?:bdi|span)>/g)].map(x=>+decH(x[1]).replace(/[^\d.,]/g,'').replace(/\s/g,'').replace(',','.')).filter(v=>v>0);
+          const price=am.length?(/<ins/.test(it)?am[am.length-1]:am[0]):null;
+          db.prepare('INSERT OR REPLACE INTO site_products(id,name,price,regular,stock,url,sku,run) VALUES(?,?,?,?,?,?,?,?)').run('u'+(url||decH(t)),decH(t),price,am.length>1?Math.max(...am):price,/outofstock/.test(it)?0:1,url,'',run);n++}});
+        if(!/class="[^"]*next/.test(h))break;await sleep(400)}src='html'}
+    if(n>0)db.prepare('DELETE FROM site_products WHERE run!=?').run(run);
+    SITEST={t:Date.now(),n:db.prepare('SELECT COUNT(*) n FROM site_products').get().n,err:n?'':'товары на сайте не найдены',src};put('site_st',SITEST)}
+  catch(e){SITEST={...get('site_st',{}),err:String(e.message||e).slice(0,160)}}}
 /* --- ИИ --- */
-const words=t=>String(t||'').toLowerCase().replace(/[^a-zа-яё0-9+ ]/gi,' ').split(/\s+/).filter(w=>w.length>=2);
+const words=t=>String(t||'').toLowerCase().replace(/ё/g,'е').replace(/[^a-zа-я0-9+ ]/gi,' ').split(/\s+/).filter(w=>w.length>=2);
 function aiContext(cid){
-  const cfg=aiCfg(),rub=effRate('RUB'),hist=db.prepare('SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 30').all(cid).reverse();
+  const cfg=aiCfg(),rub=effRate('RUB'),ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid),prof=chatProfile(ch),hist=db.prepare('SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 30').all(cid).reverse();
   const q=new Set(words(hist.filter(m=>m.dir=='in').slice(-6).map(m=>m.text).join(' ')));
+  const score=n=>{let s=0;for(const x of words(n))if(q.has(x))s+=x.length>3?2:1;return s};
+  const psrc=prof.tone=='wholesale'?cfg.price_w:cfg.price_r;
   const stock=get('stock',[]),tr=new Map();for(const r of db.prepare("SELECT i.name,SUM(i.wait) w,MIN(NULLIF(p.eta,'')) eta FROM ms_po_items i JOIN ms_po p ON p.id=i.doc WHERE p.applicable=1 AND COALESCE(p.stype,'') NOT IN ('Successful','Unsuccessful') AND i.wait>0 GROUP BY i.name").all())tr.set(r.name,r);
   const names=new Set([...stock.map(x=>x.n),...tr.keys()]);
-  const score=n=>{const w=words(n);let s=0;for(const x of w)if(q.has(x))s+=x.length>3?2:1;return s};
-  const pr=p=>!p?'цена не указана':cfg.price=='usd'?Math.round(p)+' $':cfg.price=='rub'&&rub?Math.round(p*rub/10)*10+' ₽':(Math.round(p)+' $'+(rub?' / '+(Math.round(p*rub/10)*10).toLocaleString('ru-RU')+' ₽':''));
-  let L=[...names].map(n=>({n,s:score(n)})).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,60);
-  if(!L.length)L=stock.filter(x=>x.q>0).sort((a,b)=>b.q-a.q).slice(0,25).map(x=>({n:x.n}));
+  const pr=p=>!p?'цену уточнит менеджер':cfg.price=='usd'?Math.round(p)+' $':cfg.price=='rub'&&rub?(Math.round(p*rub/10)*10).toLocaleString('ru-RU')+' ₽':(Math.round(p)+' $'+(rub?' / '+(Math.round(p*rub/10)*10).toLocaleString('ru-RU')+' ₽':''));
+  let L=[...names].map(n=>({n,s:score(n)})).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,50);
+  if(!L.length)L=stock.filter(x=>x.q>0).sort((a,b)=>b.q-a.q).slice(0,20).map(x=>({n:x.n}));
   const sm=new Map(stock.map(x=>[x.n,x]));
-  const lines=L.map(({n})=>{const s=sm.get(n),t=tr.get(n),q=s?Math.max(0,(s.q||0)-(s.res||0)):0;return `- ${n} | в наличии: ${q} шт. | цена: ${pr(s&&s.p)}${t?` | в пути: ${t.w} шт.${t.eta?', ожидаем '+t.eta.split('-').reverse().join('.'):''}`:''}`});
-  return {cfg,hist,lines,rub};
+  const showMs=psrc=='ms'||psrc=='both';
+  const lines=L.map(({n})=>{const s=sm.get(n),t=tr.get(n),qq=s?Math.max(0,(s.q||0)-(s.res||0)):0;return `- ${n} | в наличии: ${qq} шт.${showMs?' | цена: '+pr(s&&s.p):''}${t?` | в пути: ${t.w} шт.${t.eta?', ожидаем '+t.eta.split('-').reverse().join('.'):''}`:''}`});
+  let site=[];if(psrc=='site'||psrc=='both'){site=db.prepare('SELECT name,price,stock,url FROM site_products').all().map(x=>({...x,s:score(x.name)})).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,30)}
+  return {cfg,hist,lines,rub,prof,psrc,site,ch};
 }
 async function aiAsk(cid){
-  const key=aiKey();if(!key)throw new Bad('Не задан ключ Claude API (Кабинет → Ассистент)');
-  const {cfg,hist,lines,rub}=aiContext(cid);if(!hist.length)throw new Bad('В диалоге нет сообщений');
-  const ch=db.prepare('SELECT name FROM chats WHERE id=?').get(cid);
-  const system=`Ты — менеджер по продажам. Отвечаешь клиенту в Telegram от имени компании, по-русски, коротко и вежливо, как живой человек (без «Я ИИ»). Сегодня ${today()}.
-О компании: ${cfg.about}
-${cfg.rules?'Правила компании: '+cfg.rules+'\n':''}Строгие правила:
-1. Наличие, цены и сроки бери ТОЛЬКО из списка товаров ниже. Ничего не придумывай. Если нужного товара нет в списке — скажи, что уточнишь, и передай менеджеру.
-2. Если товара нет в наличии, но он в пути — назови ожидаемую дату и предложи резерв (резерв подтверждает менеджер).
-3. Не обещай скидки, не торгуйся, не решай вопросы гарантии, возвратов, брака, жалоб, оплаты частями, доставки с особыми условиями — в этих случаях вежливо скажи, что менеджер ответит в ближайшее время, и поставь handoff=true.
-4. Если клиент просит оформить покупку или резерв — уточни модель, цвет, память, количество и способ получения, затем handoff=true, чтобы менеджер подтвердил.
-5. Не раскрывай себестоимость, поставщиков и внутренние данные. Не ставь ссылки, которых нет выше.
-${rub?'Курс для пересчёта: 1 $ = '+rub+' ₽.':''}
-Товары (наличие сейчас):
-${lines.join('\n')||'(список пуст)'}
+  const key=aiKey();if(!key)throw new Bad('Не задан ключ Claude API (Диалоги → Подключение и ассистент)');
+  const {cfg,hist,lines,rub,prof,psrc,site,ch}=aiContext(cid);if(!hist.length)throw new Bad('В диалоге нет сообщений');
+  const W=prof.tone=='wholesale';
+  const system=`Ты — менеджер по продажам Space Market и отвечаешь клиенту в Telegram от имени компании, как живой человек (никогда не говори, что ты ИИ или бот). Пиши по-русски. Сегодня ${today()}.
+КЛИЕНТ: ${ch.name}${ch.uname?' (@'+ch.uname+')':''}${prof.cp?', в нашей базе: '+prof.cp.name:''}. Тип: ${W?'оптовый партнёр (свой)':'розничный покупатель'}.
+СТИЛЬ ОБЩЕНИЯ: ${W?cfg.style_w:cfg.style_r}
+О КОМПАНИИ: ${cfg.about}
+${cfg.rules?'ПРАВИЛА КОМПАНИИ: '+cfg.rules+'\n':''}СТРОГИЕ ПРАВИЛА:
+1. Наличие, цены и сроки бери ТОЛЬКО из данных ниже. Ничего не придумывай. Нет нужного товара в данных — скажи, что уточнишь, и поставь handoff=true.
+2. ${psrc=='site'?'Цены называй только по сайту (раздел «Цены на сайте»). Если товара нет на сайте или цена не указана — цену уточнит менеджер (handoff=true).':psrc=='ms'?'Цены называй только из складского списка.':psrc=='none'?'Цены сам не называй — скажи, что менеджер пришлёт актуальный прайс, и поставь handoff=true.':'Для цены используй сайт, если товар там есть, иначе складской список.'}
+3. Нет в наличии, но едет — назови ожидаемую дату и предложи резерв (резерв подтверждает менеджер).
+4. Скидки, торг, гарантия, возврат, брак, жалобы, рассрочка, особые условия доставки — не решай сам: скажи, что менеджер ответит в ближайшее время, handoff=true.
+5. Клиент хочет купить или зарезервировать — уточни модель, цвет, память, количество и способ получения, затем handoff=true.
+6. Не раскрывай себестоимость, поставщиков и внутренние данные. Ответ — 1–4 коротких предложения.
+${rub&&psrc!='site'?'Курс для пересчёта: 1 $ = '+rub+' ₽.':''}
+СКЛАД (наличие сейчас):
+${lines.join('\n')||'(нет данных)'}
+${psrc=='site'||psrc=='both'?'ЦЕНЫ НА САЙТЕ spacemarket21.com (розница, ₽):\n'+(site.map(x=>`- ${x.name} | ${x.price?Math.round(x.price).toLocaleString('ru-RU')+' ₽':'цена по запросу'}${x.stock?'':' | на сайте нет в наличии'}`).join('\n')||'(подходящих товаров на сайте не найдено)'):''}
 Ответь СТРОГО одним JSON-объектом без пояснений: {"reply":"текст клиенту","handoff":true|false,"reason":"кратко для менеджера, почему нужен менеджер (или пусто)"}`;
   const msgs=[];for(const m of hist){const role=m.dir=='in'?'user':'assistant';const t=m.text||'…';if(msgs.length&&msgs[msgs.length-1].role==role)msgs[msgs.length-1].content+='\n'+t;else msgs.push({role,content:t})}
   if(msgs[0]?.role!='user')msgs.unshift({role:'user',content:'(начало диалога)'});
@@ -720,27 +811,39 @@ ${lines.join('\n')||'(список пуст)'}
   let o;try{o=JSON.parse(txt.slice(txt.indexOf('{'),txt.lastIndexOf('}')+1))}catch{o={reply:txt,handoff:false}}
   return {reply:String(o.reply||'').trim(),handoff:!!o.handoff,reason:String(o.reason||'').slice(0,300)};
 }
-async function aiReply(cid){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch||ch.mode!='ai'||ch.human_until>Date.now()||!aiCfg().on)return;
+async function aiReply(cid){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);if(!ch||!canAi(ch))return;
   const last=db.prepare('SELECT dir FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 1').get(cid);if(!last||last.dir!='in')return;
   let a;try{a=await aiAsk(cid)}catch(e){db.prepare('UPDATE chats SET flag=? WHERE id=?').run('ИИ не ответил: '+String(e.message).slice(0,120),cid);return}
   if(a.reply)await tgSend(cid,a.reply,'ai','Ассистент').catch(e=>db.prepare('UPDATE chats SET flag=? WHERE id=?').run(String(e.message).slice(0,150),cid));
-  if(a.handoff)db.prepare('UPDATE chats SET flag=? WHERE id=?').run('Нужен менеджер'+(a.reason?': '+a.reason:''),cid);
+  if(a.handoff){const was=ch.flag;db.prepare('UPDATE chats SET flag=? WHERE id=?').run('Нужен менеджер'+(a.reason?': '+a.reason:''),cid);
+    if(!was){const n=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);notifyAdmins(chatCard(n,'🙋 <b>Нужен менеджер</b>'),chatKb(n)).catch(()=>0)}}
 }
 function chatList(q){const s=String(q.get('q')||'').slice(0,60).replace(/[%_]/g,''),f=q.get('f')||'';
   let W='1=1',a=[];if(s){W+=' AND (name LIKE ? OR uname LIKE ? OR last_text LIKE ?)';a.push('%'+s+'%','%'+s+'%','%'+s+'%')}
   if(f=='flag')W+=" AND flag!=''";if(f=='unread')W+=' AND unread>0';if(f=='human')W+=" AND (mode='human' OR human_until>"+Date.now()+")";
-  return {rows:db.prepare(`SELECT * FROM chats WHERE ${W} ORDER BY last_t DESC LIMIT 300`).all(...a).map(x=>({...x})),
+  return {rows:db.prepare(`SELECT * FROM chats WHERE ${W} ORDER BY last_t DESC LIMIT 300`).all(...a).map(x=>({...x,...chatProfile(x)})),
     cnt:{all:db.prepare('SELECT COUNT(*) n FROM chats').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n,unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n}}}
 function chatOne(id,read){const ch=db.prepare('SELECT * FROM chats WHERE id=?').get(String(id||''));if(!ch)throw new Bad('Диалог не найден',404);if(read)db.prepare('UPDATE chats SET unread=0 WHERE id=?').run(ch.id);
-  return {...ch,unread:read?0:ch.unread,msgs:db.prepare('SELECT * FROM (SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 300) ORDER BY id').all(ch.id).map(x=>({...x}))}}
-function aiStatus(u){const c=aiCfg(),conn=TG.conn||get('tg_conn',null),s=sec(),mask=v=>v?'…'+v.slice(-4):'';
-  return {tg:{token:!!tgToken(),env:!!E.TG_BOT_TOKEN,ok:TG.ok,err:TG.err,bot:TG.bot,biz:TG.biz,conn,mask:u.role=='owner'?mask(tgToken()):''},ai:{key:!!aiKey(),env:!!E.ANTHROPIC_API_KEY,mask:u.role=='owner'?mask(aiKey()):''},cfg:c}}
+  return {...ch,...chatProfile(ch),unread:read?0:ch.unread,msgs:db.prepare('SELECT * FROM (SELECT * FROM msgs WHERE chat=? ORDER BY id DESC LIMIT 300) ORDER BY id').all(ch.id).map(x=>({...x}))}}
+function chatSet(u,b){const id=str(b.id,64),ch=db.prepare('SELECT * FROM chats WHERE id=?').get(id);if(!ch)throw new Bad('Диалог не найден',404);
+  if(b.cp_id!==undefined){if(!isAdm(u))throw new Bad('Нет прав',403);const cp=+b.cp_id?db.prepare('SELECT id,tg FROM cps WHERE id=?').get(+b.cp_id):null;if(+b.cp_id&&!cp)throw new Bad('Контрагент не найден');
+    db.prepare('UPDATE chats SET cp_id=? WHERE id=?').run(cp?cp.id:null,id);if(cp&&!cp.tg)db.prepare('UPDATE cps SET tg=? WHERE id=?').run(ch.uname?'@'+ch.uname:ch.ext,cp.id)}
+  if(b.tone!==undefined){const t=['wholesale','retail'].includes(b.tone)?b.tone:'';db.prepare('UPDATE chats SET tone=? WHERE id=?').run(t,id);const c2=db.prepare('SELECT cp_id FROM chats WHERE id=?').get(id);if(b.both&&c2.cp_id&&isAdm(u))db.prepare('UPDATE cps SET tone=? WHERE id=?').run(t,c2.cp_id)}
+  if(b.bot!==undefined){const v=b.bot=='off'?'off':'on';db.prepare('UPDATE chats SET bot=? WHERE id=?').run(v,id);const c2=db.prepare('SELECT cp_id FROM chats WHERE id=?').get(id);if(c2.cp_id&&isAdm(u))db.prepare('UPDATE cps SET bot=? WHERE id=?').run(v,c2.cp_id)}
+  return chatOne(id,true)}
+function aiStatus(u){const c=aiCfg(),conn=TG.conn||get('tg_conn',null),mask=v=>v?'…'+v.slice(-4):'';const ss=SITEST.t?SITEST:get('site_st',SITEST);
+  return {tg:{token:!!tgToken(),env:!!E.TG_BOT_TOKEN,ok:TG.ok,err:TG.err,bot:TG.bot,biz:TG.biz,conn,mask:u.role=='owner'?mask(tgToken()):''},ai:{key:!!aiKey(),env:!!E.ANTHROPIC_API_KEY,mask:u.role=='owner'?mask(aiKey()):''},cfg:c,
+    site:{...ss,url:SITE},admins:tgAdmins().map(a=>({name:a.name,t:a.t})),me_linked:!!db.prepare('SELECT 1 FROM tg_admins WHERE uid=?').get(u.id)}}
 async function aiSettings(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);
-  const c=aiCfg();if(b.cfg){const x=b.cfg;put('ai_cfg',{...c,on:x.on?1:0,model:str(x.model,60)||AIDEF.model,about:str(x.about,3000),rules:str(x.rules,3000),price:['usd','rub','both'].includes(x.price)?x.price:'both',delay:Math.min(60,Math.max(1,+x.delay||6)),pause_h:Math.min(72,Math.max(0,+x.pause_h||0))})}
+  const c=aiCfg();if(b.cfg){const x=b.cfg,P=['site','ms','both','none'];put('ai_cfg',{...c,on:x.on?1:0,model:str(x.model,60)||AIDEF.model,about:str(x.about,4000),rules:str(x.rules,3000),price:['usd','rub','both'].includes(x.price)?x.price:'both',delay:Math.min(60,Math.max(1,+x.delay||6)),pause_h:Math.min(72,Math.max(0,+x.pause_h||0)),
+    tone_def:x.tone_def=='wholesale'?'wholesale':'retail',style_w:str(x.style_w,2000)||STYLE.wholesale,style_r:str(x.style_r,2000)||STYLE.retail,price_w:P.includes(x.price_w)?x.price_w:'ms',price_r:P.includes(x.price_r)?x.price_r:'site'})}
   if(b.tg!==undefined||b.ai!==undefined){if(u.role!='owner')throw new Bad('Ключи меняет только владелец',403);const s=sec();
     if(b.tg!==undefined){const t=String(b.tg).trim();if(t&&!/^\d{5,}:[\w-]{30,}$/.test(t))throw new Bad('Это не похоже на токен бота. Он выглядит как 123456789:AA…');s.tg=t;TG.bot='';TG.err=''}
     if(b.ai!==undefined){const k=String(b.ai).trim();if(k&&!/^sk-ant-/.test(k))throw new Bad('Ключ Claude начинается с sk-ant-');s.ai=k}
     put('secrets',s)}
+  if(b.site_sync){await siteSync()}
+  if(b.link){const code=crypto.randomBytes(6).toString('hex'),codes=get('tg_codes',{});for(const k of Object.keys(codes))if(codes[k].exp<Date.now())delete codes[k];codes[code]={uid:u.id,exp:Date.now()+15*60000};put('tg_codes',codes);return {...aiStatus(u),code}}
+  if(b.unlink)db.prepare('DELETE FROM tg_admins WHERE uid=?').run(u.id);
   return aiStatus(u)}
 TG.conn=get('tg_conn',null);
 /* ---------- ИИ-ассистент по данным софта (инструменты) ---------- */
@@ -1062,8 +1165,9 @@ function saveCp(u,b){
   let type=['client','supplier','both'].includes(b.type)?b.type:'client';
   if(!isAdm(u)){if(id)throw new Bad('Менеджер может только добавлять контрагентов',403);type='client'}
   const phone=str(b.phone,40),note=str(b.note,500),grp=isAdm(u)&&GRP.includes(b.grp)?b.grp:'';
-  if(id){if(!db.prepare('SELECT id FROM cps WHERE id=?').get(id))throw new Bad('Контрагент не найден',404);db.prepare('UPDATE cps SET name=?,type=?,phone=?,note=?,grp=? WHERE id=?').run(name,type,phone,note,grp,id);return {id}}
-  return {id:Number(db.prepare('INSERT INTO cps(name,type,phone,note,created,grp) VALUES(?,?,?,?,?,?)').run(name,type,phone,note,Date.now(),grp).lastInsertRowid)};
+  const old=id?db.prepare('SELECT tg,tone,bot FROM cps WHERE id=?').get(id)||{}:{};const ctg=b.tg===undefined?(old.tg||''):str(b.tg,80),ctone=b.tone===undefined?(old.tone||''):(['wholesale','retail'].includes(b.tone)?b.tone:''),cbot=b.bot===undefined?(old.bot||'on'):(b.bot=='off'?'off':'on');
+  if(id){if(!db.prepare('SELECT id FROM cps WHERE id=?').get(id))throw new Bad('Контрагент не найден',404);db.prepare('UPDATE cps SET name=?,type=?,phone=?,note=?,grp=?,tg=?,tone=?,bot=? WHERE id=?').run(name,type,phone,note,grp,ctg,ctone,cbot,id);return {id}}
+  return {id:Number(db.prepare('INSERT INTO cps(name,type,phone,note,created,grp,tg,tone,bot) VALUES(?,?,?,?,?,?,?,?,?)').run(name,type,phone,note,Date.now(),grp,ctg,ctone,cbot).lastInsertRowid)};
 }
 function saveDebt(u,b){
   if(!isAdm(u))throw new Bad('Нет прав',403);
@@ -1234,6 +1338,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/chat')return j(200,chatOne(url.searchParams.get('id'),url.searchParams.get('read')=='1'));
     if(p=='/api/chat-send'&&POST){const b=await json(q),t=str(b.text,4000);if(!t)throw new Bad('Пустое сообщение');await tgSend(str(b.id,64),t,'staff',me.name);if(b.take)db.prepare("UPDATE chats SET mode='human' WHERE id=?").run(str(b.id,64));db.prepare("UPDATE chats SET flag='',unread=0 WHERE id=?").run(str(b.id,64));return j(200,chatOne(str(b.id,64),true))}
     if(p=='/api/chat-mode'&&POST){const b=await json(q),id=str(b.id,64);if(!['ai','human'].includes(b.mode))throw new Bad('Неверный режим');db.prepare("UPDATE chats SET mode=?,human_until=0"+(b.clear?",flag=''":"")+" WHERE id=?").run(b.mode,id);if(b.mode=='ai'&&b.reply)aiReply(id).catch(()=>0);return j(200,chatOne(id,true))}
+    if(p=='/api/chat-set'&&POST)return j(200,chatSet(me,await json(q)));
     if(p=='/api/chat-flag'&&POST){const b=await json(q);db.prepare("UPDATE chats SET flag='' WHERE id=?").run(str(b.id,64));return j(200,{ok:1})}
     if(p=='/api/chat-draft'&&POST){const b=await json(q);return j(200,await aiAsk(str(b.id,64)))}
     if(p=='/api/ai'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,POST?await aiSettings(me,await json(q)):aiStatus(me))}
@@ -1286,7 +1391,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
-sync();setInterval(sync,SYNC_MIN*60000);tgLoop();rapiraSync();setInterval(rapiraSync,5*60000);
+sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);
 SM_EOF
 cat > package.json <<'SM_EOF'
 {"name":"sm-crm","version":"1.0.0","type":"module","private":true,"scripts":{"start":"node server.js"}}
@@ -1550,9 +1655,11 @@ async function asAsk(q){q=String(q||'').trim();if(!q||AS.busy)return;const t=$('
   catch(e){AS.msgs.push({role:'assistant',content:'⚠️ '+e.message,err:1})}AS.busy=false;asMsgs()}
 function asBtn(){if($('#asb'))return;const b=document.createElement('button');b.id='asb';b.className='asb';b.title='ИИ-ассистент';b.setAttribute('aria-label','ИИ-ассистент');b.textContent='✨';b.onclick=()=>{AS.open=!AS.open;asRender()};document.body.appendChild(b)}
 let ui={so:false,po:false};
+const PSRC=v=>[['site','С сайта (₽)'],['ms','Со склада МойСклад'],['both','Сайт, а если нет — склад'],['none','Не называть, прайс пришлёт менеджер']].map(([k,t])=>`<option value="${k}" ${v==k?'selected':''}>${t}</option>`).join('');
+const TONE={wholesale:'🤝 Опт',retail:'🛍 Розница'};
 let cht={rows:[],cnt:{},q:'',f:'',cur:null,loaded:false,busy:false,st:null,draft:'',drafting:false,tm:null};
 const tago=t=>{if(!t)return'';const d=(Date.now()-t)/6e4;return d<1?'сейчас':d<60?Math.round(d)+' мин':d<1440?new Date(t).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):new Date(t).toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'})};
-async function loadChats(){cht.busy=true;try{const r=await api('/api/chats?q='+encodeURIComponent(cht.q)+'&f='+cht.f);cht.rows=r.rows;cht.cnt=r.cnt;if(adm()&&!cht.st)cht.st=await api('/api/ai');
+async function loadChats(){cht.busy=true;try{const r=await api('/api/chats?q='+encodeURIComponent(cht.q)+'&f='+cht.f);cht.rows=r.rows;cht.cnt=r.cnt;if(adm()&&(!cht.st||!cht.stT||Date.now()-cht.stT>15000)){const a=document.activeElement;if(!(a&&a.id&&/^ai/.test(a.id))){cht.st=await api('/api/ai');cht.stT=Date.now()}}
   if(cht.cur){const was=cht.cur.msgs.length;cht.cur=await api('/api/chat?read=1&id='+encodeURIComponent(cht.cur.id));if(cht.cur.msgs.length!=was)cht.scroll=1}}catch(_){}cht.loaded=true;cht.busy=false;if(tab=='chat')chDraw()}
 function chDraw(){const t=$('#chtxt'),v=t?t.value:null;if(v!=null)cht.draft=v;draw();const m=$('#chm');if(m&&cht.scroll){m.scrollTop=m.scrollHeight;cht.scroll=0}}
 function chtPoll(){if(cht.tm)return;cht.tm=setInterval(()=>{if(tab!='chat'){clearInterval(cht.tm);cht.tm=null;return}const a=document.activeElement;if(a&&a.id&&/^ai/.test(a.id))return;if(!document.hidden&&!cht.busy)loadChats()},5000)}
@@ -1624,6 +1731,7 @@ function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.text
   const rr=$('#rr-'+f);if(rr){rr.hidden=o.cur=='USD';rr.firstChild.textContent='Курс для этого документа, '+(SYM[o.cur]||o.cur)+' за 1 $ '}
   if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}}
 document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
+  if(t.dataset.chcp!==undefined)return;
   if(t.dataset.chq!==undefined){cht.q=t.value;clearTimeout(cht.qt);cht.qt=setTimeout(loadChats,350);return}
   if(t.dataset.flt){const pos=t.selectionStart;flt[t.dataset.flt]=t.value;draw();const n=document.querySelector('[data-flt="'+t.dataset.flt+'"]');if(n){n.focus();n.setSelectionRange(pos,pos)}return}
   if(t.dataset.cb){const o=t.dataset.cb=='sf'?sf:pf;o.cp_q=t.value;if(o.cp_id&&cpName(o)!=t.value){o.cp_id='';const x=t.parentNode.querySelector('.cbx');if(x)x.remove()}cbList(t);return}
@@ -1636,6 +1744,7 @@ document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   else{o[t.dataset.f]=t.value;if(t.dataset.f=='paid')o.paidTouched=true;if(t.dataset.f=='city'&&f=='sf')localStorage.setItem('sm-city',t.value)}
   updTot(f)});
 document.addEventListener('change',async e=>{const t=e.target;
+  if(t.dataset.chcp!==undefined){const v=t.value.trim(),cp=D.cps.find(x=>x.name==v);if(v&&!cp){toast('Выберите контрагента из списка');return}try{cht.cur=await api('/api/chat-set',{id:cht.cur.id,cp_id:cp?cp.id:0});toast(cp?'Привязан: '+cp.name:'Отвязан');chDraw();loadChats()}catch(_){}return}
   if(t.id=='fday'&&t.value){loadFin(t.value);return}
   if(t.dataset.fd&&(t.tagName=='SELECT'||t.type=='date')){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;LF(true);return}
   if(t.id=='bddate'&&bd&&t.value&&t.value!=bd.day){bdOpen(t.value);return}
@@ -1658,7 +1767,7 @@ function dlg(title,body,onOk,okText='Сохранить'){
   $('#dform').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));try{await onOk(f);d.close()}catch(_){}};
 }
 function cpDialog(c,after){c=c||{type:'client'};
-  dlg(c.id?'Изменить контрагента':'Новый контрагент',`<label>Название или имя<input name="name" required value="${esc(c.name||'')}"></label>${adm()?`<label>Тип<select name="type">${Object.entries(CPT).map(([k,v])=>`<option value="${k}" ${k==c.type?'selected':''}>${v}</option>`).join('')}</select></label>`:''}${adm()?`<label>Группа<select name="grp"><option value="">Авто (по обороту)</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select></label>`:''}<label>Телефон<input name="phone" inputmode="tel" value="${esc(c.phone||'')}"></label><label>Заметка<input name="note" value="${esc(c.note||'')}"></label>`,
+  dlg(c.id?'Изменить контрагента':'Новый контрагент',`<label>Название или имя<input name="name" required value="${esc(c.name||'')}"></label>${adm()?`<label>Тип<select name="type">${Object.entries(CPT).map(([k,v])=>`<option value="${k}" ${k==c.type?'selected':''}>${v}</option>`).join('')}</select></label>`:''}${adm()?`<label>Группа<select name="grp"><option value="">Авто (по обороту)</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select></label>`:''}<label>Телефон<input name="phone" inputmode="tel" value="${esc(c.phone||'')}"></label>${adm()?`<div class="card" style="margin:8px 0"><b>Telegram-бот</b><label>Telegram клиента (@username)<input name="tg" value="${esc(c.tg||'')}" placeholder="@username"></label><div class="fg"><label>Стиль общения бота<select name="tone"><option value="" ${!c.tone?'selected':''}>По умолчанию</option><option value="wholesale" ${c.tone=='wholesale'?'selected':''}>🤝 Опт — на «ты», по-братски</option><option value="retail" ${c.tone=='retail'?'selected':''}>🛍 Розница — официально, на «Вы»</option></select></label><label>Бот отвечает<select name="bot"><option value="on" ${c.bot!='off'?'selected':''}>Да</option><option value="off" ${c.bot=='off'?'selected':''}>Нет, отвечаем только сами</option></select></label></div></div>`:''}<label>Заметка<input name="note" value="${esc(c.note||'')}"></label>`,
   async f=>{const r=await api('/api/cp',{...f,id:c.id||0,type:f.type||'client'});toast('Сохранено');await load();if(after)after(r.id)})}
 const POST=['Заказан','В пути','Таможня','Получен','Отменён'];
 const poRow=(i={})=>`<div class="it poi"><input placeholder="Товар" data-p="name" value="${esc(i.name||'')}" list="stk"><input inputmode="decimal" placeholder="Шт." data-p="qty" value="${i.qty??''}"><input inputmode="decimal" placeholder="Цена" data-p="price" value="${i.price??''}"><input inputmode="decimal" placeholder="В пути" title="Сколько штук ещё в пути" data-p="wait" value="${i.wait??''}"><button type="button" class="x" aria-label="Убрать" data-poix>×</button></div>`;
@@ -1938,19 +2047,31 @@ ${S.tg.ok&&S.tg.biz===false?'<div class="card amb">У бота не включё
 <div class="r"><span>Рабочий аккаунт</span><span>${S.tg.conn?(S.tg.conn.can?'<b class="g">подключён</b>'+(S.tg.conn.name?' · '+esc(S.tg.conn.name):''):'<b class="w">подключён без права ответа</b> — включите «Отвечать на сообщения»'):'<span class="w">не подключён</span> — Telegram → Настройки → Telegram для бизнеса → Чат-боты → @'+esc(S.tg.bot||'бот')}</span></div>
 <div class="r"><span>Ключ Claude API</span><span>${S.ai.key?'<b class="g">задан</b> '+esc(S.ai.mask||''):'<span class="w">не задан</span>'}</span></div>
 ${D.me.role=='owner'?`<div class="fg">${S.tg.env?'':`<label>Токен бота от @BotFather<input id="aitg" type="password" autocomplete="off" placeholder="${S.tg.token?'задан, введите новый чтобы заменить':'123456789:AA…'}"></label>`}${S.ai.env?'':`<label>Ключ Claude API (console.anthropic.com)<input id="aikey" type="password" autocomplete="off" placeholder="${S.ai.key?'задан, введите новый чтобы заменить':'sk-ant-…'}"></label>`}</div><div class="bar"><button class="btn sm" data-act="aikeys">Сохранить ключи</button></div><div class="k">Ключи хранятся только на вашем сервере и в браузер обратно не отдаются.</div>`:''}
-<h3 style="margin-top:12px">Ассистент</h3>
+<h3 style="margin-top:14px">Панель управления в Telegram</h3>
+<div class="k">Пишите боту @${esc(S.tg.bot||'бот')} в личку: пауза и включение ИИ, список «ждут менеджера», уведомления с кнопками «Возьму сам», «Опт/Розница», «Бот не пишет этому». Владелец рабочего аккаунта подключён автоматически, остальным нужен код.</div>
+<div class="bar">${S.me_linked?'<span class="g">Ваш Telegram подключён ✓</span> <button class="btn o sm" data-act="tgunlink">Отключить</button>':`<button class="btn sm" data-act="tglink">Подключить мой Telegram</button>`}${cht.code?` <a class="btn o sm" style="text-decoration:none" target="_blank" rel="noopener" href="https://t.me/${esc(S.tg.bot||'')}?start=${cht.code}">Открыть бота и нажать Start</a> <span class="k">или отправьте боту: /start ${cht.code} (код действует 15 минут)</span>`:''}</div>
+${S.admins.length?`<div class="k">Получают уведомления: ${S.admins.map(a=>esc(a.name)).join(', ')}</div>`:''}
+<h3 style="margin-top:14px">Ассистент</h3>
 <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="aion" ${S.cfg.on?'checked':''} style="width:auto"> ИИ сам отвечает клиентам</label>
-<label>О компании (адрес, часы работы, доставка, оплата, гарантия — всё, что можно говорить клиентам)<textarea id="aiabout" rows="4" style="width:100%">${esc(S.cfg.about||'')}</textarea></label>
+<label>О компании (адрес, часы, доставка, оплата — всё, что можно говорить клиентам)<textarea id="aiabout" rows="7" style="width:100%">${esc(S.cfg.about||'')}</textarea></label>
+<div class="grid c2" style="margin-top:6px"><div class="card"><b>🤝 Опт — свои</b><div class="k">Оптовые магазины, с которыми общаемся по-братски</div><label>Стиль общения<textarea id="aistw" rows="4" style="width:100%">${esc(S.cfg.style_w)}</textarea></label><label>Какие цены называть<select id="aiprw">${PSRC(S.cfg.price_w)}</select></label></div>
+<div class="card"><b>🛍 Розница</b><div class="k">Новые клиенты магазина, официальный стиль</div><label>Стиль общения<textarea id="aistr" rows="4" style="width:100%">${esc(S.cfg.style_r)}</textarea></label><label>Какие цены называть<select id="aiprr">${PSRC(S.cfg.price_r)}</select></label></div></div>
+<div class="fg"><label>Новые чаты по умолчанию<select id="aitd"><option value="retail" ${S.cfg.tone_def!='wholesale'?'selected':''}>🛍 Розница</option><option value="wholesale" ${S.cfg.tone_def=='wholesale'?'selected':''}>🤝 Опт</option></select></label>
+<label>Цены со склада показывать<select id="aiprice"><option value="both" ${S.cfg.price=='both'?'selected':''}>$ и ₽</option><option value="rub" ${S.cfg.price=='rub'?'selected':''}>Только ₽</option><option value="usd" ${S.cfg.price=='usd'?'selected':''}>Только $</option></select></label></div>
+<div class="card" style="margin-top:8px"><div class="r" style="border:0;padding:0"><div><b>Цены с сайта</b> <span class="k">${esc(S.site.url)}</span><div class="k">${S.site.t?`Загружено товаров: ${S.site.n} · ${new Date(S.site.t).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})} · обновляется каждые 30 минут`:'Ещё не загружались'}${S.site.err?` · <span class="w">${esc(S.site.err)}</span>`:''}</div></div><button class="btn o sm" data-act="sitesync">${cht.sync?'Загружаю…':'Обновить сейчас'}</button></div></div>
 <label>Особые правила (необязательно)<textarea id="airules" rows="3" style="width:100%" placeholder="Например: предоплата 30% на товары под заказ; скидок не даём">${esc(S.cfg.rules||'')}</textarea></label>
-<div class="fg"><label>Цены в ответах<select id="aiprice"><option value="both" ${S.cfg.price=='both'?'selected':''}>$ и ₽</option><option value="rub" ${S.cfg.price=='rub'?'selected':''}>Только ₽</option><option value="usd" ${S.cfg.price=='usd'?'selected':''}>Только $</option></select></label>
-<label>Ждать перед ответом, сек<input id="aidelay" inputmode="numeric" value="${S.cfg.delay}"></label>
+<div class="fg"><label>Ждать перед ответом, сек<input id="aidelay" inputmode="numeric" value="${S.cfg.delay}"></label>
 <label>Пауза ИИ после вашего ответа с телефона, ч<input id="aipause" inputmode="numeric" value="${S.cfg.pause_h}"></label>
 <label>Модель<input id="aimodel" value="${esc(S.cfg.model)}"></label></div>
 <div class="bar"><button class="btn sm" data-act="aisave">Сохранить настройки</button></div></div></details>`:'';
 const L=cht.rows,list=`<div class="seg"><button class="${!cht.f?'on':''}" data-act="chf" data-v="">Все ${cht.cnt.all||''}</button><button class="${cht.f=='flag'?'on':''}" data-act="chf" data-v="flag">Нужен менеджер ${cht.cnt.flag||''}</button><button class="${cht.f=='unread'?'on':''}" data-act="chf" data-v="unread">Непрочитанные ${cht.cnt.unread||''}</button></div>
 <input placeholder="Поиск по имени или тексту" data-chq value="${esc(cht.q)}">
-<div class="chl">${L.map(x=>`<button class="chi ${cur&&cur.id==x.id?'on':''}" data-act="chopen" data-id="${esc(x.id)}"><div class="r" style="border:0;padding:0"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.name)}</b><span class="k">${tago(x.last_t)}</span></div><div class="k" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.last_text||'')}</div><div>${x.unread?`<span class="tag">${x.unread} новых</span> `:''}${x.flag?'<span class="tag f">нужен менеджер</span> ':''}${x.mode=='human'||x.human_until>Date.now()?'<span class="tag f">ведёт человек</span>':'<span class="k">ИИ</span>'}</div></button>`).join('')||`<div class="card k">${cht.loaded?'Диалогов пока нет. Они появятся, когда клиенты напишут в рабочий аккаунт.':'Загружаю…'}</div>`}</div>`;
+<div class="chl">${L.map(x=>`<button class="chi ${cur&&cur.id==x.id?'on':''}" data-act="chopen" data-id="${esc(x.id)}"><div class="r" style="border:0;padding:0"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.name)}</b><span class="k">${tago(x.last_t)}</span></div><div class="k" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.last_text||'')}</div><div>${x.unread?`<span class="tag">${x.unread} новых</span> `:''}${x.flag?'<span class="tag f">нужен менеджер</span> ':''}<span class="k">${TONE[x.tone]||''}${x.cp?' · '+esc(x.cp.name):''}</span> ${x.bot=='off'?'<span class="tag f">бот не пишет</span>':x.mode=='human'||x.human_until>Date.now()?'<span class="tag f">ведёт человек</span>':'<span class="k">· ИИ</span>'}</div></button>`).join('')||`<div class="card k">${cht.loaded?'Диалогов пока нет. Они появятся, когда клиенты напишут в рабочий аккаунт.':'Загружаю…'}</div>`}</div>`;
 const conv=cur?(()=>{const hum=cur.mode=='human'||cur.human_until>Date.now();return `<div class="card chc"><div class="r" style="border:0;padding:0 0 8px"><div><b>${esc(cur.name)}</b>${cur.uname?` <a class="k" href="https://t.me/${esc(cur.uname)}" target="_blank" rel="noopener">@${esc(cur.uname)}</a>`:''}<div class="k">${hum?(cur.mode=='human'?'Ведёт человек, ИИ молчит':'ИИ на паузе до '+new Date(cur.human_until).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})):'Отвечает ИИ'}</div></div><div class="bar" style="margin:0">${hum?`<button class="btn o sm" data-act="chmode" data-v="ai">Вернуть ИИ</button>`:`<button class="btn o sm" data-act="chmode" data-v="human">Взять на себя</button>`}<button class="btn o sm" data-act="chback">← Список</button></div></div>
+<div class="bar" style="margin:0 0 8px;flex-wrap:wrap"><div class="seg" style="margin:0"><button class="${cur.tone=='wholesale'?'on':''}" data-act="chset" data-k="tone" data-v="wholesale">🤝 Опт</button><button class="${cur.tone=='retail'?'on':''}" data-act="chset" data-k="tone" data-v="retail">🛍 Розница</button></div>
+${cur.bot=='on'?'<button class="btn o sm" data-act="chset" data-k="bot" data-v="off">🚫 Бот не пишет этому клиенту</button>':'<button class="btn sm" data-act="chset" data-k="bot" data-v="on">✅ Разрешить боту писать</button>'}
+${adm()?`<label class="k" style="display:flex;gap:6px;align-items:center;margin:0">Контрагент <input list="chcps" data-chcp value="${esc(cur.cp?cur.cp.name:'')}" placeholder="привязать…" style="width:200px"></label><datalist id="chcps">${D.cps.filter(x=>x.type!='supplier').slice(0,3000).map(x=>`<option value="${esc(x.name)}">`).join('')}</datalist>`:''}</div>
+${cur.bot=='off'?'<div class="k" style="margin:-4px 0 8px">Бот не отвечает этому клиенту'+(cur.cp?' (настройка контрагента)':'')+'.</div>':''}
 ${cur.flag?`<div class="card amb" style="margin:0 0 8px"><b>${esc(cur.flag)}</b> <button class="btn o sm" data-act="chunflag">Решено</button></div>`:''}
 <div class="chm" id="chm">${cur.msgs.map(m=>`<div class="mb ${m.dir}"><div>${esc(m.text)}</div><div class="k">${m.dir=='out'?({ai:'ИИ',staff:esc(m.uname||'сотрудник'),owner:'с телефона'}[m.who]||'')+' · ':''}${new Date(m.t).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</div></div>`).join('')}</div>
 <textarea id="chtxt" rows="3" style="width:100%" placeholder="Ответ клиенту…">${esc(cht.draft||'')}</textarea>
@@ -2018,7 +2139,7 @@ return `<div class="bar" style="justify-content:space-between"><h2>Контра�
 <div class="bar" style="justify-content:space-between;margin-top:6px"><div class="k">Найдено: ${list.length}${list.length>150?' · показаны первые 150, уточните поиск':''}</div>${A?`<div class="seg" style="margin:0"><button class="${so=='u'?'on':''}" data-act="cpso" data-v="u">По обороту</button><button class="${so=='name'?'on':''}" data-act="cpso" data-v="name">По имени</button></div>`:''}</div>
 ${A&&gf!='all'&&gf!='sup'&&list.length?`<div class="k" style="margin:4px 0 8px">Группа «${CPG[gf]}». Группу можно поменять у каждого контрагента ниже. «Авто» — софт сам распределяет по обороту за 90 дней: 10 самых крупных — «Топ», следующие 20% — «Крупные», кто покупает 8+ дней в месяц — «Ежедневные», нижние 30% — «Мелкие».</div>`:''}
 ${list.slice(0,150).map(c=>{const b=bal[c.id],s=S[c.id],g=G(c);
-return `<div class="card"><div class="r" style="border:0;padding:0"><div style="min-width:0"><b>${esc(c.name)}</b> <span class="tag">${CPT[c.type]}</span>${g!='sup'?` <span class="tag ${g=='top'||g=='big'?'':'f'}">${CPG[g]}${!c.grp?' · авто':''}</span>`:''}<div class="k">${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''} ${esc(c.note||'')}</div>${A&&s?`<div class="k">За 90 дней: <b>${fu(s.u)}</b> · покупок ${s.n} · дней с покупками за месяц ${s.d}</div>`:''}</div>${A?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${c.type!='supplier'?`<select data-cpg="${c.id}" style="width:auto" aria-label="Группа"><option value="">Авто${s?' ('+CPG[s.auto]+')':''}</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select>`:''}<button class="btn o sm" data-act="editcp" data-id="${c.id}">Изменить</button> <button class="x" aria-label="Удалить" data-act="delcp" data-id="${c.id}">×</button></div>`:''}</div>${b?`${fmMap(b.o)!='—'?`<div class="k" style="margin-top:6px">Должен нам: <b class="g">${fmMap(b.o)}</b></div>`:''}${fmMap(b.w)!='—'?`<div class="k">Мы должны: <b class="w">${fmMap(b.w)}</b></div>`:''}`:''}</div>`}).join('')||'<div class="card k">Никого не найдено</div>'}`},
+return `<div class="card"><div class="r" style="border:0;padding:0"><div style="min-width:0"><b>${esc(c.name)}</b> <span class="tag">${CPT[c.type]}</span>${g!='sup'?` <span class="tag ${g=='top'||g=='big'?'':'f'}">${CPG[g]}${!c.grp?' · авто':''}</span>`:''}${c.tone?` <span class="k">${c.tone=='wholesale'?'🤝 опт':'🛍 розница'}</span>`:''}${c.bot=='off'?' <span class="tag f">бот не пишет</span>':''}<div class="k">${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''} ${esc(c.note||'')}</div>${A&&s?`<div class="k">За 90 дней: <b>${fu(s.u)}</b> · покупок ${s.n} · дней с покупками за месяц ${s.d}</div>`:''}</div>${A?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${c.type!='supplier'?`<select data-cpg="${c.id}" style="width:auto" aria-label="Группа"><option value="">Авто${s?' ('+CPG[s.auto]+')':''}</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select>`:''}<button class="btn o sm" data-act="editcp" data-id="${c.id}">Изменить</button> <button class="x" aria-label="Удалить" data-act="delcp" data-id="${c.id}">×</button></div>`:''}</div>${b?`${fmMap(b.o)!='—'?`<div class="k" style="margin-top:6px">Должен нам: <b class="g">${fmMap(b.o)}</b></div>`:''}${fmMap(b.w)!='—'?`<div class="k">Мы должны: <b class="w">${fmMap(b.w)}</b></div>`:''}`:''}</div>`}).join('')||'<div class="card k">Никого не найдено</div>'}`},
 debt(){const dir=flt.debt,rows=D.debts.filter(d=>d.dir==dir),g={};
 rows.forEach(d=>{const k=d.cp_id||('n'+(d.cp_name||''));(g[k]||(g[k]={name:d.cp_name||'Без контрагента',rows:[]})).rows.push(d)});
 const groups=Object.values(g).sort((a,b)=>b.rows.length-a.rows.length);
@@ -2148,7 +2269,11 @@ document.addEventListener('click',async e=>{
   else if(a=='chmode')run(async()=>{cht.cur=await api('/api/chat-mode',{id:cht.cur.id,mode:b.dataset.v,reply:b.dataset.v=='ai'});chDraw();loadChats()});
   else if(a=='chunflag')run(async()=>{await api('/api/chat-flag',{id:cht.cur.id});cht.cur.flag='';chDraw();loadChats()});
   else if(a=='aikeys')run(async()=>{const p={},t=$('#aitg'),k=$('#aikey');if(t&&t.value.trim())p.tg=t.value.trim();if(k&&k.value.trim())p.ai=k.value.trim();if(!Object.keys(p).length){toast('Введите токен или ключ');return}cht.st=await api('/api/ai',p);toast('Ключи сохранены');draw();setTimeout(async()=>{cht.st=await api('/api/ai');if(tab=='chat')draw()},4000)});
-  else if(a=='aisave')run(async()=>{cht.st=await api('/api/ai',{cfg:{on:$('#aion').checked,about:$('#aiabout').value,rules:$('#airules').value,price:$('#aiprice').value,delay:$('#aidelay').value,pause_h:$('#aipause').value,model:$('#aimodel').value}});toast('Настройки ассистента сохранены');draw()});
+  else if(a=='tglink')run(async()=>{const r=await api('/api/ai',{link:1});cht.code=r.code;cht.st=r;draw()});
+  else if(a=='tgunlink')run(async()=>{cht.st=await api('/api/ai',{unlink:1});cht.code='';draw()});
+  else if(a=='sitesync'){if(cht.sync)return;cht.sync=true;draw();(async()=>{try{cht.st=await api('/api/ai',{site_sync:1});toast('Цены с сайта обновлены: '+cht.st.site.n)}catch(_){}cht.sync=false;draw()})()}
+  else if(a=='chset')run(async()=>{const v=b.dataset.v,k=b.dataset.k;cht.cur=await api('/api/chat-set',{id:cht.cur.id,[k]:v,both:1});chDraw();loadChats()});
+  else if(a=='aisave')run(async()=>{cht.st=await api('/api/ai',{cfg:{on:$('#aion').checked,about:$('#aiabout').value,rules:$('#airules').value,price:$('#aiprice').value,delay:$('#aidelay').value,pause_h:$('#aipause').value,model:$('#aimodel').value,style_w:$('#aistw').value,style_r:$('#aistr').value,price_w:$('#aiprw').value,price_r:$('#aiprr').value,tone_def:$('#aitd').value}});toast('Настройки ассистента сохранены');draw()});
   else if(a=='anpso'){an.pso=b.dataset.v;an.pall=false;draw()}
   else if(a=='anpall'){an.pall=true;draw()}
   else if(a=='anday')dayDialog(b.dataset.d);
