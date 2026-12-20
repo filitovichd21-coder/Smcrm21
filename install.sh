@@ -320,11 +320,11 @@ function parseDay(rows){
   }
   return {items,exp,total};
 }
-function storeWorkbook(buf,src){
+function storeWorkbook(buf,src,force,only){
   const days=[];
   for(const s of readXlsx(buf)){
     const m=txt(s.name).match(/^(\d{2})\.(\d{2})\.(\d{4})$/);if(!m)continue;
-    const day=m[3]+'-'+m[2]+'-'+m[1];if(db.prepare("SELECT 1 FROM gs_days WHERE day=? AND src='app'").get(day))continue;const p=parseDay(s.rows);
+    const day=m[3]+'-'+m[2]+'-'+m[1];if(only&&!only.includes(day))continue;if(!force&&db.prepare("SELECT 1 FROM gs_days WHERE day=? AND src='app'").get(day))continue;const p=parseDay(s.rows);
     if(!p.items.length&&p.total===null)continue;
     days.push([day,p]);
   }
@@ -337,6 +337,12 @@ function storeWorkbook(buf,src){
   return days.length;
 }
 const sheetId=s=>{const m=String(s).match(/\/d\/([A-Za-z0-9_-]{20,})/)||String(s).trim().match(/^([A-Za-z0-9_-]{25,})$/);return m?m[1]:null};
+async function sheetPull(only){const ids=get('sheets',[]);if(!ids.length)throw new Bad('Ссылка на таблицу-источник не сохранена (Баланс → настройки → Источник)');
+  let n=0;for(const id of ids){const r=await fetch('https://docs.google.com/spreadsheets/d/'+id+'/export?format=xlsx',{signal:AbortSignal.timeout(90000),redirect:'follow'}).catch(()=>{throw new Bad('Нет связи с Google Таблицами с сервера')});
+    const buf=Buffer.from(await r.arrayBuffer());if(!r.ok||buf.subarray(0,2).toString()!='PK')throw new Bad('Таблица недоступна для чтения. Откройте доступ «Все, у кого есть ссылка — Читатель»');
+    n+=storeWorkbook(buf,id,true,only)}
+  if(only&&!n)throw new Bad('В таблице нет листа '+only[0].split('-').reverse().join('.'));
+  return n}
 async function syncSheets(manual){
   const ids=get('sheets',[]);if(sbusy)return;
   if(!ids.length){if(manual)put('sheet_status',{t:Date.now(),ok:false,err:'Ссылка на таблицу не сохранена. Вставьте её и нажмите «Сохранить и загрузить»',days:0});return}
@@ -400,11 +406,11 @@ const gpCall=async body=>{const c=gpCfg();if(!c.url)throw new Error('Ссылк�
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
   return {day,profit:d.profit,adj:d.adj||0,note:d.note||'',items:db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x})),exp:db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>({...x}))}}
 const gpBusy=new Set();
-async function gpPush(day){const c=gpCfg();if(!c.on||!c.url||gpBusy.has(day))return;const p=gpPayload(day);if(!p)return;gpBusy.add(day);
+async function gpPush(day,manual){const c=gpCfg();if((!manual&&!c.on)||!c.url||gpBusy.has(day))return;const p=gpPayload(day);if(!p)return;gpBusy.add(day);
   try{await gpCall(p);db.prepare('INSERT OR REPLACE INTO gs_push(day,t,ok,err,tries) VALUES(?,?,1,\'\',0)').run(day,Date.now())}
-  catch(e){db.prepare('INSERT INTO gs_push(day,t,ok,err,tries) VALUES(?,?,0,?,1) ON CONFLICT(day) DO UPDATE SET t=excluded.t,ok=0,err=excluded.err,tries=tries+1').run(day,Date.now(),String(e.message||e).slice(0,200))}
+  catch(e){db.prepare('INSERT INTO gs_push(day,t,ok,err,tries) VALUES(?,?,0,?,?) ON CONFLICT(day) DO UPDATE SET t=excluded.t,ok=0,err=excluded.err,tries=excluded.tries').run(day,Date.now(),String(e.message||e).slice(0,200),manual?99:1);if(manual)throw e}
   finally{gpBusy.delete(day)}}
-async function gpRetry(){const c=gpCfg();if(!c.on||!c.url)return;for(const r of db.prepare('SELECT day FROM gs_push WHERE ok=0 AND tries<50').all())await gpPush(r.day)}
+async function gpRetry(){const c=gpCfg();if(!c.on||!c.url)return;for(const r of db.prepare('SELECT day FROM gs_push WHERE ok=0 AND tries<50').all())await gpPush(r.day).catch(()=>{})}
 function gpStatus(){const c=gpCfg();return {url:c.url,on:!!c.on,script:GS_SCRIPT(c.key),last:db.prepare('SELECT day,t,ok,err FROM gs_push ORDER BY t DESC LIMIT 8').all().map(x=>({...x})),fail:db.prepare('SELECT COUNT(*) n FROM gs_push WHERE ok=0').get().n,app:db.prepare("SELECT COUNT(*) n FROM gs_days WHERE src='app'").get().n}}
 
 /* ---------- ежедневный баланс внутри софта ---------- */
@@ -1406,8 +1412,13 @@ http.createServer(async(q,s)=>{
       if(b.url!==undefined){const u=String(b.url||'').trim();if(u&&!process.env.GS_ANY_URL&&!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u))throw new Bad('Нужна ссылка веб-приложения вида https://script.google.com/macros/s/…/exec');c.url=u}
       if(b.on!==undefined)c.on=!!b.on;put('gs_push_cfg',c);
       if(b.test){try{const o=await gpCall({ping:1});return j(200,{...gpStatus(),test:'Связь есть: таблица «'+o.name+'»'})}catch(e){throw new Bad(String(e.message||e))}}
-      if(b.all){if(!c.on||!c.url)throw new Bad('Сначала включите запись и сохраните ссылку');const days=db.prepare("SELECT day FROM gs_days WHERE src='app' ORDER BY day").all().map(x=>x.day);(async()=>{for(const d of days)await gpPush(d)})();return j(200,{...gpStatus(),queued:days.length})}
-      if(b.day){await gpPush(String(b.day));}
+      if(b.all||b.day){if(!c.url)throw new Bad('Сначала подключите таблицу: вставьте URL веб-приложения и нажмите «Сохранить и проверить»');
+        const days=b.day?[String(b.day)].filter(d=>DATE.test(d)):db.prepare("SELECT day FROM gs_days WHERE src='app' ORDER BY day").all().map(x=>x.day);
+        if(!days.length)throw new Bad('В софте нет дней, внесённых вручную');let ok=0;const errs=[];
+        for(const d of days){try{await gpPush(d,true);ok++}catch(e){errs.push(d.split('-').reverse().join('.')+': '+String(e.message||e).slice(0,100))}}
+        if(!ok)throw new Bad('Не удалось перенести. '+errs[0]);
+        return j(200,{...gpStatus(),pushed:ok,errs})}
+      if(b.pull){const n=await sheetPull(b.pull===true||b.pull==1?null:[String(b.pull)]);return j(200,{...gpStatus(),pulled:n})}
       return j(200,gpStatus())}
     if(p=='/api/sheet-sync'&&POST){if(me.role!='owner')throw new Bad('Только владелец',403);syncSheets(true);return j(200,{started:1})}
     if(p=='/api/sheet-upload'&&POST){
@@ -2011,7 +2022,7 @@ let GP=null,gpLoading=false;
 function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
 if(GP.err&&!GP.script)return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="w">${esc(GP.err)}</div></div>`;
 const on=bl.gpon!=null?bl.gpon:GP.on,url=bl.gpurl!=null?bl.gpurl:GP.url||'';
-return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Когда вы сохраняете день в балансе софта, он сразу записывается в вашу Google Таблицу: лист с датой (например 20.12.2026) создаётся копией предыдущего дня, позиции пишутся в столбцы B–E, расходы в G–I, прибыль и комментарий в K–L.</div>
+return `<div class="card"><h3>Связь с Google Таблицей</h3><div class="k">Перенос между софтом и таблицей — по кнопкам. «Перенести в таблицу» записывает день из софта в лист с этой датой (если листа нет, он создаётся копией предыдущего дня): позиции в B–E, расходы в G–I, прибыль и комментарий в K–L. «Загрузить из таблицы» заменяет день в софте данными листа. Кнопки для одного дня есть на странице баланса под «Проверкой дня».</div>
 <details style="margin-top:8px"><summary><b>Как подключить (один раз, 3 минуты)</b></summary><ol class="k" style="padding-left:18px;line-height:1.6">
 <li>Откройте вашу таблицу баланса → меню <b>Расширения → Apps Script</b>.</li>
 <li>Удалите всё в редакторе и вставьте скрипт ниже (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
@@ -2020,11 +2031,12 @@ return `<div class="card"><h3>Запись в Google Таблицу</h3><div cla
 <div class="k">В скрипте есть секретный ключ: без него записать в таблицу никто не сможет. Не публикуйте скрипт.</div>
 <button class="btn sm o" data-act="gpcopy" style="margin-top:6px">Скопировать скрипт</button></details>
 <label style="margin-top:8px">URL веб-приложения<input data-bl="gpurl" value="${esc(url)}" placeholder="https://script.google.com/macros/s/…/exec"></label>
-<label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" data-bl="gpon" ${on?'checked':''} style="width:auto"> Записывать изменения баланса в Google Таблицу</label>
-<div class="bar"><button class="btn sm" data-act="gpsave">Сохранить и проверить</button>${GP.on&&GP.url?`<button class="btn sm o" data-act="gpall">Отправить все дни из софта (${GP.app})</button>`:''}</div>
+<label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" data-bl="gpon" ${on?'checked':''} style="width:auto"> Автоматически переносить день в таблицу при сохранении в софте</label>
+<div class="bar"><button class="btn sm" data-act="gpsave">Сохранить и проверить</button></div>
+${GP.url?`<div class="bar" style="margin-top:6px"><button class="btn sm" data-act="gpall">↑ Перенести всё в таблицу (${GP.app} дн. из софта)</button><button class="btn sm o" data-act="gppullall">↓ Загрузить всё из таблицы</button></div>`:''}
 ${GP.test?`<div class="k" style="color:var(--ok,#2a7)">✓ ${esc(GP.test)}</div>`:''}
 ${GP.last&&GP.last.length?`<div class="k" style="margin-top:6px">Последние записи: ${GP.last.map(x=>`${x.day.split('-').reverse().join('.')} ${x.ok?'✓':`<span class="w" title="${esc(x.err)}">✗ ${esc(x.err)}</span> <button class="btn sm o" data-act="gpday" data-day="${x.day}">Повторить</button>`}`).join(' · ')}</div>`:''}
-${GP.fail?`<div class="k w">Не записано дней: ${GP.fail}. Софт повторяет попытку каждые 5 минут.</div>`:''}</div>`}
+${GP.fail&&GP.on?`<div class="k w">Не записано дней: ${GP.fail}. Софт повторяет попытку каждые 5 минут.</div>`:''}</div>`}
 function balSettings(){const ss=D.sheet_status,fx=D.fx&&D.fx.perUsd||{};
 return gpCard()+`<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
 <textarea data-bl="links" rows="3" style="margin-top:8px" placeholder="https://docs.google.com/spreadsheets/d/…">${esc(bl.links!=null?bl.links:(D.sheets||[]).map(i=>'https://docs.google.com/spreadsheets/d/'+i).join('\n'))}</textarea>
@@ -2124,6 +2136,7 @@ return head+`<div class="hero"><div style="opacity:.65;font-size:13px">Итог�
 <div class="bar"><input type="date" id="bday" value="${b.day}" min="${b.first}" max="${b.last}" style="width:auto"><button class="btn sm" data-act="blday">Показать день</button><button class="btn sm o" data-act="bllast">Последний</button></div>
 <div class="grid"><div class="card"><div class="k">За день</div>${dd(b.d1)}</div><div class="card"><div class="k">За неделю</div>${dd(b.d7)}</div><div class="card"><div class="k">За 30 дней</div>${dd(b.d30)}</div><div class="card"><div class="k">С начала данных</div>${dd(b.dfirst)}</div></div>
 ${Math.abs(b.diff)>1?`<div class="card w">Итог в таблице отличается от суммы статей на ${fu(b.diff)}. Проверьте строки таблицы.</div>`:''}
+<div class="bar" style="margin:0 0 10px"><button class="btn sm o" data-act="gpday" data-day="${b.day}">↑ Перенести ${dmy(b.day).slice(0,5)} в таблицу</button><button class="btn sm o" data-act="gppull" data-day="${b.day}">↓ Загрузить ${dmy(b.day).slice(0,5)} из таблицы</button></div>
 <div class="card ${b.issues.some(x=>x.lvl=='err')?'bad':b.issues.length?'amb':''}"><h3>Проверка дня ${b.srcOf?`<span class="tag">${b.srcOf.src=='app'?'внесён в софте':'из таблицы'}</span>`:''}</h3>${b.issues.map(x=>`<div class="r"><span class="${x.lvl=='err'?'w':'k'}">${x.lvl=='err'?'⚠ ':'• '}${esc(x.text)}</span></div>`).join('')||'<span class="g">✓ Замечаний нет</span>'}${Object.keys(b.bad).length?`<div class="k" style="margin-top:10px">Дни с замечаниями:</div><div class="nm" style="margin-top:4px">${Object.entries(b.bad).sort().reverse().slice(0,14).map(([d,[e,w]])=>`<button class="dchip ${e?'o':'m'}" data-act="bdgo" data-v="${d}" style="cursor:pointer;background:none">${dmy(d).slice(0,5)} ${e?'⚠'+e:''}${w?' •'+w:''}</button>`).join('')}</div>`:''}</div>
 <div class="card"><h3>Динамика баланса</h3>${line(b.days,b.bad)}</div>
 <h3 style="margin-top:20px">Из чего состоит баланс</h3>
@@ -2464,8 +2477,12 @@ document.addEventListener('click',async e=>{
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
-  else if(a=='gpall')run(async()=>{const r=await api('/api/gs-push',{all:1});toast('Отправляю дней: '+r.queued);setTimeout(async()=>{GP=await api('/api/gs-push');draw()},8000)})
-  else if(a=='gpday')run(async()=>{GP=await api('/api/gs-push',{day:b.dataset.day});draw()})
+  else if(a=='gpall'||a=='gppullall'||a=='gpday'||a=='gppull')run(async()=>{const d=b.dataset.day,dn=d?d.split('-').reverse().join('.'):'';
+    const msg={gpall:'Перенести в Google Таблицу все дни, внесённые в софте? Листы с этими датами в таблице будут перезаписаны.',gppullall:'Загрузить все дни из Google Таблицы? Дни, внесённые в софте, будут заменены данными из таблицы.',gpday:'Перенести '+dn+' в Google Таблицу? Лист '+dn+' будет перезаписан данными из софта.',gppull:'Загрузить '+dn+' из Google Таблицы? День в софте будет заменён данными листа.'}[a];
+    if(!confirm(msg))return;const t=b.textContent;b.disabled=true;b.textContent='Подождите…';
+    try{const r=await api('/api/gs-push',a=='gpall'?{all:1}:a=='gppullall'?{pull:1}:a=='gpday'?{day:d}:{pull:d});GP=r;
+      toast(r.pulled!=null?'Загружено из таблицы дней: '+r.pulled:'Перенесено в таблицу дней: '+r.pushed+(r.errs&&r.errs.length?' · ошибки: '+r.errs.join('; '):''));
+      if(r.pulled!=null){await load();await loadBal()}}finally{b.disabled=false;b.textContent=t}draw()})
   else if(a=='blsave'||a=='blsync')run(async()=>{const t0=D.sheet_status?D.sheet_status.t:0;b.disabled=true;b.textContent='Загружаю…';
     try{if(a=='blsave'||bl.links!=null){await api('/api/sheet-config',{links:bl.links!=null?bl.links:(D.sheets||[]).join('\n')});bl.links=null}else await api('/api/sheet-sync',{})}catch(e){b.disabled=false;b.textContent=a=='blsave'?'Сохранить и загрузить':'Обновить сейчас';throw e}
     toast('Загружаю таблицу…');await waitSheet(t0)});
