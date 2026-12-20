@@ -354,6 +354,58 @@ async function syncSheets(manual){
 }
 
 
+/* ---------- запись баланса обратно в Google Таблицу (через Apps Script) ---------- */
+db.exec("CREATE TABLE IF NOT EXISTS gs_push(day TEXT PRIMARY KEY,t INTEGER,ok INTEGER,err TEXT,tries INTEGER DEFAULT 0)");
+const gpCfg=()=>{let c=get('gs_push_cfg',null);if(!c||!c.key){c={url:'',on:false,...(c||{}),key:crypto.randomBytes(18).toString('hex')};put('gs_push_cfg',c)}return c};
+const GS_SCRIPT=key=>`// SM CRM → запись ежедневного баланса в эту таблицу
+const KEY='${key}';
+function doPost(e){
+  var out=function(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)};
+  try{
+    var b=JSON.parse(e.postData.contents);
+    if(b.key!==KEY)return out({ok:0,err:'Неверный ключ'});
+    var ss=SpreadsheetApp.getActiveSpreadsheet();
+    if(b.ping)return out({ok:1,name:ss.getName()});
+    var lock=LockService.getScriptLock();lock.waitLock(20000);
+    try{
+      var name=b.day.split('-').reverse().join('.'),sh=ss.getSheetByName(name);
+      if(!sh){
+        var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
+        var ds=ss.getSheets().filter(function(x){return re.test(x.getName())});
+        var desc=ds.length>1&&iso(ds[0].getName())>iso(ds[ds.length-1].getName());
+        var srt=ds.slice().sort(function(a,c){return iso(a.getName())<iso(c.getName())?-1:1});
+        var tpl=null;srt.forEach(function(x){if(iso(x.getName())<b.day)tpl=x});if(!tpl&&srt.length)tpl=srt[0];
+        if(tpl){sh=tpl.copyTo(ss).setName(name);ss.setActiveSheet(sh);ss.moveActiveSheet(tpl.getIndex()+(desc?0:1))}
+        else sh=ss.insertSheet(name);
+      }
+      var last=Math.max(sh.getLastRow(),6);
+      sh.getRange(5,2,last-4,8).clearContent();sh.getRange(5,11,3,2).clearContent();
+      var rows=[],prev=null;
+      b.items.forEach(function(x){rows.push([x.sec!==prev?x.sec:'',x.name,x.local||'',x.usd]);prev=x.sec});
+      rows.push(['','Итого','',rows.length?'=SUM(E5:E'+(4+rows.length)+')':0]);
+      sh.getRange(5,2,rows.length,4).setValues(rows);
+      if(b.exp.length)sh.getRange(5,7,b.exp.length,3).setValues(b.exp.map(function(x){return [x.name,x.local||'',x.usd]}));
+      var ex=[];if(b.profit!=null)ex.push(['Прибыль',b.profit]);if(b.adj)ex.push(['Прочее',b.adj]);if(b.note)ex.push(['Комментарий',b.note]);
+      if(ex.length)sh.getRange(5,11,ex.length,2).setValues(ex);
+      SpreadsheetApp.flush();
+      return out({ok:1,sheet:name});
+    }finally{lock.releaseLock()}
+  }catch(err){return out({ok:0,err:String(err&&err.message||err)})}
+}`;
+const gpCall=async body=>{const c=gpCfg();if(!c.url)throw new Error('Ссылка на скрипт не указана');
+  const r=await fetch(c.url,{method:'POST',headers:{'content-type':'text/plain;charset=utf-8'},body:JSON.stringify({...body,key:c.key}),redirect:'follow',signal:AbortSignal.timeout(60000)}).catch(e=>{throw new Error('Нет связи с Google: '+String(e.message||e).slice(0,80))});
+  const t=await r.text();let o;try{o=JSON.parse(t)}catch{throw new Error(r.status==200?'Google вернул не JSON. Проверьте, что доступ к веб-приложению — «Все» (Anyone)':'Google ответил '+r.status)}
+  if(!o.ok)throw new Error(o.err||'Ошибка скрипта');return o};
+function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
+  return {day,profit:d.profit,adj:d.adj||0,note:d.note||'',items:db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x})),exp:db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>({...x}))}}
+const gpBusy=new Set();
+async function gpPush(day){const c=gpCfg();if(!c.on||!c.url||gpBusy.has(day))return;const p=gpPayload(day);if(!p)return;gpBusy.add(day);
+  try{await gpCall(p);db.prepare('INSERT OR REPLACE INTO gs_push(day,t,ok,err,tries) VALUES(?,?,1,\'\',0)').run(day,Date.now())}
+  catch(e){db.prepare('INSERT INTO gs_push(day,t,ok,err,tries) VALUES(?,?,0,?,1) ON CONFLICT(day) DO UPDATE SET t=excluded.t,ok=0,err=excluded.err,tries=tries+1').run(day,Date.now(),String(e.message||e).slice(0,200))}
+  finally{gpBusy.delete(day)}}
+async function gpRetry(){const c=gpCfg();if(!c.on||!c.url)return;for(const r of db.prepare('SELECT day FROM gs_push WHERE ok=0 AND tries<50').all())await gpPush(r.day)}
+function gpStatus(){const c=gpCfg();return {url:c.url,on:!!c.on,script:GS_SCRIPT(c.key),last:db.prepare('SELECT day,t,ok,err FROM gs_push ORDER BY t DESC LIMIT 8').all().map(x=>({...x})),fail:db.prepare('SELECT COUNT(*) n FROM gs_push WHERE ok=0').get().n,app:db.prepare("SELECT COUNT(*) n FROM gs_days WHERE src='app'").get().n}}
+
 /* ---------- ежедневный баланс внутри софта ---------- */
 const msRevenue=day=>{const r=db.prepare("SELECT kind,SUM(usd) s FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)=? GROUP BY kind").all(day);let v=0,n=0;for(const x of r){if(x.kind=='return')v-=x.s||0;else v+=x.s||0;n++}return n?r2(v):null};
 const stockValue=()=>{let v=0;for(const x of get('stock',[]))if(x.cost!=null)v+=x.q*x.cost;return r2(v)};
@@ -419,7 +471,8 @@ function saveDay(u,b){
     items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
     exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd))});
   const iss=dayIssues(db.prepare('SELECT day FROM gs_days ORDER BY day').all().map(x=>x.day))[day]||[];
-  return {ok:1,total,issues:iss};
+  setImmediate(()=>gpPush(day));
+  return {ok:1,total,issues:iss,gs:!!gpCfg().on};
 }
 function delDay(u,b){if(u.role!='owner')throw new Bad('Нет прав',403);const day=b.day;if(!DATE.test(day))throw new Bad('Дата?');
   tx(()=>{db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);db.prepare('DELETE FROM gs_days WHERE day=?').run(day)});return {ok:1}}
@@ -1347,6 +1400,14 @@ http.createServer(async(q,s)=>{
       const ids=[...new Set((Array.isArray(b.links)?b.links:String(b.links||'').split(/\s+/)).map(sheetId).filter(Boolean))].slice(0,12);
       if(!ids.length)throw new Bad('Не нашёл ссылку на Google Таблицу. Скопируйте адрес из браузера целиком');
       put('sheets',ids);syncSheets(true);return j(200,{ids})}
+    if(p=='/api/gs-push'){if(me.role!='owner')throw new Bad('Только владелец',403);
+      if(!POST)return j(200,gpStatus());const b=await json(q),c=gpCfg();
+      if(b.url!==undefined){const u=String(b.url||'').trim();if(u&&!process.env.GS_ANY_URL&&!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u))throw new Bad('Нужна ссылка веб-приложения вида https://script.google.com/macros/s/…/exec');c.url=u}
+      if(b.on!==undefined)c.on=!!b.on;put('gs_push_cfg',c);
+      if(b.test){try{const o=await gpCall({ping:1});return j(200,{...gpStatus(),test:'Связь есть: таблица «'+o.name+'»'})}catch(e){throw new Bad(String(e.message||e))}}
+      if(b.all){if(!c.on||!c.url)throw new Bad('Сначала включите запись и сохраните ссылку');const days=db.prepare("SELECT day FROM gs_days WHERE src='app' ORDER BY day").all().map(x=>x.day);(async()=>{for(const d of days)await gpPush(d)})();return j(200,{...gpStatus(),queued:days.length})}
+      if(b.day){await gpPush(String(b.day));}
+      return j(200,gpStatus())}
     if(p=='/api/sheet-sync'&&POST){if(me.role!='owner')throw new Bad('Только владелец',403);syncSheets(true);return j(200,{started:1})}
     if(p=='/api/sheet-upload'&&POST){
       if(me.role!='owner')throw new Bad('Только владелец',403);
@@ -1431,7 +1492,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
-sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);
+sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
 SM_EOF
 cat > package.json <<'SM_EOF'
 {"name":"sm-crm","version":"1.0.0","type":"module","private":true,"scripts":{"start":"node server.js"}}
@@ -1945,8 +2006,26 @@ const dd=x=>x?`<div class="${x.abs>=0?'g':'w'}">${x.abs>=0?'▲':'▼'} ${fu(Mat
 function line(days,bad){bad=bad||{};const n=days.length;if(n<2)return '<div class="k">Для графика нужно минимум два дня</div>';
 const v=days.map(x=>x.t),mn=Math.min(...v),mx=Math.max(...v),pad=(mx-mn)*.15||1,lo=mn-pad,hi=mx+pad,W=600,H=180,X=i=>10+i*(W-20)/(n-1),Y=t=>H-10-(t-lo)/(hi-lo)*(H-20);
 return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Баланс по дням"><polyline class="ln" pathLength="1" points="${days.map((x,i)=>X(i).toFixed(1)+','+Y(x.t).toFixed(1)).join(' ')}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>${days.map((x,i)=>`<circle cx="${X(i).toFixed(1)}" cy="${Y(x.t).toFixed(1)}" r="${bad[x.d]?(n>40?3.5:6):(n>40?2:4)}" fill="${bad[x.d]?(bad[x.d][0]?'#e5484d':'#e0a84a'):'currentColor'}"><title>${dmy(x.d)}: ${fu(x.t)}</title></circle>`).join('')}</svg><div class="r" style="border:0;padding:4px 0 0"><span class="k">${dmy(days[0].d)} · ${fu(days[0].t)}</span><span class="k">${dmy(days[n-1].d)} · ${fu(days[n-1].t)}</span></div>`}
+let GP=null,gpLoading=false;
+function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
+if(GP.err&&!GP.script)return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="w">${esc(GP.err)}</div></div>`;
+const on=bl.gpon!=null?bl.gpon:GP.on,url=bl.gpurl!=null?bl.gpurl:GP.url||'';
+return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Когда вы сохраняете день в балансе софта, он сразу записывается в вашу Google Таблицу: лист с датой (например 20.12.2026) создаётся копией предыдущего дня, позиции пишутся в столбцы B–E, расходы в G–I, прибыль и комментарий в K–L.</div>
+<details style="margin-top:8px"><summary><b>Как подключить (один раз, 3 минуты)</b></summary><ol class="k" style="padding-left:18px;line-height:1.6">
+<li>Откройте вашу таблицу баланса → меню <b>Расширения → Apps Script</b>.</li>
+<li>Удалите всё в редакторе и вставьте скрипт ниже (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
+<li>Справа вверху <b>Начать развертывание → Новое развертывание</b> → тип «Веб-приложение». Запуск от имени: <b>Я</b>. Доступ: <b>Все</b>. Нажмите «Развернуть» и разрешите доступ к таблицам своим аккаунтом Google.</li>
+<li>Скопируйте «URL веб-приложения» (заканчивается на /exec), вставьте ниже, включите галочку и нажмите «Сохранить и проверить».</li></ol>
+<div class="k">В скрипте есть секретный ключ: без него записать в таблицу никто не сможет. Не публикуйте скрипт.</div>
+<button class="btn sm o" data-act="gpcopy" style="margin-top:6px">Скопировать скрипт</button></details>
+<label style="margin-top:8px">URL веб-приложения<input data-bl="gpurl" value="${esc(url)}" placeholder="https://script.google.com/macros/s/…/exec"></label>
+<label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" data-bl="gpon" ${on?'checked':''} style="width:auto"> Записывать изменения баланса в Google Таблицу</label>
+<div class="bar"><button class="btn sm" data-act="gpsave">Сохранить и проверить</button>${GP.on&&GP.url?`<button class="btn sm o" data-act="gpall">Отправить все дни из софта (${GP.app})</button>`:''}</div>
+${GP.test?`<div class="k" style="color:var(--ok,#2a7)">✓ ${esc(GP.test)}</div>`:''}
+${GP.last&&GP.last.length?`<div class="k" style="margin-top:6px">Последние записи: ${GP.last.map(x=>`${x.day.split('-').reverse().join('.')} ${x.ok?'✓':`<span class="w" title="${esc(x.err)}">✗ ${esc(x.err)}</span> <button class="btn sm o" data-act="gpday" data-day="${x.day}">Повторить</button>`}`).join(' · ')}</div>`:''}
+${GP.fail?`<div class="k w">Не записано дней: ${GP.fail}. Софт повторяет попытку каждые 5 минут.</div>`:''}</div>`}
 function balSettings(){const ss=D.sheet_status,fx=D.fx&&D.fx.perUsd||{};
-return `<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
+return gpCard()+`<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
 <textarea data-bl="links" rows="3" style="margin-top:8px" placeholder="https://docs.google.com/spreadsheets/d/…">${esc(bl.links!=null?bl.links:(D.sheets||[]).map(i=>'https://docs.google.com/spreadsheets/d/'+i).join('\n'))}</textarea>
 <div class="k" style="padding:6px 0">${D.sbusy?'Загружаю таблицу…':ss?(ss.ok?'Обновлено '+new Date(ss.t).toLocaleString('ru-RU')+' · дней: '+ss.days+(ss.manual?' (из файла)':''):`<span class="w">${esc(ss.err)}</span>`):'Ещё не загружалась'}</div>
 <div class="bar"><button class="btn sm" data-act="blsave">Сохранить и загрузить</button><button class="btn sm o" data-act="blsync">Обновить сейчас</button><label class="btn sm o" style="cursor:pointer">Загрузить файл .xlsx<input type="file" id="bxl" accept=".xlsx" hidden></label></div>
@@ -2381,6 +2460,11 @@ document.addEventListener('click',async e=>{
   else if(a=='anrange'){an.from=$('#anf').value||an.from;an.to=$('#ant').value||an.to;an.pre='';an.q='';run(loadAn)}
   else if(a=='ansearch'){an.q=$('#adq').value.trim();run(async()=>{await loadDocs(0);draw()})}
   else if(a=='anmore')run(async()=>{await loadDocs(an.rows.length);draw()});
+  else if(a=='gpcopy'){navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>{const w=window.open('','_blank');if(w){w.document.body.innerText=GP.script}})}
+  else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
+    try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
+  else if(a=='gpall')run(async()=>{const r=await api('/api/gs-push',{all:1});toast('Отправляю дней: '+r.queued);setTimeout(async()=>{GP=await api('/api/gs-push');draw()},8000)})
+  else if(a=='gpday')run(async()=>{GP=await api('/api/gs-push',{day:b.dataset.day});draw()})
   else if(a=='blsave'||a=='blsync')run(async()=>{const t0=D.sheet_status?D.sheet_status.t:0;b.disabled=true;b.textContent='Загружаю…';
     try{if(a=='blsave'||bl.links!=null){await api('/api/sheet-config',{links:bl.links!=null?bl.links:(D.sheets||[]).join('\n')});bl.links=null}else await api('/api/sheet-sync',{})}catch(e){b.disabled=false;b.textContent=a=='blsave'?'Сохранить и загрузить':'Обновить сейчас';throw e}
     toast('Загружаю таблицу…');await waitSheet(t0)});
@@ -2397,7 +2481,7 @@ document.addEventListener('click',async e=>{
   else if(a=='bdrm'){(b.dataset.k=='item'?bd.items:bd.exp).splice(+b.dataset.i,1);draw();bdSum();bdAuto()}
   else if(a=='bdfill'){const st=b.dataset.v=='stock',sec=st?'Товар':'В пути',nm=st?'Склад (МойСклад, себестоимость)':'Заказы поставщикам (МойСклад)',val=String(Math.round(st?bd.hints.stock:bd.hints.transit));
     let it=bd.items.find(i=>i.name==nm)||bd.items.find(i=>i.sec==sec&&!i.name.trim()&&!N(i.amt));if(!it){it={sec,name:nm,amt:'',cur:'USD'};bd.items.push(it)}it.name=nm;it.amt=val;it.cur='USD';draw();bdSum();bdAuto()}
-  else if(a=='bdsave')run(async()=>{b.disabled=true;try{const r=await api('/api/day',{day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
+  else if(a=='bdsave')run(async()=>{GP=null;b.disabled=true;try{const r=await api('/api/day',{day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
     const e=r.issues.filter(x=>x.lvl=='err').length,w=r.issues.length-e;bl.day=bd.day;bd=null;toast(e?'Сохранено. Ошибок: '+e+', замечаний: '+w:w?'Сохранено. Замечаний: '+w:'Сохранено, ошибок нет',!!e);await load();await loadBal();scrollTo(0,0)}catch(err){b.disabled=false;throw err}});
   else if(a=='bddel'){if(confirm('Удалить баланс за '+dmy(bd.day)+'?'))run(async()=>{await api('/api/day-del',{day:bd.day});bl.day='';bd=null;toast('День удалён');await load();await loadBal()})}
   else if(a=='newtask'){const t=$('#qa');const v=t?t.value.trim():'';taskDialog(v?{title:v,prio:1,kind:b.dataset.v}:null,b.dataset.v)}
