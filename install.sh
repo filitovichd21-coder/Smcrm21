@@ -357,7 +357,7 @@ async function syncSheets(manual){
 /* ---------- запись баланса обратно в Google Таблицу (через Apps Script) ---------- */
 db.exec("CREATE TABLE IF NOT EXISTS gs_push(day TEXT PRIMARY KEY,t INTEGER,ok INTEGER,err TEXT,tries INTEGER DEFAULT 0)");
 const gpCfg=()=>{let c=get('gs_push_cfg',null);if(!c||!c.key){c={url:'',on:false,...(c||{}),key:crypto.randomBytes(18).toString('hex')};put('gs_push_cfg',c)}return c};
-const GS_SCRIPT=key=>`// SM CRM → запись ежедневного баланса в эту таблицу
+const GS_SCRIPT=key=>`// SM CRM → запись ежедневного баланса в эту таблицу (v2)
 const KEY='${key}';
 function doPost(e){
   var out=function(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)};
@@ -368,13 +368,14 @@ function doPost(e){
     if(b.ping)return out({ok:1,name:ss.getName()});
     var lock=LockService.getScriptLock();lock.waitLock(20000);
     try{
-      var name=b.day.split('-').reverse().join('.'),sh=ss.getSheetByName(name);
+      var name=b.day.split('-').reverse().join('.'),nm=function(x){return String(x.getName()).trim()};
+      var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
+      var ds=ss.getSheets().filter(function(x){return re.test(nm(x))});
+      var sh=ds.filter(function(x){return nm(x)==name})[0]||null;
       if(!sh){
-        var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
-        var ds=ss.getSheets().filter(function(x){return re.test(x.getName())});
-        var desc=ds.length>1&&iso(ds[0].getName())>iso(ds[ds.length-1].getName());
-        var srt=ds.slice().sort(function(a,c){return iso(a.getName())<iso(c.getName())?-1:1});
-        var tpl=null;srt.forEach(function(x){if(iso(x.getName())<b.day)tpl=x});if(!tpl&&srt.length)tpl=srt[0];
+        var desc=ds.length>1&&iso(nm(ds[0]))>iso(nm(ds[ds.length-1]));
+        var srt=ds.slice().sort(function(a,c){return iso(nm(a))<iso(nm(c))?-1:1});
+        var tpl=null;srt.forEach(function(x){if(iso(nm(x))<b.day)tpl=x});if(!tpl&&srt.length)tpl=srt[0];
         if(tpl){sh=tpl.copyTo(ss).setName(name);ss.setActiveSheet(sh);ss.moveActiveSheet(tpl.getIndex()+(desc?0:1))}
         else sh=ss.insertSheet(name);
       }
@@ -2460,7 +2461,7 @@ document.addEventListener('click',async e=>{
   else if(a=='anrange'){an.from=$('#anf').value||an.from;an.to=$('#ant').value||an.to;an.pre='';an.q='';run(loadAn)}
   else if(a=='ansearch'){an.q=$('#adq').value.trim();run(async()=>{await loadDocs(0);draw()})}
   else if(a=='anmore')run(async()=>{await loadDocs(an.rows.length);draw()});
-  else if(a=='gpcopy'){navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>{const w=window.open('','_blank');if(w){w.document.body.innerText=GP.script}})}
+  else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
   else if(a=='gpall')run(async()=>{const r=await api('/api/gs-push',{all:1});toast('Отправляю дней: '+r.queued);setTimeout(async()=>{GP=await api('/api/gs-push');draw()},8000)})
