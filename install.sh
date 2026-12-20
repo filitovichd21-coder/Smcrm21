@@ -1341,7 +1341,22 @@ for(const [table,col,def] of [['sales','contact_channel',''],['users','desk','au
 }
 db.exec('CREATE INDEX IF NOT EXISTS i_sale_desk ON sales(user_id,date)');
 const desks=['auto','standard','books','volume','sport','supply','store'];
-const projects=['irk','smg','hardware'];
+const projects=['irk','smg','hardware','moscow'];
+function importProjectTasks(u,b){
+  if(u.role!=='owner')throw new Bad('Только для владельца',403);
+  if(!Array.isArray(b.rows)||!b.rows.length||b.rows.length>200)throw new Bad('Нужно от 1 до 200 записей');
+  const exists=db.prepare("SELECT 1 FROM tasks WHERE creator=? AND assignee=? AND project=? AND kind=? AND title=? LIMIT 1");
+  return tx(()=>{
+    let added=0;
+    for(const row of [...b.rows].reverse()){
+      const {title,kind,project}=row||{};
+      if(!projects.includes(project)||!['task','note'].includes(kind)||typeof title!=='string'||!title.trim()||title.length>200)throw new Bad('Проверьте проект и текст записи');
+      if(exists.get(u.id,u.id,project,kind,title.trim()))continue;
+      saveTask(u,{title,kind,project,assignee:u.id});added++;
+    }
+    return {added,skipped:b.rows.length-added};
+  });
+}
 function deskFor(u){
   if(u.role==='owner')return 'owner';
   if(desks.includes(u.desk)&&u.desk!=='auto')return u.desk;
@@ -1721,6 +1736,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/day-del'&&POST)return j(200,delDay(me,await json(q)));
     if(p=='/api/day-draft'){if(me.role!='owner')throw new Bad('Нет прав',403);return j(200,dayDraft(url.searchParams))}
     if(p=='/api/quote'&&POST)return j(200,addQuote(me,await json(q)));
+    if(p=='/api/project-import'&&POST)return j(200,importProjectTasks(me,await json(q)));
     if(p=='/api/task'&&POST)return j(200,saveTask(me,await json(q)));
     if(p=='/api/task-status'&&POST)return j(200,taskStatus(me,await json(q)));
     if(p=='/api/cp'&&POST)return j(200,saveCp(me,await json(q)));
@@ -1989,6 +2005,7 @@ body,.card,header,input,select,textarea,dialog,.t{transition:background-color .3
 @media(hover:hover) and (prefers-reduced-motion:no-preference){.project:hover{transform:translateY(-3px);border-color:var(--accent)}.project:hover svg{transform:rotate(-6deg) scale(1.08)}}
 @media(max-width:780px){.work-grid,.workspace .grid.c2{grid-template-columns:minmax(0,1fr);gap:8px}.project{padding:12px;gap:4px;display:grid;grid-template-columns:38px minmax(0,1fr);column-gap:12px}.project svg{grid-row:1/6}.project .track{margin:4px 0}.project strong{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
+@media(min-width:781px){.work-grid.project-list{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(min-width:1140px){.work-grid.project-list{grid-template-columns:repeat(4,minmax(0,1fr))}}
 </style></head><body>
 <button type="button" id="lth" class="th fx" data-act="theme" aria-label="Сменить тему" hidden></button><div id="login" hidden><img id="lgl" class="lgi big" alt="Space Market"><h1 class="sr">Space Market</h1><p class="k">Вход для сотрудников</p>
 <form id="lf"><label>Логин<input id="lg" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></label><label>Пароль<input id="pw" type="password" autocomplete="current-password" required></label><button class="btn">Войти</button><div class="err" id="err"></div></form></div>
@@ -2526,7 +2543,7 @@ document.addEventListener('toggle',e=>{
 },true);
 
 const deskLabels={auto:'Авто по имени или логину',standard:'Общий обзор',books:'Аналитика и учёт',volume:'Объём продаж и опт',sport:'Garmin и опт',supply:'Закупки и предзаказы',store:'Розница и общение'};
-const projectLabels={irk:'Розничный магазин',smg:'SM Glasses',hardware:'Серверы и видеокарты',order:'Предзаказ клиента'};
+const projectLabels={moscow:'Москва',irk:'Розничный магазин',smg:'SM Glasses',hardware:'Серверы и видеокарты',order:'Предзаказ клиента'};
 const optionsDesk=(obj,key)=>Object.entries(obj).map(([k,v])=>`<option value="${k}" ${key===k?'selected':''}>${v}</option>`).join('');
 const deskOptions=k=>optionsDesk(deskLabels,k);
 const projectOptions=k=>optionsDesk({'':'Без проекта',...(D.me.role==='owner'?projectLabels:{order:projectLabels.order})},k);
@@ -2558,9 +2575,54 @@ function requestQuote(id){
   <label>Действует до<input type="date" name="until" min="${today()}" value="${today()}" required></label>`,async f=>{await api('/api/quote',{id,...f});await load()});
 }
 const projectMeta=[
+ ['moscow','Магазин и маркетплейсы','#2772b9','M3 21h18M5 21V9h5v12M10 21V4h6v17M16 12h4v9M13 4V1'],
  ['irk','Иркутск · Розница','#167962','M3 10l3-6h12l3 6M3 10q2 5 6 0 3 5 6 0 4 5 6 0M5 13v7h14v-7M10 20v-5h4v5'],
  ['smg','Китай · Разработка и производство','#6a55bc','M2 10l3-6m17 6-3-6M2 10h8v3a4 4 0 0 1-8 0zM14 10h8v3a4 4 0 0 1-8 0zM10 12q2-2 4 0'],
  ['hardware','Поставки оборудования','#b45b23','M3 4h18v7H3zM3 14h18v7H3zM6 7.5h2M6 17.5h2M15 7.5h3M15 17.5h3']];
+function projectImport(){
+  dlg('Импорт в мои проекты',`<p class="k">Каждая строка станет отдельной задачей. Для заметки добавьте «— заметка» в конце строки. Существующие записи с тем же текстом, типом и проектом будут пропущены. Записи видны владельцам.</p>
+  <label>Текстовый файл UTF-8<input type="file" id="project-file" accept=".txt,text/plain"></label>
+  <label>Или вставьте список<textarea rows="8" name="list" required placeholder="Москва:&#10;Очки:&#10;Иркутск:&#10;Серверы/карты:"></textarea></label>
+  <div id="project-preview" class="k" role="status"></div>`,async f=>{
+    const rows=parse(f.list);
+    const r=await api('/api/project-import',{rows});
+    flt.project=rows[0].project;flt.projectClosed=false;
+    await load();toast('Добавлено '+r.added+' · пропущено '+r.skipped);
+  },'Добавить в проекты');
+  const input=$('#dlg textarea'),preview=$('#project-preview'),ok=$('#dlg .btns button:last-child');
+  function parse(text){
+    const keys=new Map([['москва','moscow'],['очки','smg'],['sm glasses','smg'],['иркутск','irk'],['серверы/карты','hardware'],['серверы и видеокарты','hardware']]);
+    const rows=[];let project;
+    for(const line of text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)){
+      if(line.endsWith(':')){
+        project=keys.get(line.slice(0,-1).trim().toLowerCase());
+        if(!project)throw Error('Неизвестный раздел '+line);
+        continue;
+      }
+      if(!project)throw Error('Начните с названия проекта и двоеточия');
+      const title=line.replace(/\s+[-–—]\s*заметка$/i,'').trim();
+      if(!title||title.length>200)throw Error('Одна запись должна содержать от 1 до 200 символов');
+      rows.push({project,title,kind:title===line?'task':'note'});
+    }
+    if(!rows.length||rows.length>200)throw Error('Нужно от 1 до 200 записей');
+    return rows;
+  }
+  input.oninput=()=>{
+    ok.disabled=true;
+    try{
+      const rows=parse(input.value),notes=rows.filter(x=>x.kind==='note').length;
+      preview.textContent='Задач '+(rows.length-notes)+' · заметок '+notes+' · '+projectMeta.map(([k])=>projectLabels[k]+' ('+rows.filter(x=>x.project===k).length+')').join(' · ');
+      ok.disabled=false;
+    }catch(e){preview.textContent=e.message}
+  };
+  ok.disabled=true;
+  $('#project-file').onchange=async e=>{
+    const file=e.target.files[0];if(!file)return;
+    ok.disabled=true;input.value='';
+    try{if(file.size>150000)throw Error();input.value=await file.text();input.oninput()}
+    catch{preview.textContent='Проверьте файл. Максимум 150 КБ.'}
+  };
+}
 function portfolio(){
   const selected=flt.project||'irk',closed=!!flt.projectClosed;
   const cards=projectMeta.map(([key,caption,color,path])=>{
@@ -2574,7 +2636,7 @@ function portfolio(){
     <small class="${late?'w':'k'}">${late?'Просрочено · '+late:esc(open.find(t=>t.kind!=='note')?.title||'Нет открытых задач')}</small></button>`;
   }).join('');
   const list=D.tasks.filter(t=>t.project===selected&&(t.status==='done')===closed);
-  return `<h2>Мои проекты</h2><div class="work-grid">${cards}</div>
+  return `<div class="bar" style="justify-content:space-between"><h2>Мои проекты</h2><button class="btn o sm" data-act="project-import">Импорт списка</button></div><div class="work-grid project-list">${cards}</div>
     <div class="bar"><h3 style="margin:0 auto 0 0">${projectLabels[selected]}</h3>
     ${workBtn('work-add',selected,'+ Задача','data-kind="task"')}${workBtn('work-add',selected,'+ Заметка','data-kind="note"')}
     ${workBtn('work-archive','',closed?'К открытым':'Архив')}</div>
@@ -2909,6 +2971,7 @@ function draw0(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
   const run=async fn=>{try{await fn()}catch(_){}};
+  if(a==='project-import'){projectImport();return}
   if(a==='work-chat-order'&&cht.cur){
     const ch=cht.cur;
     cht.draft=$('#chtxt')?.value||'';
