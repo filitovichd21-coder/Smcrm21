@@ -1083,9 +1083,10 @@ async function aiReply(cid){const ch=db.prepare('SELECT * FROM chats WHERE id=?'
   if(a.handoff){const was=ch.flag;db.prepare('UPDATE chats SET flag=? WHERE id=?').run('Нужен менеджер'+(a.reason?': '+a.reason:''),cid);
     if(!was){const n=db.prepare('SELECT * FROM chats WHERE id=?').get(cid);notifyAdmins(chatCard(n,'🙋 <b>Нужен менеджер</b>'),chatKb(n)).catch(()=>0)}}
 }
+db.function('is_preorder',s=>/пред[ -]?заказ|под заказ/i.test(s||'')?1:0);
 function chatList(q){const s=String(q.get('q')||'').slice(0,60).replace(/[%_]/g,''),f=q.get('f')||'';
   let W='1=1',a=[];if(s){W+=' AND (name LIKE ? OR uname LIKE ? OR last_text LIKE ?)';a.push('%'+s+'%','%'+s+'%','%'+s+'%')}
-  if(f=='flag')W+=" AND flag!=''";if(f=='unread')W+=' AND unread>0';if(f=='human')W+=" AND (mode='human' OR human_until>"+Date.now()+")";
+  if(f=='preorder')W+=" AND id IN (SELECT chat FROM msgs WHERE dir='in' AND id IN (SELECT max(id) FROM msgs WHERE dir='in' GROUP BY chat) AND is_preorder(text)=1)";if(f=='flag')W+=" AND flag!=''";if(f=='unread')W+=' AND unread>0';if(f=='human')W+=" AND (mode='human' OR human_until>"+Date.now()+")";
   let rows=db.prepare(`SELECT * FROM chats WHERE ${W} ORDER BY last_t DESC LIMIT 500`).all(...a).map(x=>({...x,...chatProfile(x)}));const tones=db.prepare('SELECT * FROM chats').all().map(x=>chatProfile(x).tone);
   if(f=='wholesale'||f=='retail')rows=rows.filter(x=>x.tone==f);
   return {rows:rows.slice(0,300),
@@ -1335,6 +1336,65 @@ function cashMove(u,b){
   return {ok:1};
 }
 
+for(const [table,col,def] of [['sales','contact_channel',''],['users','desk','auto'],['tasks','project',''],['tasks','quotes','[]']]){
+  if(!db.prepare('PRAGMA table_info('+table+')').all().some(r=>r.name===col))db.exec("ALTER TABLE "+table+" ADD COLUMN "+col+" TEXT DEFAULT '"+def+"'");
+}
+db.exec('CREATE INDEX IF NOT EXISTS i_sale_desk ON sales(user_id,date)');
+const desks=['auto','standard','books','volume','sport','supply','store'];
+const projects=['irk','smg','hardware'];
+function deskFor(u){
+  if(u.role==='owner')return 'owner';
+  if(desks.includes(u.desk)&&u.desk!=='auto')return u.desk;
+  const names={books:'вадим vadim',volume:'егор egor yegor',sport:'сава савва sava savva',supply:'юра юрий yura yuriy yuri iura',store:'вика виктория vika victoria viktoria viktoriya'};
+  for(const token of (u.name+' '+u.login).toLowerCase().split(/[^а-яёa-z]+/)){
+    for(const [k,v] of Object.entries(names))if(v.split(' ').includes(token))return k;
+  }
+  return 'standard';
+}
+function workData(d){
+  const people=db.prepare('SELECT id,name,login,role,desk FROM users WHERE active=1').all();
+  const desk=d.me.desk=deskFor(people.find(p=>p.id===d.me.id)||d.me);
+  const buyers=people.filter(p=>deskFor(p)==='supply');
+  if(buyers.length===1)d.buyer=buyers[0].id;
+  for(const t of d.tasks){
+    if(t.project==='order'&&(t.assignee===d.me.id||desk==='owner'||t.creator===d.me.id))t.quotes=JSON.parse(t.quotes||'[]');
+    else delete t.quotes;
+  }
+  if(['volume','sport','store','books'].includes(desk)){
+    const month=today().slice(0,7);
+    const rows=db.prepare(`SELECT s.id,s.cur,s.rate,s.total,s.contact_channel,s.cp_id,c.name,c.tone,i.name item,i.qty,i.price
+      FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN sale_items i ON i.sale_id=s.id
+      WHERE s.user_id=? AND s.date BETWEEN ? AND ? ORDER BY s.date DESC,s.id DESC`).all(d.me.id,month+'-01',today());
+    const stats={},clients=new Map(),seen=new Set();
+    const make=()=>({count:0,units:0,cents:0,missing:false});
+    for(const k of ['all','wholesale','retail','unknown','garmin','wholesale_chat','direct','shop','unset'])stats[k]=make();
+    for(const r of rows){
+      const first=!seen.has(r.id),rate=r.cur==='USD'?1:r.rate;
+      const channel=r.contact_channel==='wholesale_chat'?'wholesale':['wholesale','retail'].includes(r.tone)?r.tone:'unknown';
+      const add=(x,amount,inc)=>{x.units+=r.qty||0;if(inc)x.count++;if(rate>0)x.cents+=Math.round(100*amount/rate);else x.missing=true};
+      for(const x of [stats.all,stats[channel],stats[r.contact_channel||'unset']])add(x,first?r.total:0,first);
+      if(channel==='wholesale'&&r.cp_id&&r.name){
+        if(!clients.has(r.cp_id))clients.set(r.cp_id,{...make(),name:r.name});
+        add(clients.get(r.cp_id),first?r.total:0,first);
+      }
+      if(/garmin|гармин/i.test(r.item||''))add(stats.garmin,r.qty*r.price,false);
+      seen.add(r.id);
+    }
+    d.personal={month,stats,clients:[...clients.values()].sort((a,b)=>a.missing-b.missing||b.cents-a.cents)};
+  }
+}
+function addQuote(u,b){
+  const o=db.prepare("SELECT * FROM tasks WHERE id=? AND project='order'").get(+b.id);
+  if(!o||!canSeeTask(u,o))throw new Bad('Нет доступа к предзаказу',403);
+  if(o.status==='done')throw new Bad('Заявка закрыта');
+  const vendor=str(b.vendor,100),price=num(b.price),delivery=num(b.delivery),cur=b.cur,until=str(b.until,10);
+  if(!vendor||!CUR.includes(cur)||![b.price,b.delivery].every(x=>/^\d{1,10}([.,]\d{1,2})?$/.test(String(x)))||!(price>0)||!(delivery>=0)||!DATE.test(until)||until<today())throw new Bad('Проверьте стоимость, доставку и срок');
+  const list=JSON.parse(o.quotes||'[]');
+  if(list.length>=100)throw new Bad('Создайте новую заявку');
+  list.unshift({vendor,price,delivery,cur,until,at:Date.now(),by:u.id});
+  db.prepare('UPDATE tasks SET quotes=? WHERE id=?').run(JSON.stringify(list),o.id);
+  return {ok:1};
+}
 function dataFor(u){
   const adm=isAdm(u);
   const stock=get('stock',[]).map(x=>adm?x:{n:x.n,c:x.c,q:x.q,res:x.res,tr:x.tr,p:x.p,days:x.days});
@@ -1346,8 +1406,8 @@ function dataFor(u){
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
   if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
   if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
-  if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last FROM users ORDER BY id').all().map(x=>({...x}));
-  return d;
+  if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last,desk FROM users ORDER BY id').all().map(x=>({...x}));
+  workData(d);return d;
 }
 
 /* ---------- запись данных ---------- */
@@ -1380,6 +1440,10 @@ function saveSale(u,b){
       let paid=b.paid===''||b.paid==null?total:num(b.paid);if(!Number.isFinite(paid))paid=total;
       paid=r2(Math.min(Math.max(paid,0),total));
       if(paid>0)db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run('sale',sid,date,paid,method,'При продаже',u.id,Date.now());
+    }
+    if('contact_channel' in b){
+      if(!['','wholesale_chat','direct','shop'].includes(b.contact_channel))throw new Bad('Неизвестный канал');
+      db.prepare('UPDATE sales SET contact_channel=? WHERE id=?').run(b.contact_channel,sid);
     }
     return {id:sid};
   });
@@ -1499,6 +1563,9 @@ function cleanItems(x){let a=x;if(typeof a=='string'){try{a=JSON.parse(a)}catch{
 const canSeeTask=(u,o)=>u.role=='owner'||o.creator==u.id||o.assignee==u.id;
 const canEditTask=(u,o)=>u.role=='owner'||o.creator==u.id;
 function saveTask(u,b){
+  const project=b.project||'';
+  if(project&&project!=='order'&&(!projects.includes(project)||u.role!=='owner'))throw new Bad('Проект доступен владельцу',403);
+
   const id=+b.id||0,title=str(b.title,200),descr=str(b.descr,3000),due=DATE.test(b.due)?b.due:'',prio=[0,1,2].includes(+b.prio)?+b.prio:1;
   const kind=TK.includes(b.kind)?b.kind:'task',color=COL.includes(b.color)?b.color:'',pinned=b.pinned?1:0,items=cleanItems(b.items);
   const tm=/^([01]\d|2[0-3]):[0-5]\d$/.test(b.due_time||'')?b.due_time:'',rep=REP.includes(b.repeat)?b.repeat:'';
@@ -1509,9 +1576,12 @@ function saveTask(u,b){
   if(id){
     const o=db.prepare('SELECT * FROM tasks WHERE id=?').get(id);if(!o)throw new Bad('Не найдено',404);
     if(!canEditTask(u,o))throw new Bad('Изменять может только автор',403);
-    db.prepare('UPDATE tasks SET title=?,descr=?,assignee=?,due=?,prio=?,kind=?,color=?,pinned=?,items=?,due_time=?,repeat=? WHERE id=?').run(title,descr,as,due,prio,kind,color,pinned,items,tm,rep,id);return {id};
+    if(o.project&&o.project!=='order'&&u.role!=='owner')throw new Bad('Редактирование у владельца',403);
+    if(o.quotes!=='[]'&&o.quotes&&('project' in b&&project!==o.project||title!==o.title||descr!==o.descr))throw new Bad('Для изменения товара или условий создайте отдельный предзаказ');
+
+    db.prepare('UPDATE tasks SET title=?,descr=?,assignee=?,due=?,prio=?,kind=?,color=?,pinned=?,items=?,due_time=?,repeat=?,project=? WHERE id=?').run(title,descr,as,due,prio,kind,color,pinned,items,tm,rep,'project' in b?project:o.project||'',id);return {id};
   }
-  return {id:Number(db.prepare('INSERT INTO tasks(title,descr,assignee,creator,due,prio,status,created,kind,color,pinned,items,due_time,repeat) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(title,descr,as,u.id,due,prio,'todo',Date.now(),kind,color,pinned,items,tm,rep).lastInsertRowid)};
+  return {id:Number(db.prepare('INSERT INTO tasks(title,descr,assignee,creator,due,prio,status,created,kind,color,pinned,items,due_time,repeat,project) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(title,descr,as,u.id,due,prio,'todo',Date.now(),kind,color,pinned,items,tm,rep,project).lastInsertRowid)};
 }
 function nextDue(d,rep){const [y,m,dd]=d.split('-').map(Number);if(rep=='daily'||rep=='weekly'){const t=new Date(d+'T00:00:00Z');t.setUTCDate(t.getUTCDate()+(rep=='daily'?1:7));return t.toISOString().slice(0,10)}
   const ny=m==12?y+1:y,nm=m==12?1:m+1,dim=new Date(Date.UTC(ny,nm,0)).getUTCDate();return ny+'-'+String(nm).padStart(2,'0')+'-'+String(Math.min(dd,dim)).padStart(2,'0')}
@@ -1527,6 +1597,9 @@ function taskStatus(u,b){
   db.prepare('UPDATE tasks SET status=?,done_at=? WHERE id=?').run(b.status,b.status=='done'?Date.now():null,o.id);return {ok:1};
 }
 function saveUser(me,b){
+  if('desk' in b&&!desks.includes(b.desk))throw new Bad('Неверный профиль');
+  const setDesk=id=>{if(b.desk)db.prepare('UPDATE users SET desk=? WHERE id=?').run(b.desk,id)};
+
   const id=+b.id||0,login=str(b.login,40).toLowerCase(),name=str(b.name,80),role=b.role,pw=String(b.password||'');
   if(!/^[a-z0-9._-]{3,40}$/.test(login))throw new Bad('Логин: 3–40 символов, латиница, цифры, точка, дефис');
   if(!name)throw new Bad('Укажите имя');
@@ -1539,12 +1612,12 @@ function saveUser(me,b){
     if(id==me.id&&(role!='owner'||!active))throw new Bad('Нельзя понизить или отключить самого себя');
     db.prepare('UPDATE users SET login=?,name=?,role=?,active=? WHERE id=?').run(login,name,role,active,id);
     if('duties' in b)db.prepare('UPDATE users SET duties=? WHERE id=?').run(str(b.duties,2000),id);
-    if(pw)setPw(id,pw);return {id};
+    setDesk(id);if(pw)setPw(id,pw);return {id};
   }
   if(!pw)throw new Bad('Задайте пароль (не короче 8 символов)');
   const salt=crypto.randomBytes(16).toString('hex');
   const nid=Number(db.prepare('INSERT INTO users(login,name,role,salt,hash,active,created) VALUES(?,?,?,?,?,?,?)').run(login,name,role,salt,hashPw(pw,salt),active,Date.now()).lastInsertRowid);
-  if(b.duties)db.prepare('UPDATE users SET duties=? WHERE id=?').run(str(b.duties,2000),nid);
+  setDesk(nid);if(b.duties)db.prepare('UPDATE users SET duties=? WHERE id=?').run(str(b.duties,2000),nid);
   return {id:nid};
 }
 
@@ -1647,6 +1720,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/day'&&POST){if(me.role!='owner')throw new Bad('Нет прав',403);return j(200,saveDay(me,await json(q)))}
     if(p=='/api/day-del'&&POST)return j(200,delDay(me,await json(q)));
     if(p=='/api/day-draft'){if(me.role!='owner')throw new Bad('Нет прав',403);return j(200,dayDraft(url.searchParams))}
+    if(p=='/api/quote'&&POST)return j(200,addQuote(me,await json(q)));
     if(p=='/api/task'&&POST)return j(200,saveTask(me,await json(q)));
     if(p=='/api/task-status'&&POST)return j(200,taskStatus(me,await json(q)));
     if(p=='/api/cp'&&POST)return j(200,saveCp(me,await json(q)));
@@ -1905,6 +1979,16 @@ body,.card,header,input,select,textarea,dialog,.t{transition:background-color .3
 .ledger-row{display:grid;grid-template-columns:minmax(145px,1.5fr) repeat(3,minmax(105px,1fr));gap:12px;align-items:center;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .ledger-row>:not(:first-child){text-align:right}.ledger-row small{display:none}.ledger-h{padding:10px 16px;font-size:13px;color:var(--mute)}.ledger-party{margin:6px 0;padding:14px 16px}.ledger-party>summary{cursor:pointer}.ledger-party summary b:first-child:before{content:'▸ ';color:var(--mute)}.ledger-party[open] summary b:first-child:before{content:'▾ '}.ledger-detail{border-top:1px solid var(--line);margin-top:12px;overflow-wrap:anywhere}.ledger-detail .r{flex-wrap:wrap}.ledger-detail h3{margin-top:18px}
 @media(max-width:710px){.ledger-row{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;font-size:14px}.ledger-row>:first-child{grid-column:1/-1}.ledger-row>:not(:first-child){text-align:left}.ledger-row small{display:block;color:var(--mute);font-weight:400}.ledger-h{display:none}}
+.workspace{overflow-wrap:anywhere}.work-grid{display:grid;gap:14px;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 22px}
+.work-grid>.card{margin:0;min-width:0}.workspace .btn,.quotes .btn{margin-top:5px}
+.project{display:flex;flex-direction:column;align-items:flex-start;text-align:left;font:inherit;font-size:13px;gap:9px;cursor:pointer;color:var(--ink);padding:19px}
+.project strong{font-size:19px;line-height:1.2;letter-spacing:-.03em}.project svg{color:var(--accent);transition:transform .28s}
+.project[aria-pressed=true]{border-color:var(--accent);background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 11%,transparent),transparent)}
+.project .track{width:100%;margin-top:auto;background:var(--line);height:5px;border-radius:6px;overflow:hidden}.project .track i{display:block;height:100%;background:var(--accent)}
+.workspace .r,.quotes .r{gap:8px;flex-wrap:wrap}.workspace .r span,.quotes .r span{min-width:0;white-space:normal}.quotes{margin:8px 0;font-size:13px}.quotes summary{cursor:pointer}
+@media(hover:hover) and (prefers-reduced-motion:no-preference){.project:hover{transform:translateY(-3px);border-color:var(--accent)}.project:hover svg{transform:rotate(-6deg) scale(1.08)}}
+@media(max-width:780px){.work-grid,.workspace .grid.c2{grid-template-columns:minmax(0,1fr);gap:8px}.project{padding:12px;gap:4px;display:grid;grid-template-columns:38px minmax(0,1fr);column-gap:12px}.project svg{grid-row:1/6}.project .track{margin:4px 0}.project strong{font-size:16px}}
+@media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 </style></head><body>
 <button type="button" id="lth" class="th fx" data-act="theme" aria-label="Сменить тему" hidden></button><div id="login" hidden><img id="lgl" class="lgi big" alt="Space Market"><h1 class="sr">Space Market</h1><p class="k">Вход для сотрудников</p>
 <form id="lf"><label>Логин<input id="lg" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></label><label>Пароль<input id="pw" type="password" autocomplete="current-password" required></label><button class="btn">Войти</button><div class="err" id="err"></div></form></div>
@@ -1974,7 +2058,7 @@ async function api(path,body,raw){
   return j;
 }
 const show=a=>{$('#login').hidden=a;$('#lth').hidden=!!a;$('#app').hidden=!a};
-function showLogin(){if(D){fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
+function showLogin(){flt.classic=false;flt.project='irk';flt.projectClosed=false;if(D){fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
 async function load(background=false){const version=navVersion,next=await api('/api/data');if(background){
     if(!D||version!==navVersion)return;
     if(next.syncing&&next.me.role===D.me.role){
@@ -2013,7 +2097,7 @@ return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px">
 <div class="fg"><label>Дата<input type="date" data-form="sf" data-f="date" value="${f.date}"></label><label>Город<select data-form="sf" data-f="city">${opt(CITIES,f.city)}</select></label>
 <div class="full">${cbox('sf',f,'Клиент (поиск по имени или телефону)','client')}</div></div>
 <div class="bar" style="margin-top:-4px"><button type="button" class="btn o sm" data-act="newcp" data-form="sf">+ Новый клиент</button></div>
-<div class="fg"><label>Валюта продажи<select data-form="sf" data-f="cur">${curOpt(f.cur)}</select></label><label>Способ оплаты<select data-form="sf" data-f="method">${opt(METHODS,f.method)}</select></label></div>
+<div class="fg"><label>Канал продажи<select data-form="sf" data-f="contact_channel">${optionsDesk({'':'Не указан',shop:'В магазине',wholesale_chat:'Оптовый чат',direct:'Личное общение'},f.contact_channel)}</select></label><label>Валюта продажи<select data-form="sf" data-f="cur">${curOpt(f.cur)}</select></label><label>Способ оплаты<select data-form="sf" data-f="method">${opt(METHODS,f.method)}</select></label></div>
 ${rateRow('sf',f)}
 ${itemsHtml('sf',f)}
 <div class="tot"><span>Итого</span><b id="tot-sf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-sf">${eqText(f)}</div>
@@ -2110,7 +2194,7 @@ function payDialog(kind,ref,left,cur){const doc=D.debts?.find(d=>d.kind===kind&&
   async f=>{await api('/api/pay',{kind,ref,expectedLeft:left,amount:N(f.amount),date:f.date,method:f.method});toast('Оплата записана');await load()},'Записать')}
 function debtDialog(){const cps=D.cps;dlg('Долг вручную',`<label>Чей долг<select name="dir"><option value="owe_us">Нам должны</option><option value="we_owe">Мы должны</option></select></label><label>Контрагент<select name="cp_id"><option value="">Не выбран</option>${cps.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><label>Сумма<input name="amount" inputmode="decimal" required></label><label>Валюта<select name="cur">${curOpt('USD')}</select></label><label>Дата<input type="date" name="date" value="${today()}"></label><label>Комментарий<input name="note"></label>`,
   async f=>{await api('/api/debt',{...f,amount:N(f.amount),cp_id:+f.cp_id||null});toast('Долг записан');await load()})}
-function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудник':'Новый сотрудник',`<label>Имя<input name="name" required value="${esc(u.name||'')}"></label><label>Логин (латиницей)<input name="login" required autocapitalize="none" autocorrect="off" value="${esc(u.login||'')}"></label><label>Роль<select name="role">${Object.entries(ROLE).map(([k,v])=>`<option value="${k}" ${k==u.role?'selected':''}>${v}</option>`).join('')}</select></label><label>${u.id?'Новый пароль (если нужно сменить)':'Пароль (от 8 символов)'}<input name="password" type="text" autocapitalize="none" autocorrect="off" ${u.id?'':'required'} minlength="${u.id?0:8}"></label><label>Обязанности (что делает сотрудник)<textarea name="duties" rows="4" maxlength="2000" placeholder="Например: ведёт продажи в Москве, принимает товар, ежедневно сверяет кассу">${esc(u.duties||'')}</textarea></label><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="active" style="width:auto" ${u.active!==0?'checked':''}> Доступ разрешён</label>`,
+function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудник':'Новый сотрудник',`<label>Имя<input name="name" required value="${esc(u.name||'')}"></label><label>Логин (латиницей)<input name="login" required autocapitalize="none" autocorrect="off" value="${esc(u.login||'')}"></label><label>Роль<select name="role">${Object.entries(ROLE).map(([k,v])=>`<option value="${k}" ${k==u.role?'selected':''}>${v}</option>`).join('')}</select></label><label>${u.id?'Новый пароль (если нужно сменить)':'Пароль (от 8 символов)'}<input name="password" type="text" autocapitalize="none" autocorrect="off" ${u.id?'':'required'} minlength="${u.id?0:8}"></label><label>Дашборд сотрудника<select name="desk">${deskOptions(u.desk)}</select><span class="k">Права не меняются. Для владельца всегда открываются проекты.</span></label><label>Обязанности (что делает сотрудник)<textarea name="duties" rows="4" maxlength="2000" placeholder="Например: ведёт продажи в Москве, принимает товар, ежедневно сверяет кассу">${esc(u.duties||'')}</textarea></label><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="active" style="width:auto" ${u.active!==0?'checked':''}> Доступ разрешён</label>`,
   async f=>{await api('/api/user',{...f,id:u.id||0,active:f.active?1:0});toast('Сохранено');await load()})}
 
 /* ---------- страницы ---------- */
@@ -2320,7 +2404,8 @@ function dueLabel(t){if(!t.due)return '';const d=Math.round((Date.parse(t.due)-D
   return d<0?'просрочено · '+dmy(t.due)+tm:d==0?'сегодня'+tm:d==1?'завтра'+tm:dmy(t.due)+tm}
 function taskDialog(t,kind){t=t||{prio:1,kind:kind||'task',title:'',color:''};const its=tItems(t),k=t.kind||'task';
   dlg(t.id?'Изменить':'Новая запись',`<label>Тип<select name="kind">${Object.entries(KIND).map(([v,l])=>`<option value="${v}" ${v==k?'selected':''}>${l[1]} ${l[0]}</option>`).join('')}</select></label>
-<label>Заголовок<input name="title" required maxlength="200" value="${esc(t.title||'')}"></label>
+<label>Проект или заявка<select name="project">${projectOptions(t.project)}</select></label>
+<label>Заголовок<input name="title" required maxlength="200"  value="${esc(t.title||'')}"></label>
 <label>Текст<textarea name="descr" rows="3" maxlength="3000">${esc(t.descr||'')}</textarea></label>
 <label>Чек-лист (каждый пункт с новой строки, «✓ » в начале — уже сделано)<textarea name="items" rows="3" placeholder="Позвонить поставщику&#10;Проверить инвойс">${esc(its.map(i=>(i.d?'✓ ':'')+i.t).join('\n'))}</textarea></label>
 <label>Кому <span class="k">(видят только автор, получатель и владелец)</span><select name="assignee">${D.team.map(u=>`<option value="${u.id}" ${u.id==(t.assignee||D.me.id)?'selected':''}>${u.id==D.me.id?'Себе':esc(u.name)} · ${ROLE[u.role]}</option>`).join('')}</select></label>
@@ -2333,11 +2418,11 @@ function taskDialog(t,kind){t=t||{prio:1,kind:kind||'task',title:'',color:''};co
 function note1(t){const A=adm(),who=t.assignee_name||(D.team.find(u=>u.id==t.assignee)||{}).name||'—',can=D.me.role=='owner'||t.creator==D.me.id,its=tItems(t),dn=its.filter(i=>i.d).length,k=KIND[t.kind||'task'],done=t.status=='done',over=tOver(t);
 const nx=t.kind=='note'?[[done?'todo':'done',done?'Вернуть':'В архив']]:t.status=='todo'?[['doing','В работу'],['done','Готово']]:t.status=='doing'?[['done','Готово'],['todo','Вернуть']]:[['todo','Вернуть']];
 return `<div class="note ${t.color?'c-'+t.color:''} ${done?'done':''} ${over?'over':''} ${flt.fresh==t.id?'fresh':''}" data-nid="${t.id}">
-<div class="nh"><span class="ni ${over&&t.kind=='reminder'?'ring':''}">${k[1]}</span><b class="nt">${esc(t.title)}</b>${t.pinned?'<span class="pin" title="Закреплено">📌</span>':''}</div>
+${t.project?'<div class="k">'+esc(projectLabels[t.project])+'</div>':''}<div class="nh"><span class="ni ${over&&t.kind=='reminder'?'ring':''}">${k[1]}</span><b class="nt">${esc(t.title)}</b>${t.pinned?'<span class="pin" title="Закреплено">📌</span>':''}</div>
 ${t.descr?`<div class="nd">${esc(t.descr)}</div>`:''}
 ${its.length?`<div class="cl"><div class="pg"><i style="width:${Math.round(dn/its.length*100)}%"></i></div>${its.map((i,n)=>`<button class="ck ${i.d?'on':''} ${flt.just==t.id+'-'+n?'just':''}" data-act="tcheck" data-id="${t.id}" data-i="${n}"><span class="bx">${i.d?'✓':''}</span><span class="tx">${esc(i.t)}</span></button>`).join('')}<div class="k">${dn} из ${its.length}</div></div>`:''}
 <div class="nm">${t.due?`<span class="dchip ${over?'o':t.due==today()?'m':''}">${dueLabel(t)}</span>`:''}${t.repeat?`<span class="dchip">↻ ${{daily:'каждый день',weekly:'каждую неделю',monthly:'каждый месяц'}[t.repeat]}</span>`:''}${t.prio==2&&!done?'<span class="tag f">Срочно</span>':''}${t.kind=='task'&&t.status=='doing'?'<span class="dchip">в работе</span>':''}${(t.assignee!=D.me.id||t.creator!=D.me.id)?`<span class="k">${t.creator==D.me.id?'→ '+esc(t.assignee==D.me.id?'себе':who):'от '+esc(t.creator_name||'—')+(t.assignee!=D.me.id?' → '+esc(who):'')}</span>`:''}</div>
-<div class="bar na">${nx.map(([v,l])=>`<button class="btn sm ${v=='done'?'':'o'}" data-act="tstatus" data-id="${t.id}" data-v="${v}">${l}</button>`).join('')}<button class="btn sm o" data-act="tpin" data-id="${t.id}" aria-label="${t.pinned?'Открепить':'Закрепить'}">${t.pinned?'Открепить':'📌'}</button>${can?`<button class="btn sm o" data-act="edittask" data-id="${t.id}">Изменить</button><button class="btn sm o" data-act="deltask" data-id="${t.id}">Удалить</button>`:''}</div></div>`}
+${t.project==='order'?quotesView(t):''}<div class="bar na">${nx.map(([v,l])=>`<button class="btn sm ${v=='done'?'':'o'}" data-act="tstatus" data-id="${t.id}" data-v="${v}">${l}</button>`).join('')}<button class="btn sm o" data-act="tpin" data-id="${t.id}" aria-label="${t.pinned?'Открепить':'Закрепить'}">${t.pinned?'Открепить':'📌'}</button>${can?`<button class="btn sm o" data-act="edittask" data-id="${t.id}">Изменить</button><button class="btn sm o" data-act="deltask" data-id="${t.id}">Удалить</button>`:''}</div></div>`}
 function remBar(){const el=$('#rem');if(!el||!D)return;const n=D.tasks.filter(t=>t.kind=='reminder'&&t.status!='done'&&t.assignee==D.me.id&&t.due&&(t.due<today()||(t.due==today()&&(!t.due_time||t.due_time<=nowHM())))).length;
   el.innerHTML=n?`<button data-act="tab" data-v="task" class="rem"><span class="ring">🔔</span> Напоминаний к выполнению: ${n}</button>`:''}
 setInterval(()=>{if(D)remBar()},60000);
@@ -2440,6 +2525,103 @@ document.addEventListener('toggle',e=>{
   if(!body.childElementCount)body.innerHTML=ledgerDetail(D.ledger.rows[i],i);
 },true);
 
+const deskLabels={auto:'Авто по имени или логину',standard:'Общий обзор',books:'Аналитика и учёт',volume:'Объём продаж и опт',sport:'Garmin и опт',supply:'Закупки и предзаказы',store:'Розница и общение'};
+const projectLabels={irk:'Розничный магазин',smg:'SM Glasses',hardware:'Серверы и видеокарты',order:'Предзаказ клиента'};
+const optionsDesk=(obj,key)=>Object.entries(obj).map(([k,v])=>`<option value="${k}" ${key===k?'selected':''}>${v}</option>`).join('');
+const deskOptions=k=>optionsDesk(deskLabels,k);
+const projectOptions=k=>optionsDesk({'':'Без проекта',...(D.me.role==='owner'?projectLabels:{order:projectLabels.order})},k);
+let animateBoard=false;
+const workBtn=(act,v,label,extra='')=>`<button class="btn o sm" data-act="${act}" data-v="${v}" ${extra}>${label}</button>`;
+const jumpDesk=(v,label,chat='')=>workBtn('tab',v,label,chat?'data-chat="'+chat+'"':'');
+const inCard=(title,body)=>`<div class="card work-tile"><h3>${title}</h3>${body}</div>`;
+const workRow=(a,b)=>`<div class="r"><span>${esc(a)}</span><b>${esc(b)}</b></div>`;
+const orderBtn=(label,name='')=>workBtn('work-add','order',label,'data-kind="task" data-name="'+esc(name)+'"');
+function quotesView(t){
+  const rows=(t.quotes||[]).map(q=>({...q,usd:rateOf(q.cur)?(q.price+q.delivery)/rateOf(q.cur):null})),seen=new Set();
+  for(const q of rows){
+    const k=q.vendor.trim().toLowerCase();
+    q.state=seen.has(k)?'Заменено':q.until<today()?'Срок истёк':q.usd==null?'Нет курса':'';
+    seen.add(k);
+  }
+  const live=rows.filter(q=>!q.state).sort((a,b)=>a.usd-b.usd);
+  const line=q=>`<div class="r"><span>${esc(q.vendor)}<small class="k" style="display:block">${fm(q.price,q.cur)} + ${fm(q.delivery,q.cur)} · до ${dmy(q.until)}</small></span><b>${q.state||fm(q.usd,'USD')}</b></div>`;
+  const history=rows.filter(q=>q.state);
+  return `<div class="quotes">${live.length?'<b>Минимум с доставкой · '+esc(live[0].vendor)+' · '+fm(live[0].usd,'USD')+'</b>':''}${live.map(line).join('')}
+    ${history.length?'<details><summary>Вне сравнения · '+history.length+'</summary>'+history.map(line).join('')+'</details>':''}
+    ${t.status==='done'?'':workBtn('quote','', '+ Предложение','data-id="'+t.id+'"')}</div>`;
+}
+function requestQuote(id){
+  dlg('Предложение поставщика',`<p class="k">Укажите цену за весь объём заявки. Новая цена того же поставщика заменит предыдущую в сравнении.</p>
+  <label>Поставщик или площадка<input required name="vendor" maxlength="100"></label>
+  <label>Валюта<select name="cur">${curOpt('USD')}</select></label>
+  <div class="fg"><label>Цена партии<input required name="price" inputmode="decimal"></label><label>Доставка и сборы<input required name="delivery" inputmode="decimal" value="0"></label></div>
+  <label>Действует до<input type="date" name="until" min="${today()}" value="${today()}" required></label>`,async f=>{await api('/api/quote',{id,...f});await load()});
+}
+const projectMeta=[
+ ['irk','Иркутск · Розница','#167962','M3 10l3-6h12l3 6M3 10q2 5 6 0 3 5 6 0 4 5 6 0M5 13v7h14v-7M10 20v-5h4v5'],
+ ['smg','Китай · Разработка и производство','#6a55bc','M2 10l3-6m17 6-3-6M2 10h8v3a4 4 0 0 1-8 0zM14 10h8v3a4 4 0 0 1-8 0zM10 12q2-2 4 0'],
+ ['hardware','Поставки оборудования','#b45b23','M3 4h18v7H3zM3 14h18v7H3zM6 7.5h2M6 17.5h2M15 7.5h3M15 17.5h3']];
+function portfolio(){
+  const selected=flt.project||'irk',closed=!!flt.projectClosed;
+  const cards=projectMeta.map(([key,caption,color,path])=>{
+    const all=D.tasks.filter(t=>t.project===key),open=all.filter(t=>t.status!=='done'),tasks=all.filter(t=>t.kind!=='note'),n=tasks.filter(t=>t.status==='done').length;
+    const late=open.filter(t=>tOver(t)).length;
+    return `<button class="card work-tile project" data-act="work-project" data-v="${key}" aria-pressed="${key===selected}" style="--accent:${color}">
+    <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${path}"/></svg>
+    <strong>${projectLabels[key]}</strong><span class="k">${caption}</span>
+    <span class="track"><i style="width:${tasks.length?100*n/tasks.length:0}%"></i></span>
+    <span>Выполнено ${n} из ${tasks.length} · Заметок ${open.filter(t=>t.kind==='note').length}</span>
+    <small class="${late?'w':'k'}">${late?'Просрочено · '+late:esc(open.find(t=>t.kind!=='note')?.title||'Нет открытых задач')}</small></button>`;
+  }).join('');
+  const list=D.tasks.filter(t=>t.project===selected&&(t.status==='done')===closed);
+  return `<h2>Мои проекты</h2><div class="work-grid">${cards}</div>
+    <div class="bar"><h3 style="margin:0 auto 0 0">${projectLabels[selected]}</h3>
+    ${workBtn('work-add',selected,'+ Задача','data-kind="task"')}${workBtn('work-add',selected,'+ Заметка','data-kind="note"')}
+    ${workBtn('work-archive','',closed?'К открытым':'Архив')}</div>
+    <div class="notes">${list.map(note1).join('')||'<p class="k">'+(closed?'Архив пуст':'Добавьте первую задачу или заметку проекта.')+'</p>'}</div>
+    <div class="bar">${jumpDesk('bal','Баланс магазина') }${jumpDesk('debt','Расчёты') }${jumpDesk('task','Все записи') }${orderBtn('+ Предзаказ')}</div>`;
+}
+function workspace(classic){
+  const key=D.me.desk;
+  if(!key||key==='standard')return classic();
+  const me=D.me,personal=D.personal,stats=personal?.stats;
+  const money=x=>x.missing?'Нет курса':usdExact(x.cents);
+  const tile=(k,label)=>inCard(label,`<div class="v">${money(stats[k])}</div><span class="k">${stats[k].units} шт.${k==='garmin'?'':' · документов '+stats[k].count}</span>`);
+  const list=(xs,fn,empty)=>xs.map(fn).join('')||'<span class="k">'+empty+'</span>';
+  const buttons=(...arr)=>'<div class="bar">'+arr.join('')+'</div>';
+  const chats=buttons(jumpDesk('chat','Непрочитанные · '+D.chats.unread,'unread'),jumpDesk('chat','Нужен ответ · '+D.chats.flag,'flag'),jumpDesk('chat','Оптовые чаты','wholesale'),jumpDesk('chat','Розничные чаты','retail'));
+  const heading=`<h2>${esc(me.name)} · ${deskLabels[key]}</h2>`;
+  const open=D.tasks.filter(t=>t.status!=='done'&&t.assignee===me.id&&t.kind!=='note');
+  const tasks=inCard('Мой план · '+open.length,list(open.slice(0,6),t=>workRow(t.title,(tOver(t)?'Просрочено · ':'')+(t.due?dmy(t.due):t.status==='doing'?'В работе':'Без срока')),'Открытых задач нет')+buttons(jumpDesk('task','Все задачи'),workBtn('newtask','task','+ Задача')));
+  let html=heading;
+  if(key==='owner')html=portfolio();
+  else if(key==='books'){
+    if(D.ledger){
+      const side=(field,title)=>inCard(title,list(D.ledger.rows.filter(x=>!x.incomplete&&x[field]>0).sort((a,b)=>b[field]-a[field]).slice(0,8),x=>workRow(x.name,usdExact(x[field])),'Нет открытых сумм'));
+      html+=ledgerCards(D.ledger)+buttons(jumpDesk('an','Аналитика'),jumpDesk('fin','Касса и финансы'),jumpDesk('debt','Документы и оплаты'))+
+        '<div class="grid c2">'+side('plus','Крупнейшие должники')+side('minus','К оплате контрагентам')+'</div>';
+    }else html+=inCard('Личный учёт','<p>Общие расчёты доступны администратору и владельцу.</p>'+list(D.sales.filter(s=>s.user_id===me.id&&s.total-s.paid>.009),s=>workRow(s.cp_name||'Продажа №'+s.id,fm(s.total-s.paid,s.cur)),'Нет неоплаченных личных продаж')+buttons(jumpDesk('sale','Продажи')));
+  }else if(key==='supply'){
+    const requests=D.tasks.filter(t=>t.project==='order'&&t.status!=='done');
+    html+=buttons(orderBtn('+ Предзаказ'),jumpDesk('chat','Запросы в диалогах','preorder'),jumpDesk('inc','Все поставки'))+
+      `<h3>Заявки на предзаказ · ${requests.length}</h3><p class="k">Сравнение введённых предложений за одинаковую партию по текущим курсам. Цены с доставкой.</p>
+      <div class="notes">${list(requests,note1,'Активных заявок нет')}</div><div class="grid c2">`+
+      inCard('Что закупить',list(D.rec.slice(0,8),r=>`<div class="r"><span>${esc(r.n)}<small class="k" style="display:block">За 30 дней · ${r.sold} шт. · остаток ${r.stock} · в пути ${r.way||0}</small></span>${orderBtn('Заявка',r.n)}</div>`,'Пока нет рекомендаций'))+
+      inCard('Поставки · '+D.po.length,list([...D.po].sort((a,b)=>(a.eta||'9999').localeCompare(b.eta||'9999')).slice(0,8),x=>workRow(x.agent||x.name,x.eta?dmy(x.eta):'Без даты'),'Нет ожидаемых поставок'))+'</div>';
+  }else{
+    const store=key==='store',sport=key==='sport',focus=store?'retail':sport?'garmin':'all';
+    const labels={all:'Объём продаж',garmin:'Продажи Garmin',wholesale:'Оптовые продажи',retail:'Розничные продажи'};
+    html+=`<p class="k">Мои продажи CRM · ${personal.month} · оптовый чат или текущая отметка клиента · без категории ${stats.unknown.count}</p><div class="work-grid">${[focus,'wholesale',focus==='all'?'retail':'all'].map(k=>tile(k,labels[k])).join('')}</div>`+
+      buttons(jumpDesk('sale','Продажи'),jumpDesk('cp','Клиенты'),orderBtn('+ Предзаказ'))+
+      (store?inCard('Каналы продаж',Object.entries({shop:'В магазине',wholesale_chat:'Оптовый чат',direct:'Личное общение',unset:'Не указан'}).map(([k,v])=>workRow(v+' · '+stats[k].count,money(stats[k]))).join('')+chats):chats);
+    const buyers=inCard('Оптовые клиенты за месяц',list(personal.clients.slice(0,10),c=>workRow(c.name,c.units+' шт. · '+money(c)),'Нет личных продаж с отметкой «Опт»'));
+    const contact=inCard(store?'Розничные клиенты':'Контакты для опта',list(D.cps.filter(c=>c.type!=='supplier'&&c.tone===(store?'retail':'wholesale')).slice(0,10),c=>workRow(c.name,c.phone||'—'),'Нет клиентов с этой отметкой'));
+    const stock=inCard('Garmin в наличии',list(D.stock.filter(x=>/garmin|гармин/i.test(x.n)&&x.q>0).slice(0,12),x=>workRow(x.n,x.q+' шт.'+(x.p?' · '+fu(x.p):'')),'Нет остатков Garmin')+buttons(jumpDesk('stock','Склад')));
+    html+='<div class="grid c2">'+(sport?stock:store?contact:buyers)+(sport?buyers:store?buyers:contact)+'</div>';
+  }
+  return `<section class="workspace">${html}${tasks}<div class="bar">${workBtn('work-classic','',flt.classic?'Скрыть общий обзор':'Общий обзор')}</div>${flt.classic?classic():''}</section>`;
+}
+
 const V={
 bal(){const b=bl.data,head=`<div class="bar" style="justify-content:space-between"><h2>Баланс компании, $</h2><div class="bar" style="margin:0"><button class="btn sm" data-act="bdopen" data-v="${today()}">Баланс на сегодня</button><button class="btn sm o" data-act="bdopen" data-v="">Другой день</button>${b&&b.days&&b.days.length?`<button class="btn sm o" data-act="bdopen" data-v="${b.day}">Изменить этот день</button>`:''}</div></div>`;
 if(bd)return head+balEditor();
@@ -2522,7 +2704,7 @@ ${S.admins.length?`<div class="k">Получают уведомления: ${S.a
 <label>Пауза ИИ после вашего ответа с телефона, ч<input id="aipause" inputmode="numeric" value="${S.cfg.pause_h}"></label>
 <label>Модель<input id="aimodel" value="${esc(S.cfg.model)}"></label></div>
 <div class="bar"><button class="btn sm" data-act="aisave">Сохранить настройки</button></div></div></details>`:'';
-const L=cht.rows,list=`<div class="seg"><button class="${!cht.f?'on':''}" data-act="chf" data-v="">Все ${cht.cnt.all||''}</button><button class="${cht.f=='flag'?'on':''}" data-act="chf" data-v="flag">Нужен менеджер ${cht.cnt.flag||''}</button><button class="${cht.f=='unread'?'on':''}" data-act="chf" data-v="unread">Непрочитанные ${cht.cnt.unread||''}</button><button class="${cht.f=='wholesale'?'on':''}" data-act="chf" data-v="wholesale">🤝 Опт ${cht.cnt.opt||''}</button><button class="${cht.f=='retail'?'on':''}" data-act="chf" data-v="retail">🛍 Розница ${cht.cnt.ret||''}</button></div>
+const L=cht.rows,list=`<div class="seg" style="flex-wrap:wrap"><button class="${cht.f==='preorder'?'on':''}" data-act="chf" data-v="preorder">Предзаказы</button><button class="${!cht.f?'on':''}" data-act="chf" data-v="">Все ${cht.cnt.all||''}</button><button class="${cht.f=='flag'?'on':''}" data-act="chf" data-v="flag">Нужен менеджер ${cht.cnt.flag||''}</button><button class="${cht.f=='unread'?'on':''}" data-act="chf" data-v="unread">Непрочитанные ${cht.cnt.unread||''}</button><button class="${cht.f=='wholesale'?'on':''}" data-act="chf" data-v="wholesale">🤝 Опт ${cht.cnt.opt||''}</button><button class="${cht.f=='retail'?'on':''}" data-act="chf" data-v="retail">🛍 Розница ${cht.cnt.ret||''}</button></div>
 <input placeholder="Поиск по имени или тексту" data-chq value="${esc(cht.q)}">
 <div class="chl">${L.map(x=>`<button class="chi ${cur&&cur.id==x.id?'on':''}" data-act="chopen" data-id="${esc(x.id)}"><div class="r" style="border:0;padding:0"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.name)}</b><span class="k">${tago(x.last_t)}</span></div><div class="k" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.last_text||'')}</div><div>${x.unread?`<span class="tag">${x.unread} новых</span> `:''}${x.flag?'<span class="tag f">нужен менеджер</span> ':''}<span class="k">${TONE[x.tone]||''}${x.cp?' · '+esc(x.cp.name):''}</span> ${x.bot=='off'?'<span class="tag f">бот не пишет</span>':x.mode=='human'||x.human_until>Date.now()?'<span class="tag f">ведёт человек</span>':'<span class="k">· ИИ</span>'}</div></button>`).join('')||`<div class="card k">${cht.loaded?'Диалогов пока нет. Они появятся, когда клиенты напишут в рабочий аккаунт.':'Загружаю…'}</div>`}</div>`;
 const conv=cur?(()=>{const hum=cur.mode=='human'||cur.human_until>Date.now();return `<div class="card chc"><div class="r" style="border:0;padding:0 0 8px"><div><b>${esc(cur.name)}</b>${cur.uname?` <a class="k" href="https://t.me/${esc(cur.uname)}" target="_blank" rel="noopener">@${esc(cur.uname)}</a>`:''}<div class="k">${hum?(cur.mode=='human'?'Ведёт человек, ИИ молчит':'ИИ на паузе до '+new Date(cur.human_until).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})):'Отвечает ИИ'}</div></div><div class="bar" style="margin:0">${hum?`<button class="btn o sm" data-act="chmode" data-v="ai">Вернуть ИИ</button>`:`<button class="btn o sm" data-act="chmode" data-v="human">Взять на себя</button>`}<button class="btn o sm" data-act="chback">← Список</button></div></div>
@@ -2532,10 +2714,11 @@ ${adm()?`<label class="k" style="display:flex;gap:6px;align-items:center;margin:
 ${cur.bot=='off'?'<div class="k" style="margin:-4px 0 8px">Бот не отвечает этому клиенту'+(cur.cp?' (настройка контрагента)':'')+'.</div>':''}
 ${cur.flag?`<div class="card amb" style="margin:0 0 8px"><b>${esc(cur.flag)}</b> <button class="btn o sm" data-act="chunflag">Решено</button></div>`:''}
 <div class="chm" id="chm">${cur.msgs.map(m=>`<div class="mb ${m.dir}"><div>${esc(m.text)}</div><div class="k">${m.dir=='out'?({ai:'ИИ',staff:esc(m.uname||'сотрудник'),owner:'с телефона'}[m.who]||'')+' · ':''}${new Date(m.t).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</div></div>`).join('')}</div>
-<textarea id="chtxt" rows="3" style="width:100%" placeholder="Ответ клиенту…">${esc(cht.draft||'')}</textarea>
+<div class="bar"><button class="btn o sm" data-act="work-chat-order">+ Предзаказ из диалога</button></div><textarea id="chtxt"  rows="3" style="width:100%" placeholder="Ответ клиенту…">${esc(cht.draft||'')}</textarea>
 <div class="bar"><button class="btn" data-act="chsend">Отправить</button><button class="btn o sm" data-act="chdraft">${cht.drafting?'ИИ пишет…':'✨ Предложить ответ ИИ'}</button><label class="k" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="chtake" style="width:auto" ${hum?'':'checked'}> после ответа ИИ молчит в этом чате</label></div></div>`})():'';
 return `<div class="bar" style="justify-content:space-between"><h2>Диалоги</h2><span class="k">Telegram${cht.st&&cht.st.tg.ok?' · на связи':''}</span></div>${st}<div class="chw ${cur?'open':''}"><div class="chlw">${list}</div><div class="chcw">${conv||'<div class="card k">Выберите диалог слева</div>'}</div></div>`},
-dash(){const A=adm(),ym=today().slice(0,7),td=today();
+dash(){return workspace(()=>V.classic())},
+classic(){const A=adm(),ym=today().slice(0,7),td=today();
 const st=D.stock.filter(x=>x.q>0),cost=st.reduce((a,x)=>a+x.q*(x.cost||0),0),units=st.reduce((a,x)=>a+x.q,0);
 const old=[...st].filter(x=>x.days>=30).sort((x,y)=>y.days-x.days||y.q-x.q),oldV=st.filter(x=>x.days>60).reduce((a,x)=>a+x.q*(x.cost||0),0),oldN=st.filter(x=>x.days>60).length;
 const top=[...st].sort((x,y)=>y.q-x.q).slice(0,8),mq=top[0]?top[0].q:1,low=st.filter(x=>x.q<=3).sort((a,b)=>a.q-b.q).slice(0,6);
@@ -2715,6 +2898,9 @@ function draw0(){
   if(rebuild||changed||badgeChanged)placeInd(rebuild||changed);
   if(!sf)sf=newSale();if(!pf&&adm())pf=newBuy();
   const mn=$('#main');mn.innerHTML=V[tab]();
+  if(tab==='dash'&&(changed||animateBoard)&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
+    mn.querySelectorAll('.work-tile').forEach((el,i)=>el.animate?.([{opacity:.35,transform:'translateY(6px)'},{opacity:1,transform:'none'}],{duration:260,delay:Math.min(i,4)*40,fill:'backwards'}));
+  animateBoard=false;
   flt.fresh='';remBar();const qf=$('#qaf');if(qf)qf.onsubmit=async e=>{e.preventDefault();const v=$('#qa').value.trim();if(!v)return;try{await api('/api/task',{title:v,kind:'note',prio:1});$('#qa').value='';toast('Заметка сохранена');await load()}catch(_){}};
   const f=$('#pwf');if(f)f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(f));try{await api('/api/password',d);toast('Пароль изменён');f.reset()}catch(_){}};
 }
@@ -2723,10 +2909,29 @@ function draw0(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
   const run=async fn=>{try{await fn()}catch(_){}};
+  if(a==='work-chat-order'&&cht.cur){
+    const ch=cht.cur;
+    cht.draft=$('#chtxt')?.value||'';
+    taskDialog({kind:'task',prio:1,project:'order',assignee:D.buyer||D.me.id,title:'Предзаказ · '+(ch.name||ch.uname||''),descr:[ch.uname||'',ch.msgs.slice().reverse().find(m=>m.dir==='in')?.text||ch.last_text||''].join(' ').trim().slice(0,3000)});
+    return;
+  }
+  if(a==='work-add'){
+    const project=b.dataset.v,order=project==='order';
+    flt.projectClosed=false;
+    taskDialog({kind:b.dataset.kind,project,prio:1,assignee:order?D.buyer||D.me.id:D.me.id,title:b.dataset.name||'',descr:b.dataset.desc||''});
+    return;
+  }
+  if(a==='work-project'){flt.project=b.dataset.v;flt.projectClosed=false;animateBoard=true;draw();return}
+  if(a==='work-archive'){flt.projectClosed=!flt.projectClosed;draw();return}
+  if(a==='work-classic'){flt.classic=!flt.classic;draw();return}
+  if(a==='quote'){requestQuote(id);return}
   if(a=='tab'){
     const next=b.dataset.v;
     if(!D||next===tab||!tabs().includes(next))return;
     navVersion++;tab=next;flt.q='';
+    if(next==='chat'&&b.dataset.chat&&cht.draft&&cht.cur){toast('Сохранён открытый диалог с черновиком')}
+    else if(next==='chat'&&b.dataset.chat){cht.f=b.dataset.chat;cht.cur=null;cht.q='';cht.rows=[];cht.loaded=false;cht.draft=''}
+
     if(tab==='an')loadAn();
     if(tab==='bal'&&!bd)loadBal();
     if(tab==='fin')loadFin();
@@ -2790,7 +2995,7 @@ document.addEventListener('click',async e=>{
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
   else if(a=='savesale')run(async()=>{const p={...sf,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
     await api('/api/sale',p);toast(sf.id?'Продажа обновлена':'Продажа проведена');sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
-  else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
+  else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,contact_channel:s.contact_channel||"",date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
   else if(a=='cancelsale'){sf=newSale();ui.so=false;draw()}
   else if(a=='sfopen'){ui.so=true;draw();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
   else if(a=='sfclose'){ui.so=false;draw()}
