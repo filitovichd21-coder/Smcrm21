@@ -1,0 +1,41 @@
+name: SM CRM approval
+run-name: SM-CRM ${{ inputs.mode }} ${{ inputs.commit }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = проверка, deploy = разрешить установку"
+        type: choice
+        options: [check, deploy]
+        default: check
+        required: true
+      commit:
+        description: "Полный SHA последнего коммита main (40 символов)"
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify owner, branch and exact revision
+        env:
+          REV: ${{ inputs.commit }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = filitovichd21-coder/Smcrm21
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = "$OWNER"
+          test "$GITHUB_TRIGGERING_ACTOR" = "$OWNER"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$REV" = "$GITHUB_SHA"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check installer and application without running installer
+        run: |
+          bash -n install.sh
+          python3 ops/approval.py check
