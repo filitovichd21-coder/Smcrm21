@@ -250,7 +250,7 @@ async function sync(){
       const seen=new Map(db.prepare('SELECT name,since FROM stock_seen').all().map(x=>[x.name,x.since])),have=new Set();
       tx(()=>{for(const r of stock){if((r.stock||0)>0){have.add(r.name);if(!seen.has(r.name)){db.prepare('INSERT OR IGNORE INTO stock_seen(name,since) VALUES(?,?)').run(r.name,tdy);seen.set(r.name,tdy)}}}
         for(const k of [...seen.keys()])if(!have.has(k)){db.prepare('DELETE FROM stock_seen WHERE name=?').run(k);seen.delete(k)}});
-      put('stock',stock.map(r=>({n:r.name,c:r.code||r.article||'',q:r.stock||0,res:r.reserve||0,tr:r.inTransit||0,cost:bu?r2((r.price||0)/100*bu):null,p:bu?r2((r.salePrice||0)/100*bu):null,days:r.stockDays!=null?Math.round(r.stockDays):((r.stock||0)>0?diffDays(seen.get(r.name)||tdy,tdy):0),dsrc:r.stockDays!=null?'ms':'seen'})));
+      put('stock',stock.map(r=>({msId:idOf(r),msType:r.meta?.type,n:r.name,c:r.code||r.article||'',q:r.stock||0,res:r.reserve||0,tr:r.inTransit||0,cost:bu?r2((r.price||0)/100*bu):null,p:bu?r2((r.salePrice||0)/100*bu):null,days:r.stockDays!=null?Math.round(r.stockDays):((r.stock||0)>0?diffDays(seen.get(r.name)||tdy,tdy):0),dsrc:r.stockDays!=null?'ms':'seen'})));
       if(!bu)st.warn=(st.warn?st.warn+'; ':'')+'Не определён курс валюты учёта МойСклад к доллару: себестоимость не пересчитана'}
     prog='Контрагенты…';
     try{await syncCps(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'контрагенты: '+String(e.message||e).slice(0,100)}
@@ -366,7 +366,7 @@ async function syncSheets(manual){
 /* ---------- запись баланса обратно в Google Таблицу (через Apps Script) ---------- */
 db.exec("CREATE TABLE IF NOT EXISTS gs_push(day TEXT PRIMARY KEY,t INTEGER,ok INTEGER,err TEXT,tries INTEGER DEFAULT 0)");
 const gpCfg=()=>{let c=get('gs_push_cfg',null);if(!c||!c.key){c={url:'',on:false,...(c||{}),key:crypto.randomBytes(18).toString('hex')};put('gs_push_cfg',c)}return c};
-const GS_SCRIPT=key=>`// SM CRM → запись ежедневного баланса в эту таблицу (v2)
+const GS_SCRIPT=key=>`// SM CRM → продажи и ежедневный баланс (v3)
 const KEY='${key}';
 function doPost(e){
   var out=function(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)};
@@ -374,9 +374,28 @@ function doPost(e){
     var b=JSON.parse(e.postData.contents);
     if(b.key!==KEY)return out({ok:0,err:'Неверный ключ'});
     var ss=SpreadsheetApp.getActiveSpreadsheet();
-    if(b.ping)return out({ok:1,name:ss.getName()});
+    if(b.ping)return out({ok:1,name:ss.getName(),salesV3:true,sheetId:ss.getId()});
     var lock=LockService.getScriptLock();lock.waitLock(20000);
     try{
+      if(b.sale){
+        var x=b.sale;
+        if(b.target!==ss.getId()||!/^[-a-f0-9]{36}$/i.test(x.key)||!(x.version>0))throw Error('Проверьте таблицу и идентификатор');
+        var title='Продажи CRM',tab=ss.getSheetByName(title)||ss.insertSheet(title);
+        var header=['Ключ CRM','Версия','Продажа №','Дата','Город','Контрагент','Сотрудник','Канал','Товары × количество × цена','Валюта','Сумма','Оплачено','Остаток','Оплаты','Статус'];
+        if(!tab.getLastRow())tab.getRange(1,1,1,header.length).setValues([header]);
+        if(JSON.stringify(tab.getRange(1,1,1,header.length).getValues()[0])!==JSON.stringify(header))throw Error('Другие заголовки в листе продаж');
+        var lastRow=tab.getLastRow(),matches=lastRow<2?[]:tab.getRange(2,1,lastRow-1,1).createTextFinder(x.key).matchEntireCell(true).findAll();
+        if(matches.length>1)throw Error('Повтор ключа продажи');
+        var row=matches.length?matches[0].getRow():lastRow+1;
+        if(matches.length&&Number(tab.getRange(row,2).getValue())>x.version)throw Error('Устаревшая версия');
+        var goods=x.items.map(function(i){return i.name+' × '+i.qty+' × '+i.price}).join(' | ');
+        var pays=x.payments.map(function(i){return i.date+' '+i.method+' '+i.amount}).join(' | ');
+        var values=[x.key,x.version,x.id,x.date,x.city,x.customer,x.seller,x.channel,goods,x.cur,x.removed?0:x.total,x.removed?0:x.paid,x.removed?0:Math.round((x.total-x.paid)*100)/100,pays,x.removed?'Отменена':'Активна'];
+        if(row>tab.getMaxRows())tab.insertRowsAfter(tab.getMaxRows(),1);
+        tab.getRange(row,1,1,header.length).setValues([values.map(function(v){return typeof v==='string'&&/^[=+@-]/.test(v.trim())?"'"+v:v})]);
+        SpreadsheetApp.flush();
+        return out({ok:1,saleKey:x.key,version:x.version});
+      }
       var name=b.day.split('-').reverse().join('.'),nm=function(x){return String(x.getName()).trim()};
       var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
       var ds=ss.getSheets().filter(function(x){return re.test(nm(x))});
@@ -406,6 +425,162 @@ const gpCall=async body=>{const c=gpCfg();if(!c.url)throw new Error('Ссылк�
   const r=await fetch(c.url,{method:'POST',headers:{'content-type':'text/plain;charset=utf-8'},body:JSON.stringify({...body,key:c.key}),redirect:'follow',signal:AbortSignal.timeout(60000)}).catch(e=>{throw new Error('Нет связи с Google: '+String(e.message||e).slice(0,80))});
   const t=await r.text();let o;try{o=JSON.parse(t)}catch{throw new Error(r.status==200?'Google вернул не JSON. Проверьте, что доступ к веб-приложению — «Все» (Anyone)':'Google ответил '+r.status)}
   if(!o.ok)throw new Error(o.err||'Ошибка скрипта');return o};
+// Outgoing sales. A transaction commits the sale and its delivery intents together.
+db.exec(`CREATE TABLE IF NOT EXISTS sale_delivery(
+ uid TEXT, dest TEXT, sid INTEGER, created INTEGER, revision INTEGER, payload TEXT,
+ state TEXT, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, error TEXT DEFAULT '',
+ remote TEXT DEFAULT '', stamp TEXT DEFAULT '', pending INTEGER DEFAULT 0, touched INTEGER,
+ PRIMARY KEY(uid,dest));
+ CREATE INDEX IF NOT EXISTS delivery_due ON sale_delivery(dest,state,due);
+ CREATE INDEX IF NOT EXISTS delivery_remote ON sale_delivery(remote);
+ CREATE INDEX IF NOT EXISTS delivery_sale ON sale_delivery(sid,created);
+ CREATE TABLE IF NOT EXISTS sale_requests(token TEXT PRIMARY KEY, actor INTEGER, sid INTEGER, hash TEXT);`);
+if(!db.prepare('pragma table_info(sales)').all().some(x=>x.name==='export_uid'))db.exec('ALTER TABLE sales ADD COLUMN export_uid TEXT');
+const saleConfig=()=>get('sale_delivery_config',{gs:false,ms:false,stores:{}});
+const deliveryIssue=message=>{throw new Bad(message)};
+function enqueueSale(id,event){
+  const c=saleConfig();
+  const s=db.prepare(`SELECT s.*,c.name customer,u.name seller FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?`).get(id);
+  if(!s)return;
+  if(event==='new'&&(c.gs||c.ms)){
+    s.export_uid=crypto.randomUUID();
+    db.prepare('UPDATE sales SET export_uid=? WHERE id=?').run(s.export_uid,id);
+  }
+  if(!s.export_uid)return;
+  const items=db.prepare('SELECT name,price,qty FROM sale_items WHERE sale_id=? ORDER BY id').all(id);
+  const payments=db.prepare("SELECT amount,date,method FROM payments WHERE kind='sale' AND ref=? ORDER BY id").all(id);
+  const snapshot=JSON.stringify({id,date:s.date,time:new Date(s.created+10800000).toISOString().slice(11,19),city:s.city,customer:s.customer||'',cp:s.cp_id,seller:s.seller||'',cur:s.cur,total:s.total,channel:s.contact_channel||'',items,payments,paid:r2(payments.reduce((n,x)=>n+x.amount,0)),removed:event==='delete'});
+  for(const dest of ['gs','ms']){
+    if(event==='new'&&c[dest])db.prepare("INSERT INTO sale_delivery(uid,dest,sid,created,revision,payload,state,touched) VALUES(?,?,?,?,1,?,'waiting',?)").run(s.export_uid,dest,id,s.created,snapshot,Date.now());
+    else if(event!=='new'&&!(event==='pay'&&dest==='ms'))
+      db.prepare("UPDATE sale_delivery SET revision=revision+1,payload=?,state='waiting',attempts=0,due=0,error='',touched=? WHERE uid=? AND dest=?").run(snapshot,Date.now(),s.export_uid,dest);
+  }
+}
+async function sendSheet(job,s,c){
+  if(!c.url||gpCfg().url!==c.url)deliveryIssue('Изменился адрес Google. Проверьте подключение.');
+  const result=await gpCall({sale:{key:job.uid,version:job.revision,...s},target:c.target});
+  if(result.saleKey!==job.uid||result.version!==job.revision)deliveryIssue('Google не подтвердил строку. Проверьте версию скрипта.');
+  return {remote:job.uid};
+}
+const uuidOK=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id);
+function msRef(type,id){
+  if(!uuidOK(id))deliveryIssue('Не определён идентификатор '+type);
+  return {meta:{type,href:MS+'/entity/'+type+'/'+id,mediaType:'application/json'}};
+}
+async function saleMS(path,method='GET',body){
+  if(!TOKEN)deliveryIssue('МойСклад не подключён');
+  const r=await fetch(MS+path,{method,redirect:'error',headers:{Authorization:'Bearer '+TOKEN,Accept:'application/json;charset=utf-8','Content-Type':'application/json'},body:body&&JSON.stringify(body),signal:AbortSignal.timeout(25000)});
+  if(!r.ok){
+    if(r.status>=400&&r.status<500&&![408,429].includes(r.status))deliveryIssue('МойСклад '+r.status+' · проверьте документ и права записи');
+    throw Error('ms');
+  }
+  return r.json();
+}
+async function sendDemand(job,s,c){
+  const path='/entity/demand',code='smcrm-'+job.uid;
+  const existing=await saleMS(path+'?filter='+encodeURIComponent('syncId='+job.uid)+'&limit=2');
+  if(!Array.isArray(existing.rows)||existing.meta?.size!==existing.rows.length||existing.rows.length>1)deliveryIssue('Нужна сверка идентификатора отгрузки');
+  const doc=existing.rows[0];
+  if(doc&&(doc.syncId!==job.uid||!uuidOK(doc.id)||doc.externalCode!==code))deliveryIssue('Не совпадает привязка отгрузки');
+  if(job.remote&&doc?.id!==job.remote)deliveryIssue('Связанная отгрузка отсутствует. Проверьте МойСклад');
+  if(job.pending&&!doc)deliveryIssue('Нет подтверждения создания. Проверьте отгрузки перед повтором');
+  if(s.removed){
+    if(doc)deliveryIssue('Продажа удалена в CRM. Проверьте отмену отгрузки в МойСкладе');
+    return {};
+  }
+  const marker='SM CRM №'+s.id+' · '+job.uid+' · v'+job.revision;
+  if(doc&&doc.description===marker&&doc.applicable===false&&doc.updated&&doc.sum===Math.round(s.total*100))return {remote:doc.id,stamp:doc.updated};
+  if(doc&&(doc.applicable!==false||!job.stamp||doc.updated!==job.stamp))deliveryIssue('Отгрузка проведена или менялась вне CRM. Нужна сверка');
+  const store=c.stores[s.city];
+  if(!uuidOK(store))deliveryIssue('Выберите склад для города продажи');
+  const agent=s.cp?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(s.cp)?.ms_id:c.walkIn;
+  if(!uuidOK(agent))deliveryIssue(s.cp?'У клиента нет связи с МойСкладом':'Не выбран покупатель для анонимной продажи');
+  const currencies=Object.keys(FX.ids).filter(id=>FX.ids[id]===s.cur);
+  if(currencies.length!==1)deliveryIssue('Не определена валюта документа. Обновите справочники');
+  const stock=get('stock',[]);
+  const positions=s.items.map(i=>{
+    const found=stock.filter(p=>ledgerNorm(p.n)===ledgerNorm(i.name));
+    if(found.length!==1||!['product','variant'].includes(found[0].msType)||!uuidOK(found[0].msId))deliveryIssue('Не найден однозначный товар · '+i.name);
+    if(r2(i.price)!==i.price)deliveryIssue('Проверьте точность цены');
+    const p=found[0];return {quantity:i.qty,price:Math.round(i.price*100),assortment:msRef(p.msType,p.msId)};
+  });
+  const data={organization:msRef('organization',c.org),agent:msRef('counterparty',agent),store:msRef('store',store),
+    applicable:false,moment:s.date+' '+s.time,description:marker,rate:{currency:msRef('currency',currencies[0])},positions};
+  if(!doc)Object.assign(data,{syncId:job.uid,externalCode:code});
+  if(!saleConfig().ms||!db.prepare('SELECT 1 FROM sale_delivery WHERE uid=? AND dest=? AND revision=?').get(job.uid,job.dest,job.revision))return {remote:job.remote,stamp:job.stamp,skip:true};
+  if(!doc)db.prepare('UPDATE sale_delivery SET pending=1 WHERE uid=? AND dest=?').run(job.uid,job.dest);
+  const r=await saleMS(path+(doc?'/'+doc.id:''),doc?'PUT':'POST',data);
+  if(r.sum!==Math.round(s.total*100))deliveryIssue('Проверьте сумму в МойСкладе');
+  if(!uuidOK(r.id)||r.syncId!==job.uid||r.applicable!==false||r.description!==marker||!r.updated)throw Error('ack');
+  return {remote:r.id,stamp:r.updated};
+}
+const runningDest=new Set();
+async function flushSales(dest){
+  if(runningDest.has(dest))return;
+  runningDest.add(dest);
+  try{
+    for(let i=0;i<10;i++){
+      const c=saleConfig();if(!c[dest])break;
+      const job=db.prepare("SELECT * FROM sale_delivery WHERE dest=? AND state='waiting' AND due<=? ORDER BY touched LIMIT 1").get(dest,Date.now());
+      if(!job)break;
+      try{
+        const result=await (dest==='gs'?sendSheet:sendDemand)(job,JSON.parse(job.payload),c);
+        if(result.skip)break;
+        db.prepare(`UPDATE sale_delivery SET pending=0,remote=?,stamp=?,state=CASE WHEN revision=? THEN 'sent' ELSE state END,touched=? WHERE uid=? AND dest=?`).run(result.remote||'',result.stamp||'',job.revision,Date.now(),job.uid,dest);
+      }catch(e){
+        const stop=e instanceof Bad||job.attempts>=8;
+        const message=e instanceof Bad?e.message:dest==='gs'?'Нет подтверждения Google. Проверьте скрипт и доступ.':'Нет подтверждения МойСклада';
+        db.prepare('UPDATE sale_delivery SET attempts=attempts+1,state=?,error=?,due=?,touched=? WHERE uid=? AND dest=? AND revision=?').run(stop?'review':'waiting',message,Date.now()+Math.min(900000,10000*2**job.attempts),Date.now(),job.uid,dest,job.revision);
+      }
+    }
+  }finally{runningDest.delete(dest)}
+}
+function dispatchSales(){for(const d of ['gs','ms'])flushSales(d).catch(()=>console.error('Ошибка очереди продаж',d))}
+const routeCities=['Москва','Иркутск','Дубай','Другое'];
+async function deliverySettings(me,b){
+  if(me.role!=='owner')throw new Bad('Только владелец',403);
+  const c=saleConfig();
+  if(b?.action==='catalog'){
+    const data={};
+    for(const name of ['organization','store']){
+      const list=await all('/entity/'+name+'?filter=archived=false');
+      data[name]=list.filter(x=>uuidOK(x.id)&&!x.archived).map(x=>({id:x.id,name:x.name}));
+    }
+    put('sale_catalog',data);
+  }else if(b?.action==='save'){
+    const next={...c,gs:!!b.gs,ms:!!b.ms};
+    if(next.ms){
+      const cat=get('sale_catalog',{});
+      if(!TOKEN||!cat.organization?.some(x=>x.id===b.org))throw new Bad('Загрузите справочники и выберите организацию');
+      next.org=b.org;next.stores={};
+      for(const city of routeCities){
+        const id=b.stores?.[city];if(!id)continue;
+        if(!cat.store?.some(x=>x.id===id))throw new Bad('Проверьте выбор склада');
+        next.stores[city]=id;
+      }
+      if(!Object.keys(next.stores).length)throw new Bad('Выберите хотя бы один склад');
+      if(b.walkIn&&!db.prepare("SELECT 1 FROM cps WHERE ms_id=? AND type!='supplier'").get(b.walkIn))throw new Bad('Проверьте розничного покупателя');
+      next.walkIn=b.walkIn||'';
+    }
+    if(next.gs){
+      next.url=gpCfg().url;
+      const r=await gpCall({ping:1}).catch(()=>null);
+      if(!r?.salesV3||!r.sheetId||gpCfg().url!==next.url)throw new Bad('Проверьте URL и обновите развёртывание Apps Script до v3');
+      next.target=r.sheetId;next.name=r.name;
+      if(c.target&&c.target!==r.sheetId)throw new Bad('Другая таблица. Проверьте назначение экспорта');
+    }
+    if(JSON.stringify(saleConfig())!==JSON.stringify(c))throw new Bad('Настройки уже изменились. Откройте заново',409);
+    put('sale_delivery_config',next);
+  }else if(b?.action==='retry'){
+    if(!['ms','gs'].includes(b.dest)||!uuidOK(b.uid))throw new Bad('Проверьте запись');
+    db.prepare("UPDATE sale_delivery SET state='waiting',pending=CASE WHEN state='review' THEN 0 ELSE pending END,attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
+  }
+  const {url,target,...config}=saleConfig();
+  return {config,cat:get('sale_catalog',{}),cities:routeCities,google:!!gpCfg().url,token:!!TOKEN,
+    counts:db.prepare('SELECT dest,state,COUNT(*) n FROM sale_delivery GROUP BY dest,state').all(),
+    jobs:db.prepare("SELECT uid,dest,sid,state,attempts,error,touched,remote,pending FROM sale_delivery ORDER BY state='sent',touched DESC LIMIT 60 OFFSET ?").all(Math.max(0,parseInt(b?.offset,10)||0))};
+}
+
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
   return {day,profit:d.profit,adj:d.adj||0,note:d.note||'',items:db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x})),exp:db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>({...x}))}}
 const gpBusy=new Set();
@@ -778,7 +953,7 @@ function salesFeed(u,q){
   const s=String(q.get('q')||'').slice(0,80).replace(/[%_]/g,''),like='%'+s+'%',src=q.get('src')||'all',off=Math.max(0,+q.get('offset')||0);
   const parts=[],args=[];
   if(src!='app'){
-    parts.push("SELECT 'ms' src,d.id id,substr(d.moment,1,10) d,d.moment t FROM ms_docs d WHERE d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=?"+(adm?'':' AND lower(d.owner)=lower(?)')+(s?" AND (d.name LIKE ? OR d.agent LIKE ? OR EXISTS(SELECT 1 FROM ms_items i WHERE i.doc=d.id AND i.name LIKE ?))":''));
+    parts.push("SELECT 'ms' src,d.id id,substr(d.moment,1,10) d,d.moment t FROM ms_docs d WHERE d.applicable=1 AND substr(d.moment,1,10)>=? AND substr(d.moment,1,10)<=?"+(src==='ms'?'':" AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=d.id)")+(adm?'':' AND lower(d.owner)=lower(?)')+(s?" AND (d.name LIKE ? OR d.agent LIKE ? OR EXISTS(SELECT 1 FROM ms_items i WHERE i.doc=d.id AND i.name LIKE ?))":''));
     args.push(from,to);if(!adm)args.push(u.name);if(s)args.push(like,like,like);
   }
   if(src!='ms'){
@@ -799,7 +974,7 @@ function salesFeed(u,q){
 }
 function todayRep(u,q){
   const adm=isAdm(u),day=DATE.test(q.get('day')||'')?q.get('day'):mskTime().slice(0,10);
-  const ms=db.prepare("SELECT kind,COUNT(*) n,COALESCE(SUM(usd),0) u FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)=?"+(adm?'':' AND lower(owner)=lower(?)')+" GROUP BY kind").all(...(adm?[day]:[day,u.name]));
+  const ms=db.prepare("SELECT kind,COUNT(*) n,COALESCE(SUM(usd),0) u FROM ms_docs WHERE applicable=1 AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=ms_docs.id) AND substr(moment,1,10)=?"+(adm?'':' AND lower(owner)=lower(?)')+" GROUP BY kind").all(...(adm?[day]:[day,u.name]));
   let n=0,usd=0,ret=0,rc=0;for(const r of ms){if(r.kind=='return'){ret+=r.u;rc+=r.n}else{n+=r.n;usd+=r.u}}
   const ap=db.prepare("SELECT cur,total FROM sales WHERE date=?"+(adm?'':' AND user_id=?')).all(...(adm?[day]:[day,u.id]));
   let an=0,au=0;for(const r of ap){an++;au+=toUsd(r.cur,r.total||0)}
@@ -1270,7 +1445,7 @@ function candidates(day,place,du,diff){
     const left=r2(r.total-r.paid);
     if(left>0.009)out.push({t:'Продажа №'+r.id+(r.cp?' · '+r.cp:'')+' не оплачена полностью: остаток '+left+' '+r.cur,w:2});
     else if(Math.abs(toUsd(r.cur,r.total)-want)<=tol)out.push({t:'Продажа №'+r.id+(r.cp?' · '+r.cp:'')+' на '+r.total+' '+r.cur+' совпадает по сумме с расхождением',w:1})});
-  db.prepare("SELECT name,agent,store,usd,kind FROM ms_docs WHERE applicable=1 AND moment>=? AND moment<? AND usd IS NOT NULL").all(day,addDays(day,1)).forEach(r=>{
+  db.prepare("SELECT name,agent,store,usd,kind FROM ms_docs WHERE applicable=1 AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=ms_docs.id) AND moment>=? AND moment<? AND usd IS NOT NULL").all(day,addDays(day,1)).forEach(r=>{
     if(Math.abs(r.usd-want)<=tol)out.push({t:'МойСклад '+r.name+(r.agent?' · '+r.agent:'')+' на $'+r2(r.usd)+' совпадает по сумме',w:1})});
   return out.sort((a,b)=>b.w-a.w).slice(0,8);
 }
@@ -1290,7 +1465,7 @@ function finCurrent(){
 function finReport(from,to){
   const out=[];let cum=0;const month=from.slice(0,7);
   for(let d=from;d<=to;d=addDays(d,1)){
-    const ms=r2(db.prepare("SELECT COALESCE(SUM(CASE WHEN kind IN ('demand','retail') THEN usd ELSE -usd END),0) s FROM ms_docs WHERE applicable=1 AND moment>=? AND moment<?").get(d,addDays(d,1)).s);
+    const ms=r2(db.prepare("SELECT COALESCE(SUM(CASE WHEN kind IN ('demand','retail') THEN usd ELSE -usd END),0) s FROM ms_docs WHERE applicable=1 AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=ms_docs.id) AND moment>=? AND moment<?").get(d,addDays(d,1)).s);
     const ap=r2(db.prepare("SELECT COALESCE(SUM(total/COALESCE(NULLIF(rate,0),1)),0) s FROM sales WHERE date=?").get(d).s);
     const L=dayLines(d);let cin=0,outc=0,close=0,usdt=0,diff=0,nsh=0;
     for(const p of PLACES){const c=shiftCalc(d,p,L[p]);
@@ -1435,6 +1610,15 @@ function items(arr,what){
 const cpCheck=id=>{if(!id)return null;const c=db.prepare('SELECT id FROM cps WHERE id=?').get(+id);if(!c)throw new Bad('Контрагент не найден');return +id};
 function saveSale(u,b){
   const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
+  const token=!id&&/^[a-f0-9]{32}$/.test(b.requestId||'')?b.requestId:null;
+  const hash=token?crypto.createHash('sha256').update(JSON.stringify(b)).digest('hex'):'';
+  if(token){
+    const prev=db.prepare('SELECT * FROM sale_requests WHERE token=?').get(token);
+    if(prev){
+      if(prev.actor!==u.id||prev.hash!==hash)throw new Bad('Продажа уже сохранена. Проверьте список продаж.',409);
+      return {id:prev.sid,repeated:true};
+    }
+  }
   const date=DATE.test(b.date)?b.date:today(),cur=CUR.includes(b.cur)?b.cur:'USD';
   let rate=cur=='USD'?1:(isAdm(u)&&+b.rate>0?+b.rate:needRate(cur));
   const it=items(b.items),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
@@ -1460,6 +1644,8 @@ function saveSale(u,b){
       if(!['','wholesale_chat','direct','shop'].includes(b.contact_channel))throw new Bad('Неизвестный канал');
       db.prepare('UPDATE sales SET contact_channel=? WHERE id=?').run(b.contact_channel,sid);
     }
+    if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
+    enqueueSale(sid,id?'edit':'new');
     return {id:sid};
   });
 }
@@ -1499,7 +1685,7 @@ function cpStats(){
   const d90=mskTime(90*864e5).slice(0,10),d30=mskTime(30*864e5).slice(0,10),st={};
   const cps=db.prepare("SELECT id,name,type FROM cps").all(),byName=new Map(cps.map(c=>[c.name.trim().toLowerCase(),c.id]));
   const add=(id,u,n,days)=>{const o=st[id]||(st[id]={u:0,n:0,days:new Set()});o.u+=u;o.n+=n;days.forEach(x=>o.days.add(x))};
-  const md={};for(const r of db.prepare("SELECT agent,kind,COALESCE(usd,0) u,substr(moment,1,10) d FROM ms_docs WHERE applicable=1 AND substr(moment,1,10)>=?").all(d90)){const id=byName.get(String(r.agent||'').trim().toLowerCase());if(!id)continue;add(id,r.kind=='return'?-r.u:r.u,r.kind=='return'?0:1,r.kind!='return'&&r.d>=d30?[r.d]:[])}
+  const md={};for(const r of db.prepare("SELECT agent,kind,COALESCE(usd,0) u,substr(moment,1,10) d FROM ms_docs WHERE applicable=1 AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=ms_docs.id) AND substr(moment,1,10)>=?").all(d90)){const id=byName.get(String(r.agent||'').trim().toLowerCase());if(!id)continue;add(id,r.kind=='return'?-r.u:r.u,r.kind=='return'?0:1,r.kind!='return'&&r.d>=d30?[r.d]:[])}
   for(const r of db.prepare("SELECT cp_id,cur,total,rate,date FROM sales WHERE cp_id IS NOT NULL AND date>=?").all(d90)){const u=r.cur=='USD'||r.cur=='USDT'?r.total:(r.rate>0?r.total/r.rate:toUsd(r.cur,r.total));add(r.cp_id,u||0,1,r.date>=d30?[r.date]:[])}
   const act=Object.entries(st).filter(([id,o])=>o.u>0).sort((a,b)=>b[1].u-a[1].u),nB=Math.max(0,Math.ceil(act.length*0.2)),out={};
   act.forEach(([id,o],i)=>{let g=i<10?'top':i<10+nB?'big':o.days.size>=8?'daily':i>=act.length*0.7?'small':'standard';out[id]={u:r2(o.u),n:o.n,d:o.days.size,auto:g}});
@@ -1541,8 +1727,8 @@ function pay(u,b){
   if(ledgerCents(amount)<=0||r2(amount)!==amount)throw new Bad('Введите сумму с точностью до сотых');
   if(b.expectedLeft!=null&&ledgerCents(num(b.expectedLeft))!==ledgerCents(left))throw new Bad('Остаток изменился. Обновите сводку и проверьте оплаты.',409);
   if(ledgerCents(amount)>ledgerCents(left))throw new Bad('Сумма больше остатка долга ('+left+')');
-  db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(kind,ref,DATE.test(b.date)?b.date:today(),r2(amount),str(b.method,30),str(b.note,200),u.id,Date.now());
-  return {ok:1};
+  return tx(()=>{db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(kind,ref,DATE.test(b.date)?b.date:today(),r2(amount),str(b.method,30),str(b.note,200),u.id,Date.now());
+  if(kind==='sale')enqueueSale(ref,'pay');return {ok:1}});
 }
 function del(u,b){
   const t=String(b.t),id=+b.id;
@@ -1553,7 +1739,7 @@ function del(u,b){
   }else if(t=='sale'){
     const s=db.prepare('SELECT * FROM sales WHERE id=?').get(id);if(!s)throw new Bad('Не найдено',404);
     if(!isAdm(u)&&!(s.user_id==u.id&&Date.now()-s.created<30*60000))throw new Bad('Менеджер может удалить свою продажу только в первые 30 минут',403);
-    tx(()=>{db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='sale' AND ref=?").run(id);db.prepare('DELETE FROM sales WHERE id=?').run(id)});
+    tx(()=>{enqueueSale(id,'delete');db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='sale' AND ref=?").run(id);db.prepare('DELETE FROM sales WHERE id=?').run(id)});
   }else{
     if(!isAdm(u))throw new Bad('Нет прав',403);
     if(t=='purchase'){
@@ -1562,7 +1748,11 @@ function del(u,b){
       if(p.file_id)try{unlinkSync(DIR+'/files/'+p.file_id)}catch{}
     }else if(t=='move'){const m=db.prepare('SELECT * FROM cash_moves WHERE id=?').get(id);if(!m)throw new Bad('Не найдено',404);if(db.prepare("SELECT 1 FROM shifts WHERE day=? AND place=? AND status='closed'").get(m.day,m.place))throw new Bad('Смена закрыта, удалить нельзя');db.prepare('DELETE FROM cash_moves WHERE id=?').run(id)
     }else if(t=='debt'){tx(()=>{db.prepare("DELETE FROM payments WHERE kind='debt' AND ref=?").run(id);db.prepare('DELETE FROM debts WHERE id=?').run(id)})}
-    else if(t=='payment'){db.prepare('DELETE FROM payments WHERE id=?').run(id)}
+    else if(t=='payment'){tx(()=>{
+      const x=db.prepare('SELECT kind,ref FROM payments WHERE id=?').get(id);
+      db.prepare('DELETE FROM payments WHERE id=?').run(id);
+      if(x?.kind==='sale')enqueueSale(x.ref,'pay');
+    })}
     else if(t=='cp'){
       const n=db.prepare('SELECT (SELECT COUNT(*) FROM sales WHERE cp_id=?)+(SELECT COUNT(*) FROM purchases WHERE cp_id=?)+(SELECT COUNT(*) FROM debts WHERE cp_id=?) n').get(id,id,id).n;
       if(n)throw new Bad('Нельзя удалить: с этим контрагентом связано записей — '+n,409);
@@ -1696,6 +1886,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/analytics'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,await analytics(url.searchParams))}
     if(p=='/api/ms-docs'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,docsList(url.searchParams))}
     if(p=='/api/ms-export'){if(!isAdm(me))throw new Bad('Нет прав',403);s.writeHead(200,{'content-type':'text/csv;charset=utf-8','content-disposition':'attachment; filename="moysklad-sales.csv"','cache-control':'no-store',...SEC});return s.end(exportCsv(url.searchParams))}
+    if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
     if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
     if(p=='/api/purchase-status'&&POST){
@@ -1773,6 +1964,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
+dispatchSales();setInterval(dispatchSales,3000);
 sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
 SM_EOF
 cat > package.json <<'SM_EOF'
@@ -2089,7 +2281,7 @@ $('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',
   if(r.ok){$('#pw').value='';$('#err').textContent='';tab='';sf=pf=null;load()}else $('#err').textContent=(await r.json().catch(()=>({}))).err||'Ошибка входа'};
 
 /* ---------- формы продажи и закупки ---------- */
-const newSale=()=>({id:0,date:today(),city:localStorage.getItem('sm-city')||'Москва',cp_id:'',cp_q:'',cur:'RUB',rate:'',method:'Наличные',items:[{name:'',qty:'1',price:''}],paid:'',paidTouched:false,note:''});
+const newSale=()=>({id:0,requestId:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join(''),date:today(),city:localStorage.getItem('sm-city')||'Москва',cp_id:'',cp_q:'',cur:'RUB',rate:'',method:'Наличные',items:[{name:'',qty:'1',price:''}],paid:'',paidTouched:false,note:''});
 const newBuy=()=>({id:0,date:today(),cp_id:'',cp_q:'',inv_no:'',cur:'USD',rate:'',status:'Заказан',eta:'',items:[{name:'',qty:'1',price:''}],paid:'',note:'',file_id:'',file_name:''});
 const totalOf=o=>Math.round(o.items.reduce((a,i)=>a+N(i.qty)*N(i.price),0)*100)/100;
 const frate=o=>+o.rate>0?+o.rate:rateOf(o.cur);
@@ -2334,13 +2526,43 @@ function line(days,bad){bad=bad||{};const n=days.length;if(n<2)return '<div clas
 const v=days.map(x=>x.t),mn=Math.min(...v),mx=Math.max(...v),pad=(mx-mn)*.15||1,lo=mn-pad,hi=mx+pad,W=600,H=180,X=i=>10+i*(W-20)/(n-1),Y=t=>H-10-(t-lo)/(hi-lo)*(H-20);
 return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Баланс по дням"><polyline class="ln" pathLength="1" points="${days.map((x,i)=>X(i).toFixed(1)+','+Y(x.t).toFixed(1)).join(' ')}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>${days.map((x,i)=>`<circle cx="${X(i).toFixed(1)}" cy="${Y(x.t).toFixed(1)}" r="${bad[x.d]?(n>40?3.5:6):(n>40?2:4)}" fill="${bad[x.d]?(bad[x.d][0]?'#e5484d':'#e0a84a'):'currentColor'}"><title>${dmy(x.d)}: ${fu(x.t)}</title></circle>`).join('')}</svg><div class="r" style="border:0;padding:4px 0 0"><span class="k">${dmy(days[0].d)} · ${fu(days[0].t)}</span><span class="k">${dmy(days[n-1].d)} · ${fu(days[n-1].t)}</span></div>`}
 let GP=null,gpLoading=false;
+function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button>':''}
+function deliveryDialog(data,offset=0){
+ const c=data.config,cat=data.cat,path='/api/sale-delivery',dest={gs:'Google Sheets',ms:'МойСклад'},status={waiting:'В очереди',review:'Нужна сверка',sent:'Готово'};
+ const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>`;
+ const fields=()=>({action:'save',ms:form.elements.ms.checked,gs:form.elements.gs.checked,org:form.elements.org.value,walkIn:form.elements.walkIn.value,stores:Object.fromEntries(data.cities.map((k,i)=>[k,form.elements['city'+i].value]))});
+ dlg('Обмен продажами',`<p class="mut">Только новые продажи из CRM. Отключение приостанавливает очередь. Продажи, созданные за время паузы, не выгружаются.</p>
+ <div class="card"><label><input type="checkbox" style="width:auto" name="gs" ${c.gs?'checked':''}> Google Sheets</label>
+ <p>Лист «Продажи CRM» · одна строка на продажу, включая товары, имена клиента и сотрудника, оплаты и остаток.</p>
+ <div class="mut">${data.google?'Адрес сохранён':'Добавьте адрес в настройках баланса'} ${esc(c.name||'')} · перед включением обновите веб-приложение Apps Script до v3 из раздела «Баланс». Дневной баланс включается отдельно.</div></div>
+ <div class="card"><label><input style="width:auto" type="checkbox" name="ms" ${c.ms?'checked':''}> МойСклад</label>
+ <p>Создаём и обновляем непроведённую отгрузку. Без списания товара, чеков и платежей. Проведение и отмена вручную в МойСкладе.</p>
+ <button type="button" class="btn sm o" id="dcat" ${data.token?'':'disabled'}>${data.token?'Загрузить организации и склады':'Нет подключения к МойСкладу'}</button>
+ ${sel('Организация','org',cat.organization,c.org)}
+ <div class="fg">${data.cities.map((k,i)=>sel(k,'city'+i,cat.store,c.stores[k])).join('')}</div>
+ ${sel('Покупатель для продаж без клиента','walkIn',D.cps.filter(x=>x.ms_id&&x.type!=='supplier').map(x=>({id:x.ms_id,name:x.name})),c.walkIn)}
+ <small>Если город или товар не сопоставлен, продажа останется на сверке.</small></div>
+ <h4>Очередь отправки</h4><button type="button" class="btn o sm" id="drefresh">Обновить</button>
+ <p>${data.counts.map(j=>dest[j.dest]+' · '+status[j.state]+' '+j.n).join('<br>')||'Отправок ещё нет'}</p>
+ <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{await api(path,fields());toast('Настройки сохранены')});
+ const form=$('#dform');
+ async function refresh(body,page=offset){
+   try{const r=await api(path,{...body,offset:page});if(form.isConnected&&$('#dlg').open){Object.assign(r.config,fields());$('#dlg').close();deliveryDialog(r,page)}}catch{}
+ }
+ $('#dprev').onclick=()=>refresh({},offset-60);
+ $('#dnext').onclick=()=>refresh({},offset+60);
+ $('#dcat').onclick=()=>refresh({action:'catalog'});
+ $('#drefresh').onclick=()=>refresh();
+ form.querySelectorAll('[data-retry]').forEach(btn=>btn.onclick=()=>{if(btn.dataset.check==='1'&&!confirm('Проверьте МойСклад. Если отгрузка уже создана, повтор может создать дубль. Повторить?'))return;refresh({action:'retry',uid:btn.dataset.retry,dest:btn.dataset.service})});
+}
+
 function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;if(tab==='bal'&&!bd)draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
 if(GP.err&&!GP.script)return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="w">${esc(GP.err)}</div></div>`;
 const on=bl.gpon!=null?bl.gpon:GP.on,url=bl.gpurl!=null?bl.gpurl:GP.url||'';
-return `<div class="card"><h3>Связь с Google Таблицей</h3><div class="k">Перенос между софтом и таблицей — по кнопкам. «Перенести в таблицу» записывает день из софта в лист с этой датой (если листа нет, он создаётся копией предыдущего дня): позиции в B–E, расходы в G–I, прибыль и комментарий в K–L. «Загрузить из таблицы» заменяет день в софте данными листа. Кнопки для одного дня есть на странице баланса под «Проверкой дня».</div>
+return `<div class="card"><h3>Связь с Google Таблицей</h3><div class="k">Настройки дневного баланса. Продажи включаются отдельно в «Обмен продажами». «Перенести в таблицу» записывает день из софта в лист с этой датой (если листа нет, он создаётся копией предыдущего дня): позиции в B–E, расходы в G–I, прибыль и комментарий в K–L. «Загрузить из таблицы» заменяет день в софте данными листа. Кнопки для одного дня есть на странице баланса под «Проверкой дня».</div>
 <details style="margin-top:8px"><summary><b>Как подключить (один раз, 3 минуты)</b></summary><ol class="k" style="padding-left:18px;line-height:1.6">
 <li>Откройте вашу таблицу баланса → меню <b>Расширения → Apps Script</b>.</li>
-<li>Удалите всё в редакторе и вставьте скрипт ниже (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
+<li>Сохраните копию проекта. Замените только прежний скрипт SM CRM версией v3 или вставьте код в пустой проект (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
 <li>Справа вверху <b>Начать развертывание → Новое развертывание</b> → тип «Веб-приложение». Запуск от имени: <b>Я</b>. Доступ: <b>Все</b>. Нажмите «Развернуть» и разрешите доступ к таблицам своим аккаунтом Google.</li>
 <li>Скопируйте «URL веб-приложения» (заканчивается на /exec), вставьте ниже, включите галочку и нажмите «Сохранить и проверить».</li></ol>
 <div class="k">В скрипте есть секретный ключ: без него записать в таблицу никто не сможет. Не публикуйте скрипт.</div>
@@ -2353,7 +2575,7 @@ ${GP.test?`<div class="k" style="color:var(--ok,#2a7)">✓ ${esc(GP.test)}</div>
 ${GP.last&&GP.last.length?`<div class="k" style="margin-top:6px">Последние записи: ${GP.last.map(x=>`${x.day.split('-').reverse().join('.')} ${x.ok?'✓':`<span class="w" title="${esc(x.err)}">✗ ${esc(x.err)}</span> <button class="btn sm o" data-act="gpday" data-day="${x.day}">Повторить</button>`}`).join(' · ')}</div>`:''}
 ${GP.fail&&GP.on?`<div class="k w">Не записано дней: ${GP.fail}. Софт повторяет попытку каждые 5 минут.</div>`:''}</div>`}
 function balSettings(){const ss=D.sheet_status,fx=D.fx&&D.fx.perUsd||{};
-return gpCard()+`<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
+return deliveryButton()+gpCard()+`<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
 <textarea data-bl="links" rows="3" style="margin-top:8px" placeholder="https://docs.google.com/spreadsheets/d/…">${esc(bl.links!=null?bl.links:(D.sheets||[]).map(i=>'https://docs.google.com/spreadsheets/d/'+i).join('\n'))}</textarea>
 <div class="k" style="padding:6px 0">${D.sbusy?'Загружаю таблицу…':ss?(ss.ok?'Обновлено '+new Date(ss.t).toLocaleString('ru-RU')+' · дней: '+ss.days+(ss.manual?' (из файла)':''):`<span class="w">${esc(ss.err)}</span>`):'Ещё не загружалась'}</div>
 <div class="bar"><button class="btn sm" data-act="blsave">Сохранить и загрузить</button><button class="btn sm o" data-act="blsync">Обновить сейчас</button><label class="btn sm o" style="cursor:pointer">Загрузить файл .xlsx<input type="file" id="bxl" accept=".xlsx" hidden></label></div>
@@ -2821,7 +3043,7 @@ ${A&&po.length?`<div class="card posbar"><label style="display:flex;gap:8px;alig
 ${po.map(poCard).join('')}${trP.map(buy1).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 `}`},
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${tdy?`<div class="card"><div class="k">Отчёт за сегодня, ${dmy(tdy.day)}</div><div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin-top:4px"><div><b style="font-size:26px">${fu(tdy.usd)}</b><div class="k">продаж: ${tdy.n}${tdy.ret_n?' · возвратов: '+tdy.ret_n:''}</div></div><div class="k">из МойСклад: ${tdy.ms_n} (${fu(tdy.ms_usd)})<br>внесено здесь: ${tdy.app_n} (${fu(tdy.app_usd)})</div></div><div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div></div>`:''}
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -3080,6 +3302,7 @@ document.addEventListener('click',async e=>{
   else if(a=='ansearch'){an.q=$('#adq').value.trim();run(async()=>{if(await loadDocs(0)&&tab==='an')draw()})}
   else if(a=='anmore')run(async()=>{if(await loadDocs(an.rows.length)&&tab==='an')draw()});
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
+  else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
   else if(a=='gpall'||a=='gppullall'||a=='gpday'||a=='gppull')run(async()=>{const d=b.dataset.day,dn=d?d.split('-').reverse().join('.'):'';
