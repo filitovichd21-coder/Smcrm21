@@ -1,0 +1,57 @@
+// node tests/dashboards.mjs — Node 24. Isolated SQLite, mocked source, no production credentials.
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+const tmp=mkdtempSync(join(tmpdir(),'settle-'));
+const sh=readFileSync('install.sh','utf8');
+const block=name=>sh.split("cat > "+name+" <<'SM_EOF'\n")[1].split('\nSM_EOF')[0];
+mkdirSync(join(tmp,'public'));
+writeFileSync(join(tmp,'public/index.html'),block('public/index.html'));
+writeFileSync(join(tmp,'qa.mjs'),block('server.js').split('http.createServer(')[0]+'\nexport {db,get,put,settlements,saveSale,savePurchase,saveDebt,saveCp,pay,reconcile,today,syncSettlements,finAll,dataFor,deskFor,saveTask,taskStatus,addQuote,saveUser,chatList};');
+process.env={DATA_DIR:tmp,SESSION_SECRET:randomUUID(),ADMIN_PASSWORD:randomUUID()};
+let db;
+try{
+  const m=await import(pathToFileURL(join(tmp,'qa.mjs')));
+  const owner={id:1,name:'Test',role:'owner'};
+  const people=['Вадим','Егор','Савва','Юрий','Виктория','Тест'].map((name,i)=>{
+    const account={name,login:'test'+i,role:i?'manager':'admin'};
+    return {...account,...m.saveUser(owner,{...account,password:randomUUID()})};
+  });
+  assert.deepEqual(people.map(m.deskFor),['books','volume','sport','supply','store','standard']);
+  const [books,volume,sport,buyer,store,other]=people;
+  m.saveUser(owner,{...other,desk:'books'});
+  assert.equal(m.dataFor(other).me.desk,'books');
+  assert(!m.dataFor(other).ledger);
+  assert(m.dataFor(books).ledger);
+  assert.equal(m.dataFor(volume).buyer,buyer.id);
+  const cp_id=m.saveCp(owner,{name:'Test',tone:'wholesale'}).id;
+  const sale={cp_id,cur:'USD',items:[{name:'Garmin',qty:2,price:150},{name:'Phone',qty:1,price:700}]};
+  m.saveSale(sport,sale);
+  m.saveSale(store,{...sale,contact_channel:'direct'});
+  m.saveSale(store,{...sale,cp_id:null,contact_channel:'wholesale_chat'});
+  assert.equal(m.dataFor(sport).personal.stats.garmin.cents,30000);
+  assert.equal(m.dataFor(sport).personal.stats.wholesale.cents,100000);
+  assert.equal(m.dataFor(store).personal.stats.direct.cents,100000);
+  assert.equal(m.dataFor(store).personal.stats.wholesale_chat.cents,100000);
+  assert.equal(m.dataFor(volume).personal.stats.all.cents,0);
+  const task={title:'Test',project:'smg',assignee:sport.id};
+  const {id}=m.saveTask(owner,task);
+  assert.equal(m.dataFor(sport).tasks[0].project,'smg');
+  assert.equal(m.dataFor(volume).tasks.length,0);
+  assert.throws(()=>m.saveTask(volume,task));
+  m.taskStatus(sport,{id,status:'done'});
+  assert.equal(m.dataFor(owner).tasks[0].status,'done');
+  const order=m.saveTask(store,{title:'Order',project:'order',assignee:buyer.id});
+  const quote={...order,vendor:'Shop',price:100,delivery:10,cur:'USD',until:m.today()};
+  assert.throws(()=>m.addQuote(volume,quote));
+  assert.throws(()=>m.addQuote(buyer,{...quote,delivery:-1}));
+  m.addQuote(buyer,quote);
+  assert.equal(m.dataFor(store).tasks[0].quotes[0].price,100);
+  assert.throws(()=>m.saveTask(store,{...order,title:'Other',project:'order'}));
+  m.taskStatus(buyer,{...order,status:'done'});
+  assert.throws(()=>m.addQuote(buyer,quote));
+  console.log('PASS • dashboards, permissions, project tasks, channels, Garmin and quotes');
+}finally{db?.close();rmSync(tmp,{recursive:true,force:true})}
