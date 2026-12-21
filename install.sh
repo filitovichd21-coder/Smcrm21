@@ -407,7 +407,14 @@ function parseDay(rows){
     if(usd!==null)items.push({sec:sec||'Прочее',name:name||'(без названия)',local:txt(c[3+shift]),usd});
   }
   if(shift&&(!totals||!items.length))throw new Bad('Проверьте позиции и итог USD');
-  return {items,exp,total,shift};
+  const extras={profit:null,adj:0,note:''};
+  for(let i=5;i<=7;i++){
+   const c=rows.get(i)||{};
+   if(txt(c[10])==='Прибыль')extras.profit=numv(c[11]);
+   if(txt(c[10])==='Прочее')extras.adj=numv(c[11])||0;
+   if(txt(c[10])==='Комментарий')extras.note=txt(c[11]);
+  }
+  return {items,exp,total,shift,...extras};
 }
 function duplicateDays(workbook){
   const seen=new Set(),dups=new Set();
@@ -420,7 +427,7 @@ function duplicateDays(workbook){
   return dups;
 }
 const fixDay='2026-12-21',fixKey='balance_layout_v2_'+fixDay;
-function storeWorkbook(buf,src,force,only,original){
+function storeWorkbook(buf,src,force,only,original,started=Date.now()){
   const days=[];
   const warnings=[],workbook=readXlsx(buf),collisions=duplicateDays(workbook);
   if(collisions.size){
@@ -432,11 +439,15 @@ function storeWorkbook(buf,src,force,only,original){
     const day=m[3]+'-'+m[2]+'-'+m[1];if(collisions.has(day)||only&&!only.includes(day))continue;
     const repair=day===fixDay&&!force&&src!=='upload'&&!get(fixKey,null)&&get('sheets',[]).includes(src);
     const previous=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);
-    if(!force&&previous?.src==='app'&&!repair)continue;
+    if(gpBusy.has(day)){if(force)throw new Bad('Дождитесь завершения отправки');continue}
+    const ack=get('balance_ack_'+day,null);
+    if(!force&&balanceQueue(day))continue;
+    if(!force&&previous?.src==='app'&&!repair&&ack?.target!==src)continue;
     if(repair&&((get('sheets',[]).length!==1&&previous?.src!==src)||previous?.src==='app'&&previous.t!==original||gpBusy.has(day)))throw new Bad('Сверьте источник и изменения за '+day);
     if(day===fixDay&&!force&&src!=='upload'&&get(fixKey,null)?.source&&get(fixKey,null).source!==src)continue;
     let p;
     try{p=parseDay(s.rows)}catch(e){if(day===fixDay||only)throw e;warnings.push(day+' '+e.message);continue}
+    if(!force&&previous?.src==='app'&&ack&&started<=ack.at+30000)continue;
     if(repair){
       if(!p.shift&&previous?.src==='app')continue;
       if(p.total===null||!p.items.length)throw new Bad('Нет итога или строк USD за '+day);
@@ -447,10 +458,16 @@ function storeWorkbook(buf,src,force,only,original){
   }
   tx(()=>{for(const [day,p] of days){
     if(p.backup)put(fixKey,p.backup);
-    if(p.shift||day===fixDay)db.prepare('DELETE FROM gs_push WHERE day=?').run(day);
+    if(force){
+      if(balanceQueue(day))put('balance_before_pull_'+day,balanceSnapshot(day));
+      db.prepare('DELETE FROM balance_queue WHERE day=?').run(day);
+      db.prepare('DELETE FROM gs_push WHERE day=?').run(day);
+    }
+    put('balance_ack_'+day,null);
     put('balance_shift_'+day,p.shift);
     db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);
     db.prepare('INSERT OR REPLACE INTO gs_days(day,total,src,t) VALUES(?,?,?,?)').run(day,p.total===null?r2(p.items.reduce((a,x)=>a+x.usd,0)):p.total,src,Date.now());
+    db.prepare('UPDATE gs_days SET profit=?,adj=?,note=? WHERE day=?').run(p.profit,p.adj,p.note,day);
     p.items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
     p.exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd));
   }});
@@ -476,7 +493,7 @@ async function syncSheets(manual){
       if(!r.ok||buf.subarray(0,2).toString()!='PK')throw new Error('Таблица недоступна. Откройте доступ «Все, у кого есть ссылка — Читатель» или загрузите файл вручную');
       if(buf.length>40e6)throw new Error('Файл таблицы слишком большой');
       if(!get('sheets',[]).includes(id))continue;
-      st.days+=storeWorkbook(buf,id,false,null,original);
+      st.days+=storeWorkbook(buf,id,false,null,original,st.t);
     }catch(e){st.ok=false;st.err+=(st.err?' | ':'')+id.slice(0,8)+'…: '+String(e.message||e).slice(0,160)}
   }
   put('sheet_status',st);sbusy=false;
@@ -883,7 +900,133 @@ function createFromSheet(actor,g,row){
 }
 
 const gpCfg=()=>{let c=get('gs_push_cfg',null);if(!c||!c.key){c={url:'',on:false,...(c||{}),key:crypto.randomBytes(18).toString('hex')};put('gs_push_cfg',c)}return c};
-const GS_SCRIPT=key=>`// SM CRM → продажи и ежедневный баланс (v3)
+// Shared canonical representation for CRM snapshots and the bound Apps Script.
+function balanceShape(p){
+ const text=v=>String(v??'').trim().replace(/\s+/g,' ');
+ const local=v=>text(v)&&Number.isFinite(+v)?String(+Number(v).toPrecision(12)):text(v);
+ const money=v=>Math.round(Number(v)*100);
+ return JSON.stringify([p.items.map(x=>[text(x.sec),text(x.name),local(x.local),money(x.usd)]),
+  p.exp.map(x=>[text(x.name),local(x.local),money(x.usd)]),p.profit==null?null:money(p.profit),money(p.adj||0),text(p.note),
+  money(p.total??p.items.reduce((a,x)=>a+x.usd,0))]);
+}
+function writeBalance(ss,b){
+ const request=b.balanceV5;
+ if(!request||b.target!==ss.getId())throw Error('Проверьте таблицу и версию интеграции');
+ const {day,base,next,ref}=request;
+ if(!/^\d{4}-\d\d-\d\d$/.test(day)||!next.items.length||next.day!==day)throw Error('Проверьте день');
+ const name=day.split('-').reverse().join('.');
+ const tabs=ss.getSheets().filter(sh=>sh.getName().trim()===name);
+ const conflict=err=>({ok:1,ref,conflict:err});
+ if(tabs.length>1)return conflict('Несколько листов за одну дату');
+ let sh=tabs[0];
+ if(!sh&&base)return conflict('Исходный лист удалён или переименован');
+ const clean=v=>String(v??'').trim().replace(/\s+/g,' ');
+ const number=v=>typeof v==='number'?v:typeof v==='string'&&/^-?\d+([.,]\d+)?$/.test(v.replace(/\s/g,''))?Number(v.replace(/\s/g,'').replace(',','.')):null;
+ const safe=v=>typeof v==='string'&&/^[=+@-]/.test(v.trim())?"'"+v:v;
+ const cents=x=>Math.round(x*100);
+ const labels=['Прибыль','Прочее','Комментарий'];
+ const extra=p=>[p.profit??'',p.adj||'',p.note||''];
+ function read(){
+  const n=Math.max(sh.getLastRow(),7);
+  if(n>5000)throw Error('Проверьте размер листа');
+  const range=sh.getRange(1,1,n,12),v=range.getValues(),f=range.getFormulas();
+  const hdr=v[3],cols=[4,5].filter(k=>clean(hdr[k]).toUpperCase()==='USD');
+  if(cols.length!==1)throw Error('Нужен один заголовок USD в E4 или F4');
+  const u=cols[0],e=/расход/i.test(hdr[6])?6:/расход/i.test(hdr[7])?7:u+2;
+  const p={items:[],exp:[],adj:0,note:'',profit:null},ix=[],ex=[];
+  let sec='',end=-1;
+  for(let i=4;i<n;i++){
+   const row=v[i],title=clean(row[u-2]),amt=number(row[u]);
+   if(clean(row[u-3]))sec=clean(row[u-3]);
+   if(/^итог(?:о)?\s*:?$/i.test(title)){
+    if(end>=0||amt===null)throw Error('Проверьте строку итога USD');
+    end=i;p.total=amt;
+   }else if(amt!==null){
+    if(end>=0)throw Error('Позиции после итога');
+    ix.push(i);p.items.push({sec:sec||'Прочее',name:title||'(без названия)',local:row[u-1],usd:amt});
+   }
+   if(clean(row[e])&&number(row[e+2])!==null){
+    ex.push(i);p.exp.push({name:clean(row[e]),local:row[e+1],usd:number(row[e+2])});
+   }
+  }
+  if(end<0)throw Error('Нет строки итога USD');
+  for(let i=4;i<=6;i++){
+   const k=labels.indexOf(clean(v[i][10]));
+   if(k>=0)p[['profit','adj','note'][k]]=k===2?clean(v[i][11]):number(v[i][11]);
+  }
+  return {p,v,f,ix,ex,u,e,end};
+ }
+ const success=()=>({ok:1,ref,target:ss.getId(),day,shape:balanceShape(next)});
+ if(!sh){
+  sh=ss.insertSheet(name);
+  const data=Array.from({length:305},()=>Array(12).fill(''));
+  data[3].splice(1,8,'Раздел','Статья','local currency','USD','','Расход','local currency','USD');
+  next.items.forEach((x,i)=>data[i+4].splice(1,4,safe(x.sec),safe(x.name),safe(x.local),x.usd));
+  next.exp.forEach((x,i)=>data[i+4].splice(6,3,safe(x.name),safe(x.local),x.usd));
+  extra(next).forEach((x,i)=>data[4+i].splice(10,2,labels[i],safe(x)));
+  data[304].splice(2,3,'Итого','','=SUM(E5:E304)');
+  sh.getRange(1,1,data.length,12).setValues(data);
+ }else{
+  const {p,v,f,ix,ex,u,e,end}=read();
+  if(balanceShape(p)===balanceShape(next))return success();
+  if(!base||balanceShape(p)!==balanceShape(base))return conflict('Лист изменён независимо. Сверьте обе версии');
+  const changes=[];
+  function plan(i,j,value){
+   if(i>=sh.getMaxRows())throw Error('Недостаточно строк в листе');
+   if(f[i]?.[j])throw Error('Защищена формула '+String.fromCharCode(65+j)+(i+1));
+   changes.push([i,j,value]);
+  }
+  function lines(old,goal,index,col,goods){
+   const keys=goods?['sec','name','local','usd']:['name','local','usd'];
+   let cursor=(index[index.length-1]??3)+1;
+   for(let a=0;a<Math.max(old.length,goal.length);a++){
+    const x=old[a],y=goal[a];let i=index[a];
+    if(i==null){
+     if(goods&&cursor>=end)throw Error('Добавьте свободные строки над итогом в таблице');
+     if(goods&&f[end][u]){
+      const match=f[end][u].replace(/[$\s]/g,'').toUpperCase().match(/^=SUM\(([EF])\d+:\1(\d+)\)$/);
+      if(!match||match[1]!==String.fromCharCode(65+u)||cursor>=Number(match[2]))throw Error('Проверьте диапазон итоговой формулы');
+     }
+     i=cursor++;
+     if(keys.some((_,j)=>clean(v[i]?.[col+j])||f[i]?.[col+j]))throw Error('Строка занята в Google');
+    }
+    if(goods&&x&&(!y||x.sec!==y.sec)&&clean(v[i][col])&&i+1<end&&!clean(v[i+1][col]))throw Error('Проверьте границы раздела в таблице');
+    keys.forEach((k,j)=>{
+     const oldValue=x?.[k]??'',newValue=y?.[k]??'';
+     if(x&&y&&(k==='usd'?cents(oldValue)===cents(newValue):clean(oldValue)===clean(newValue)))return;
+     if(!y&&k==='sec'&&!clean(v[i][col]))return;
+     if(k==='name'&&x&&y&&oldValue!==newValue&&keys.some((_,q)=>f[i][col+q]))throw Error('Проверьте строку с формулой');
+     if(y&&k==='local'&&number(oldValue)!==null&&clean(oldValue)!==clean(newValue))throw Error('Сверьте сумму в исходной валюте в таблице');
+     plan(i,col+j,newValue);
+    });
+   }
+  }
+  try{
+   lines(p.items,next.items,ix,u-3,true);lines(p.exp,next.exp,ex,e,false);
+   extra(next).forEach((x,i)=>{
+    if(clean(extra(p)[i])===clean(x))return;
+    const at=v.slice(4,7).findIndex(r=>clean(r[10])===labels[i]);
+    const row=4+(at<0?i:at);
+    if(at<0){
+     if(clean(v[row][10])||clean(v[row][11]))throw Error('Заняты дополнительные поля');
+     plan(row,10,labels[i]);
+    }
+    plan(row,11,x);
+   });
+   if(!f[end][u]&&cents(p.total)!==cents(next.total))plan(end,u,next.total);
+  }catch(err){return conflict(err.message)}
+  const fresh=read();
+  if(JSON.stringify([v,f])!==JSON.stringify([fresh.v,fresh.f]))return conflict('Лист изменился во время проверки');
+  for(const [i,j,val] of changes)sh.getRange(i+1,j+1).setValue(safe(val));
+ }
+ SpreadsheetApp.flush();
+ if(balanceShape(read().p)!==balanceShape(next))return conflict('Итог или позиции после записи отличаются. Проверьте лист');
+ return success();
+}
+
+const GS_SCRIPT=key=>`// SM CRM → продажи и ежедневный баланс (v5)
+${balanceShape.toString()}
+${writeBalance.toString()}
 const KEY='${key}';
 function doPost(e){
   var out=function(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)};
@@ -891,7 +1034,7 @@ function doPost(e){
     var b=JSON.parse(e.postData.contents);
     if(b.key!==KEY)return out({ok:0,err:'Неверный ключ'});
     var ss=SpreadsheetApp.getActiveSpreadsheet();
-    if(b.ping)return out({ok:1,name:ss.getName(),salesV3:true,sheetId:ss.getId()});
+    if(b.ping)return out({ok:1,name:ss.getName(),salesV3:true,balanceV5:true,sheetId:ss.getId()});
     var lock=LockService.getScriptLock();lock.waitLock(20000);
     try{
       if(b.sale){
@@ -913,30 +1056,7 @@ function doPost(e){
         SpreadsheetApp.flush();
         return out({ok:1,saleKey:x.key,version:x.version});
       }
-      var name=b.day.split('-').reverse().join('.'),nm=function(x){return String(x.getName()).trim()};
-      var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
-      var ds=ss.getSheets().filter(function(x){return re.test(nm(x))});
-      var matchesDay=ds.filter(function(x){return nm(x)==name});
-      if(matchesDay.length>1)throw Error('Несколько листов за '+name+'. Запись остановлена');
-      var sh=matchesDay[0]||null;
-      if(!sh){
-        var desc=ds.length>1&&iso(nm(ds[0]))>iso(nm(ds[ds.length-1]));
-        var srt=ds.slice().sort(function(a,c){return iso(nm(a))<iso(nm(c))?-1:1});
-        var tpl=null;srt.forEach(function(x){if(iso(nm(x))<b.day)tpl=x});if(!tpl&&srt.length)tpl=srt[0];
-        if(tpl){sh=tpl.copyTo(ss).setName(name);ss.setActiveSheet(sh);ss.moveActiveSheet(tpl.getIndex()+(desc?0:1))}
-        else sh=ss.insertSheet(name);
-      }
-      var last=Math.max(sh.getLastRow(),6);
-      sh.getRange(5,2,last-4,8).clearContent();sh.getRange(5,11,3,2).clearContent();
-      var rows=[],prev=null;
-      b.items.forEach(function(x){rows.push([x.sec!==prev?x.sec:'',x.name,x.local||'',x.usd]);prev=x.sec});
-      rows.push(['','Итого','',rows.length?'=SUM(E5:E'+(4+rows.length)+')':0]);
-      sh.getRange(5,2,rows.length,4).setValues(rows);
-      if(b.exp.length)sh.getRange(5,7,b.exp.length,3).setValues(b.exp.map(function(x){return [x.name,x.local||'',x.usd]}));
-      var ex=[];if(b.profit!=null)ex.push(['Прибыль',b.profit]);if(b.adj)ex.push(['Прочее',b.adj]);if(b.note)ex.push(['Комментарий',b.note]);
-      if(ex.length)sh.getRange(5,11,ex.length,2).setValues(ex);
-      SpreadsheetApp.flush();
-      return out({ok:1,sheet:name});
+      return out(writeBalance(ss,b));
     }finally{lock.releaseLock()}
   }catch(err){return out({ok:0,err:String(err&&err.message||err)})}
 }`;
@@ -1732,14 +1852,89 @@ async function deliverySettings(me,b){
 
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
   return {day,profit:d.profit,adj:d.adj||0,note:d.note||'',items:db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x})),exp:db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>({...x}))}}
+// Commit outgoing balance edits together with the day. Persist the in-flight
+// snapshot so a lost response cannot turn a later edit into a blind overwrite.
+db.exec(`CREATE TABLE IF NOT EXISTS balance_queue(
+ day TEXT PRIMARY KEY, target TEXT, base TEXT, version INTEGER, flight TEXT, due INTEGER)`);
 const gpBusy=new Set();
-async function gpPush(day,manual){const c=gpCfg();if((!manual&&!c.on)||!c.url||gpBusy.has(day))return;if(get('balance_shift_'+day,0)||day===fixDay&&!get(fixKey,null))throw new Bad('Защита листа с другим расположением столбцов. Вносите изменения в Google Таблицу.');
-  if(get('date_conflicts',{}).days?.includes(day))throw new Bad('Сначала сверьте одноимённые листы за '+day);
-  const p=gpPayload(day);if(!p)return;gpBusy.add(day);
-  try{await gpCall(p);db.prepare('INSERT OR REPLACE INTO gs_push(day,t,ok,err,tries) VALUES(?,?,1,\'\',0)').run(day,Date.now())}
-  catch(e){db.prepare('INSERT INTO gs_push(day,t,ok,err,tries) VALUES(?,?,0,?,?) ON CONFLICT(day) DO UPDATE SET t=excluded.t,ok=0,err=excluded.err,tries=excluded.tries').run(day,Date.now(),String(e.message||e).slice(0,200),manual?99:1);if(manual)throw e}
-  finally{gpBusy.delete(day)}}
-async function gpRetry(){const c=gpCfg();if(!c.on||!c.url)return;for(const r of db.prepare('SELECT day FROM gs_push WHERE ok=0 AND tries<50').all())await gpPush(r.day).catch(()=>{})}
+const balanceQueue=day=>db.prepare('SELECT * FROM balance_queue WHERE day=?').get(day);
+const balanceSnapshot=day=>{
+ const p=gpPayload(day);return p&&{...p,total:db.prepare('SELECT total FROM gs_days WHERE day=?').get(day).total};
+};
+function queueBalance(day,before,source){
+ const ids=get('sheets',[]);
+ const target=ids.includes(source)?source:ids.length===1?ids[0]:'';
+ db.prepare(`INSERT INTO balance_queue(day,target,base,version,due) VALUES(?,?,?,1,?)
+ ON CONFLICT(day) DO UPDATE SET version=version+1,due=excluded.due`).run(day,target,JSON.stringify(source==='app'&&!get('balance_ack_'+day,null)?null:before),Date.now());
+ setBalanceStatus(day,0,'Ожидает отправки');
+}
+function setBalanceStatus(day,ok,err,tries=0){
+ db.prepare('INSERT OR REPLACE INTO gs_push(day,t,ok,err,tries) VALUES(?,?,?,?,?)').run(day,Date.now(),ok,err,tries);
+}
+async function balancePeer(c){
+ const info=await gpCall({ping:1});
+ if(info.balanceV5!==true)throw new Bad('Обновите Apps Script до v5 в настройках баланса');
+ if(!get('sheets',[]).includes(info.sheetId))throw new Bad('Адрес скрипта не соответствует таблице-источнику');
+ if(c.url!==gpCfg().url)throw new Bad('Настройки изменились');
+ return info;
+}
+async function gpPush(day,manual=false){
+ const c=gpCfg();
+ if(!manual&&(!c.on||!c.url))return;
+ if(gpBusy.has(day)){if(manual)throw new Bad('Отправка уже идёт');return}
+ if(!balanceQueue(day)){
+  if(!manual)return;
+  const record=db.prepare('SELECT src FROM gs_days WHERE day=?').get(day);
+  if(!record)throw new Bad('День не найден');
+  tx(()=>queueBalance(day,balanceSnapshot(day),record.src));
+ }
+ gpBusy.add(day);
+ let current=balanceQueue(day);
+ try{
+  if(get('date_conflicts',{}).days?.includes(day))throw new Bad('Два листа за одну дату');
+  const peer=await balancePeer(c).catch(e=>{throw new Bad('Защита записи · '+e.message)});
+  if(!current.target||peer.sheetId!==current.target)throw new Bad('Сверьте таблицу назначения');
+  if(!manual&&!gpCfg().on)return;
+  const sent=current.flight?JSON.parse(current.flight):{day,base:JSON.parse(current.base),next:balanceSnapshot(day),ref:crypto.randomUUID()};
+  if(!sent.next)throw new Bad('День удалён');
+  if(!current.flight){
+   if(balanceQueue(day)?.version!==current.version)return;
+   db.prepare('UPDATE balance_queue SET flight=? WHERE day=?').run(JSON.stringify(sent),day);
+  }
+  const reply=await gpCall({target:current.target,balanceV5:sent});
+  if(reply.ref!==sent.ref)throw Error('Нет подтверждения версии');
+  if(reply.conflict)throw new Bad('Нужна сверка · '+reply.conflict);
+  if(reply.target!==current.target||reply.day!==day||reply.shape!==balanceShape(sent.next))throw Error('Нет подтверждения суммы и позиций');
+  tx(()=>{
+   if(JSON.parse(balanceQueue(day)?.flight||'null')?.ref!==sent.ref)return;
+   if(balanceShape(balanceSnapshot(day))===reply.shape){
+    db.prepare('DELETE FROM balance_queue WHERE day=?').run(day);
+    put('balance_ack_'+day,{target:reply.target,at:Date.now()});
+    setBalanceStatus(day,1,'');
+   }else{
+    db.prepare('UPDATE balance_queue SET base=?,flight=NULL,due=0 WHERE day=?').run(JSON.stringify(sent.next),day);
+    setBalanceStatus(day,0,'Есть более свежие изменения');
+   }
+  });
+ }catch(e){
+  const conflict=e instanceof Bad&&e.message.startsWith('Нужна сверка');
+  const tries=(db.prepare('SELECT tries FROM gs_push WHERE day=?').get(day)?.tries||0)+1;
+  if(balanceQueue(day)){
+   db.prepare('UPDATE balance_queue SET due=?,flight=CASE WHEN ? THEN NULL ELSE flight END WHERE day=?')
+    .run(Date.now()+(conflict?1800000:Math.min(300000,15000*tries)),+conflict,day);
+   setBalanceStatus(day,0,String(e.message).slice(0,220),tries);
+  }
+  if(manual)throw e;
+ }finally{gpBusy.delete(day)}
+}
+let retryingBalance=false;
+async function gpRetry(){
+ if(retryingBalance||!gpCfg().on)return;
+ retryingBalance=true;
+ try{
+  for(const {day} of db.prepare('SELECT day FROM balance_queue WHERE due<=? ORDER BY due LIMIT 5').all(Date.now()))await gpPush(day);
+ }finally{retryingBalance=false}
+}
 function gpStatus(){const c=gpCfg();return {url:c.url,on:!!c.on,script:GS_SCRIPT(c.key),last:db.prepare('SELECT day,t,ok,err FROM gs_push ORDER BY t DESC LIMIT 8').all().map(x=>({...x})),fail:db.prepare('SELECT COUNT(*) n FROM gs_push WHERE ok=0').get().n,app:db.prepare("SELECT COUNT(*) n FROM gs_days WHERE src='app'").get().n}}
 
 /* ---------- ежедневный баланс внутри софта ---------- */
@@ -1784,6 +1979,7 @@ function dayIssues(dayList){
   return out;
 }
 const fu=(v,sign)=>(sign&&v>0?'+':v<0?'−':'')+'$'+String(Math.round(Math.abs(v))).replace(/\B(?=(\d{3})+(?!\d))/g,' ');
+const balanceRevision=day=>crypto.createHash('sha256').update(JSON.stringify(balanceSnapshot(day))).digest('hex');
 function dayDraft(q){
   const day=DATE.test(q.get('day')||'')?q.get('day'):today();
   const m=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);
@@ -1792,30 +1988,41 @@ function dayDraft(q){
   const items=src?db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(src).map(x=>{const u=unl(x.local);return {sec:x.sec,name:x.name,usd:x.usd,amt:u?u.amt:x.usd,cur:u?u.cur:'USD'}}):[];
   const exp=m?db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>{const u=unl(x.local);return {name:x.name,usd:x.usd,amt:u?u.amt:x.usd,cur:u?u.cur:'USD'}}):[];
   const recent=db.prepare('SELECT name,COUNT(*) c FROM gs_exp GROUP BY lower(name) ORDER BY c DESC LIMIT 12').all().map(x=>x.name);
-  return {day,exists:!!m,src:m?m.src:null,from:src||null,items:items.map(x=>({...x})),exp:exp.map(x=>({...x})),profit:m?m.profit:null,adj:m?m.adj||0:0,note:m?m.note||'':'',
+  return {day,version:balanceRevision(day),exists:!!m,src:m?m.src:null,from:src||null,items:items.map(x=>({...x})),exp:exp.map(x=>({...x})),profit:m?m.profit:null,adj:m?m.adj||0:0,note:m?m.note||'':'',
     hints:{revenue:msRevenue(day),stock:stockValue(),transit:transitValue(),rates:{RUB:effRate('RUB')||null,AED:effRate('AED')||null},expNames:recent}};
 }
 function saveDay(u,b){
   if(u.role!='owner')throw new Bad('Только владелец ведёт баланс',403);
   const day=b.day;if(!DATE.test(day))throw new Bad('Укажите дату');if(day>today())throw new Bad('Дата в будущем');
+  if(b.version&&b.version!==balanceRevision(day))throw new Bad('День изменился. Сверьте данные и откройте день заново',409);
+  const before=balanceSnapshot(day),source=db.prepare('SELECT src FROM gs_days WHERE day=?').get(day)?.src;
   const conv=x=>{const amt=num(x.amt!==undefined?x.amt:x.usd);if(!Number.isFinite(amt))throw new Bad('Сумма указана неверно: «'+str(x.name,60)+'»');
     const cur=CUR.includes(x.cur)?x.cur:'USD';const usd=cur=='USD'?amt:amt/needRate(cur);return {usd:r2(usd),local:cur=='USD'?'':r2(amt)+' '+cur}};
   const items=(Array.isArray(b.items)?b.items:[]).slice(0,300).map(x=>({sec:str(x.sec,60)||'Прочее',name:str(x.name,120),...conv(x)})).filter(x=>x.name);
-  const exp=(Array.isArray(b.exp)?b.exp:[]).slice(0,200).map(x=>({name:str(x.name,120),...conv(x)})).filter(x=>x.name&&x.usd!==0);
+  const exp=(Array.isArray(b.exp)?b.exp:[]).slice(0,200).map(x=>({name:str(x.name,120),...conv(x)})).filter(x=>x.name);
   if(!items.length)throw new Bad('Добавьте хотя бы одну позицию баланса');
   let profit=b.profit===''||b.profit==null?null:num(b.profit);if(profit!==null&&!Number.isFinite(profit))throw new Bad('Прибыль указана неверно');
   const adj=b.adj===''||b.adj==null?0:num(b.adj);if(!Number.isFinite(adj))throw new Bad('Поле «Прочее» указано неверно');
+  // Keep the original currency and precision of untouched imported lines.
+  for(const [lines,old] of [[items,before?.items],[exp,before?.exp]])lines.forEach((x,i)=>{
+    const was=old?.[i];
+    if(was&&x.name===was.name&&x.sec===was.sec&&((!x.local&&x.usd===r2(was.usd))||(x.local&&x.local===was.local))){
+      x.local=was.local;x.usd=was.usd;
+    }
+  });
   const total=r2(items.reduce((a,x)=>a+x.usd,0));
   tx(()=>{db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);
     db.prepare("INSERT OR REPLACE INTO gs_days(day,total,src,t,profit,adj,note) VALUES(?,?,'app',?,?,?,?)").run(day,total,Date.now(),profit,adj,str(b.note,500));
     items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
+    queueBalance(day,before,source);
     exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd))});
   const iss=dayIssues(db.prepare('SELECT day FROM gs_days ORDER BY day').all().map(x=>x.day))[day]||[];
   setImmediate(()=>gpPush(day).catch(()=>{}));
-  return {ok:1,total,issues:iss,gs:!!gpCfg().on};
+  return {ok:1,total,issues:iss,version:balanceRevision(day),gs:!!gpCfg().on};
 }
 function delDay(u,b){if(u.role!='owner')throw new Bad('Нет прав',403);const day=b.day;if(!DATE.test(day))throw new Bad('Дата?');
-  tx(()=>{db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);db.prepare('DELETE FROM gs_days WHERE day=?').run(day)});return {ok:1}}
+  if(gpBusy.has(day))throw new Bad('Дождитесь отправки');
+  tx(()=>{db.prepare('DELETE FROM balance_queue WHERE day=?').run(day);db.prepare('DELETE FROM gs_push WHERE day=?').run(day);put('balance_ack_'+day,null);db.prepare('DELETE FROM gs_items WHERE day=?').run(day);db.prepare('DELETE FROM gs_exp WHERE day=?').run(day);db.prepare('DELETE FROM gs_days WHERE day=?').run(day)});return {ok:1}}
 
 /* ---------- баланс из таблицы ---------- */
 function balance(q){
@@ -1845,7 +2052,7 @@ function balance(q){
   const expList=db.prepare('SELECT day d,name n,local l,usd u FROM gs_exp WHERE day>=? AND day<=? ORDER BY day DESC,id DESC LIMIT 200').all(from,to).map(x=>({...x}));
   const dd=(a,b)=>a&&b?{abs:r2(a.t-b.t),pct:b.t?r2((a.t-b.t)/Math.abs(b.t)*100):null,from:b.d}:null;
   const iss=dayIssues(days.map(x=>x.day));
-  return {issues:iss[day]||[],bad:Object.fromEntries(Object.entries(iss).filter(([,v])=>v.length).map(([k,v])=>[k,[v.filter(x=>x.lvl=='err').length,v.filter(x=>x.lvl=='warn').length]])),shifted:get('balance_shift_'+day,0),srcOf:db.prepare('SELECT src,t,profit,adj,note FROM gs_days WHERE day=?').get(day),days:series.map(s=>({d:s.d,t:s.t,exp:s.exp})),day,total:cur.t,sumItems,diff:r2(cur.t-sumItems),d1:dd(cur,prev),d7:dd(cur,w),d30:dd(cur,m),dfirst:dd(cur,first),sections,assets,liab,changes:ch.slice(0,14),exp:{from,to,total:expTotal,byName,list:expList},first:days[0].day,last:days[days.length-1].day};
+  return {issues:iss[day]||[],bad:Object.fromEntries(Object.entries(iss).filter(([,v])=>v.length).map(([k,v])=>[k,[v.filter(x=>x.lvl=='err').length,v.filter(x=>x.lvl=='warn').length]])),syncDay:db.prepare('SELECT ok,t,err FROM gs_push WHERE day=?').get(day),syncOn:!!gpCfg().on,shifted:get('balance_shift_'+day,0),srcOf:db.prepare('SELECT src,t,profit,adj,note FROM gs_days WHERE day=?').get(day),days:series.map(s=>({d:s.d,t:s.t,exp:s.exp})),day,total:cur.t,sumItems,diff:r2(cur.t-sumItems),d1:dd(cur,prev),d7:dd(cur,w),d30:dd(cur,m),dfirst:dd(cur,first),sections,assets,liab,changes:ch.slice(0,14),exp:{from,to,total:expTotal,byName,list:expList},first:days[0].day,last:days[days.length-1].day};
 }
 
 /* ---------- аналитика продаж МойСклад (в долларах) ---------- */
@@ -3076,11 +3283,16 @@ http.createServer(async(q,s)=>{
       const ids=[...new Set((Array.isArray(b.links)?b.links:String(b.links||'').split(/\s+/)).map(sheetId).filter(Boolean))].slice(0,12);
       if(!ids.length)throw new Bad('Не нашёл ссылку на Google Таблицу. Скопируйте адрес из браузера целиком');
       put('sheets',ids);syncSheets(true);return j(200,{ids})}
+    if(p=='/api/balance-state'){
+      if(me.role!='owner')throw new Bad('Нет прав',403);
+      const day=url.searchParams.get('day');
+      return j(200,{on:!!gpCfg().on,status:db.prepare('SELECT ok,t,err FROM gs_push WHERE day=?').get(day)||null});
+    }
     if(p=='/api/gs-push'){if(me.role!='owner')throw new Bad('Только владелец',403);
       if(!POST)return j(200,gpStatus());const b=await json(q),c=gpCfg();
       if(b.url!==undefined){const u=String(b.url||'').trim();if(u&&!process.env.GS_ANY_URL&&!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u))throw new Bad('Нужна ссылка веб-приложения вида https://script.google.com/macros/s/…/exec');c.url=u}
-      if(b.on!==undefined)c.on=!!b.on;put('gs_push_cfg',c);
-      if(b.test){try{const o=await gpCall({ping:1});return j(200,{...gpStatus(),test:'Связь есть: таблица «'+o.name+'»'})}catch(e){throw new Bad(String(e.message||e))}}
+      if(b.on!==undefined)c.on=!!b.on;put('gs_push_cfg',b.test?{...c,on:false}:c);
+      if(b.test){try{const o=await balancePeer(c);put('gs_push_cfg',c);db.exec('UPDATE balance_queue SET due=0');setImmediate(()=>gpRetry().catch(()=>{}));return j(200,{...gpStatus(),test:'Связь есть: таблица «'+o.name+'»'})}catch(e){throw new Bad(String(e.message||e))}}
       if(b.all||b.day){if(!c.url)throw new Bad('Сначала подключите таблицу: вставьте URL веб-приложения и нажмите «Сохранить и проверить»');
         const days=b.day?[String(b.day)].filter(d=>DATE.test(d)):db.prepare("SELECT day FROM gs_days WHERE src='app' ORDER BY day").all().map(x=>x.day);
         if(!days.length)throw new Bad('В софте нет дней, внесённых вручную');let ok=0;const errs=[];
@@ -3195,7 +3407,7 @@ const runShipmentAudit=()=>auditShipments().catch(()=>console.error('Ошибк�
 setTimeout(runShipmentAudit,2000);setInterval(runShipmentAudit,5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
 setInterval(()=>{if(TOKEN&&!busy&&!reportRunning&&get('ms_stock_info',null))requestReport()},60000);
-syncSheets().catch(()=>console.error("Ошибка чтения баланса"));sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
+syncSheets().catch(()=>console.error("Ошибка чтения баланса"));sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(()=>gpRetry().catch(()=>{}),15000);
 SM_EOF
 cat > package.json <<'SM_EOF'
 {"name":"sm-crm","version":"1.0.0","type":"module","private":true,"scripts":{"start":"node server.js"}}
@@ -4141,11 +4353,11 @@ function deliveryDialog(data,offset=0){
 function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;if(tab==='bal'&&!bd)draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
 if(GP.err&&!GP.script)return `<div class="card"><h3>Запись в Google Таблицу</h3><div class="w">${esc(GP.err)}</div></div>`;
 const on=bl.gpon!=null?bl.gpon:GP.on,url=bl.gpurl!=null?bl.gpurl:GP.url||'';
-return `<div class="card"><h3>Связь с Google Таблицей</h3><div class="k">Настройки дневного баланса. Продажи включаются отдельно в «Обмен продажами». «Перенести в таблицу» записывает день из софта в лист с этой датой (если листа нет, он создаётся копией предыдущего дня): позиции в B–E, расходы в G–I, прибыль и комментарий в K–L. «Загрузить из таблицы» заменяет день в софте данными листа. Кнопки для одного дня есть на странице баланса под «Проверкой дня».</div>
+return `<div class="card"><h3>Связь с Google Таблицей</h3><div class="k">Автоотправка переносит сохранённые изменения и накопленную очередь. Перед записью CRM сверяет день с таблицей. Если изменились обе версии, проверьте их вручную. Загрузка из таблицы заменит день в CRM. Продажи подключаются отдельно.</div>
 <details style="margin-top:8px"><summary><b>Как подключить (один раз, 3 минуты)</b></summary><ol class="k" style="padding-left:18px;line-height:1.6">
 <li>Откройте вашу таблицу баланса → меню <b>Расширения → Apps Script</b>.</li>
-<li>Сохраните копию проекта. Замените только прежний скрипт SM CRM версией v3 или вставьте код в пустой проект (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
-<li>Справа вверху <b>Начать развертывание → Новое развертывание</b> → тип «Веб-приложение». Запуск от имени: <b>Я</b>. Доступ: <b>Все</b>. Нажмите «Развернуть» и разрешите доступ к таблицам своим аккаунтом Google.</li>
+<li>Сохраните копию проекта. Замените только прежний скрипт SM CRM версией v5 или вставьте код в пустой проект (кнопка «Скопировать скрипт»). Нажмите 💾 Сохранить.</li>
+<li>Если URL уже есть, откройте «Управление развёртываниями», выберите текущее веб-приложение → Изменить → Новая версия → Развернуть. Оставьте прежний URL.</li><li>Для первого подключения справа вверху <b>Начать развертывание → Новое развертывание</b> → тип «Веб-приложение». Запуск от имени: <b>Я</b>. Доступ: <b>Все</b>. Нажмите «Развернуть» и разрешите доступ к таблицам своим аккаунтом Google.</li>
 <li>Скопируйте «URL веб-приложения» (заканчивается на /exec), вставьте ниже, включите галочку и нажмите «Сохранить и проверить».</li></ol>
 <div class="k">В скрипте есть секретный ключ: без него записать в таблицу никто не сможет. Не публикуйте скрипт.</div>
 <button class="btn sm o" data-act="gpcopy" style="margin-top:6px">Скопировать скрипт</button></details>
@@ -4155,7 +4367,7 @@ return `<div class="card"><h3>Связь с Google Таблицей</h3><div cla
 ${GP.url?`<div class="bar" style="margin-top:6px"><button class="btn sm" data-act="gpall">↑ Перенести всё в таблицу (${GP.app} дн. из софта)</button><button class="btn sm o" data-act="gppullall">↓ Загрузить всё из таблицы</button></div>`:''}
 ${GP.test?`<div class="k" style="color:var(--ok,#2a7)">✓ ${esc(GP.test)}</div>`:''}
 ${GP.last&&GP.last.length?`<div class="k" style="margin-top:6px">Последние записи: ${GP.last.map(x=>`${x.day.split('-').reverse().join('.')} ${x.ok?'✓':`<span class="w" title="${esc(x.err)}">✗ ${esc(x.err)}</span> <button class="btn sm o" data-act="gpday" data-day="${x.day}">Повторить</button>`}`).join(' · ')}</div>`:''}
-${GP.fail&&GP.on?`<div class="k w">Не записано дней: ${GP.fail}. Софт повторяет попытку каждые 5 минут.</div>`:''}</div>`}
+${GP.fail&&GP.on?`<div class="k w">Не записано дней: ${GP.fail}. При сбое связи CRM повторит отправку. При расхождении сверьте день.</div>`:''}</div>`}
 function balSettings(){const ss=D.sheet_status,fx=D.fx&&D.fx.perUsd||{};
 return deliveryButton()+gpCard()+`<div class="card"><h3>Источник: Google Таблица</h3><div class="k">Вставьте ссылки на таблицы, по одной в строке. Листы должны называться датой, например 18.12.2026. Для автоматической загрузки в таблице включите доступ «Все, у кого есть ссылка — Читатель». Если не хотите открывать доступ, загрузите файл .xlsx вручную (в Google Таблице: Файл → Скачать → Microsoft Excel).</div>
 <textarea data-bl="links" rows="3" style="margin-top:8px" placeholder="https://docs.google.com/spreadsheets/d/…">${esc(bl.links!=null?bl.links:(D.sheets||[]).map(i=>'https://docs.google.com/spreadsheets/d/'+i).join('\n'))}</textarea>
@@ -4193,7 +4405,7 @@ function bdSum(){const c=bdCalc(),d=bd,tol=c.pr!=null?Math.max(300,Math.abs(c.pr
 function balEditor(){const d=bd,secs=[...new Set(d.items.map(i=>i.sec))];
   const row=(i,k)=>`<div class="it2"><input placeholder="Название" data-bd="${k}" data-i="${i}" data-k="name" value="${esc((k=='item'?d.items:d.exp)[i].name)}" ${k=='exp'?'list="expn"':''} autocomplete="off"><input inputmode="decimal" placeholder="Сумма" data-bd="${k}" data-i="${i}" data-k="amt" value="${esc((k=='item'?d.items:d.exp)[i].amt)}"><select data-bd="${k}" data-i="${i}" data-k="cur" aria-label="Валюта">${curOpt((k=='item'?d.items:d.exp)[i].cur)}</select><button type="button" class="x" aria-label="Убрать" data-act="bdrm" data-k="${k}" data-i="${i}">×</button></div>`;
   return `<div class="card"><h3>${d.exists?'Изменить баланс за день':'Внести баланс за день'}</h3>
-${d.day==today()?'<div class="card" style="padding:10px 14px;margin-bottom:10px"><b>Сегодня, в реальном времени.</b> <span class="k">Меняйте суммы в течение дня: каждое изменение сохраняется само.</span> <span class="k" id="bdauto"></span></div>':''}<div class="fg"><label>Дата<input type="date" id="bddate" value="${d.day}" max="${today()}"></label><div style="align-self:end"><button type="button" class="btn sm o" data-act="bdload">Загрузить день</button></div></div>
+${d.day==today()?'<div class="card" style="padding:10px 14px;margin-bottom:10px"><b>Сегодня, в реальном времени.</b> <span class="k">Меняйте суммы в течение дня: каждое изменение сохраняется само.</span> <span class="k" id="bdauto"></span> <span class="k" data-balance-state="'+d.day+'"></span></div>':''}<div class="fg"><label>Дата<input type="date" id="bddate" value="${d.day}" max="${today()}"></label><div style="align-self:end"><button type="button" class="btn sm o" data-act="bdload">Загрузить день</button></div></div>
 <div class="k">${d.exists?'Данные этого дня уже есть, вы их редактируете.':(d.from?'Позиции скопированы с '+dmy(d.from)+'. Обновите суммы за сегодняшний день.':'Заполните позиции. Для каждой позиции укажите сумму и валюту, всё пересчитается в доллары по курсу софта.')}</div>
 ${d.hints?`<div class="bar" style="margin-top:8px">${d.hints.stock>0?`<button type="button" class="btn sm o" data-act="bdfill" data-v="stock">Склад МойСклад: ${fu(d.hints.stock)}</button>`:''}${d.hints.transit>0?`<button type="button" class="btn sm o" data-act="bdfill" data-v="transit">Заказы поставщикам: ${fu(d.hints.transit)}</button>`:''}</div><div class="k">${d.hints.revenue!=null?'Выручка за этот день по МойСклад: '+fu(d.hints.revenue)+'. ':''}Кнопки подставляют сумму в соответствующую позицию.</div>`:''}
 ${secs.map(sec=>`<div class="bsec"><div class="r" style="border:0;padding:6px 0 0"><input class="sec" data-bd="sec" data-sec="${esc(sec)}" value="${esc(sec)}" aria-label="Название раздела"><button type="button" class="btn sm o" data-act="bdadd" data-sec="${esc(sec)}">+ строка</button></div>${d.items.map((x,i)=>x.sec==sec?row(i,'item'):'').join('')}</div>`).join('')}
@@ -4203,18 +4415,27 @@ ${d.exp.map((x,i)=>row(i,'exp')).join('')}<div class="bar"><button type="button"
 <div class="fg"><label>Прибыль за день, $<input inputmode="decimal" data-bd="f" data-k="profit" value="${esc(d.profit??'')}" placeholder="для проверки баланса"></label><label>Прочее движение, $<input inputmode="decimal" data-bd="f" data-k="adj" value="${esc(d.adj||'')}" placeholder="вывод − / вложение +"></label><label class="full">Комментарий<input data-bd="f" data-k="note" value="${esc(d.note||'')}"></label></div>
 <div id="bdsum"></div>
 <div class="bar"><button class="btn" data-act="bdsave">Сохранить день</button><button class="btn o" data-act="bdcancel">Отмена</button>${d.exists?'<button class="btn o" data-act="bddel">Удалить день</button>':''}</div></div>`}
-const bdPayload=()=>({day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
+setInterval(async()=>{
+ const label=document.querySelector('[data-balance-state]');
+ if(!label||document.hidden)return;
+ try{
+  const {on,status}=await api('/api/balance-state?day='+encodeURIComponent(label.dataset.balanceState));
+  label.textContent='Google · '+(on?'автоотправка включена':'автоотправка выключена')+
+   (status?.ok?' · отправка подтверждена '+new Date(status.t).toLocaleString('ru-RU'):status?.err?' · '+status.err:'');
+ }catch{label.textContent='Google · статус недоступен'}
+},10000);
+const bdPayload=()=>({day:bd.day,version:bd.version,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
 let bdT=null;function bdAuto(){if(!bd||bd.day!=today())return;clearTimeout(bdT);const st=$('#bdauto');if(st)st.textContent='Изменения сохраняются…';
   bdT=setTimeout(async()=>{if(!bd||bd.day!=today())return;const s=$('#bdauto');try{const p=bdPayload();if(!p.items.length){if(s)s.textContent='Добавьте хотя бы одну позицию';return}
     const r=await fetch('/api/day',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(p)});const j=await r.json().catch(()=>({}));
-    if(!r.ok)throw new Error(j.err||j.error||'ошибка');bd.exists=true;bl.data=null;if(s)s.innerHTML='<span class="g">Сохранено в '+new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'})+'</span>'}
+    if(!r.ok)throw new Error(j.err||j.error||'ошибка');if(bd?.day!==p.day)return;bd.version=j.version;bd.exists=true;bl.data=null;if(s)s.innerHTML='<span class="g">Сохранено в CRM в '+new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'})+'</span>'}
     catch(e){if(s)s.innerHTML='<span class="w">Не сохранено: '+esc(e.message)+'</span>'}},1800)}
 let draftRequest=0;
 async function bdOpen(day){const version=navVersion,request=++draftRequest;try{if(!bl.data)await loadBal();const r=await api('/api/day-draft?day='+(day||''));
   if(request!==draftRequest||version!==navVersion||!D)return;
   const prev=(bl.data&&bl.data.days||[]).filter(x=>x.d<r.day).pop();
   const items=r.items.length?r.items.map(i=>({sec:i.sec,name:i.name,amt:String(i.amt),cur:i.cur})):SECS.map(s=>({sec:s,name:'',amt:'',cur:'USD'}));
-  bd={day:r.day,exists:r.exists,from:r.from,items,exp:r.exp.map(i=>({name:i.name,amt:String(i.amt),cur:i.cur})),profit:r.profit,adj:r.adj,note:r.note,hints:r.hints,prevTotal:prev?prev.t:null};
+  bd={day:r.day,version:r.version,exists:r.exists,from:r.from,items,exp:r.exp.map(i=>({name:i.name,amt:String(i.amt),cur:i.cur})),profit:r.profit,adj:r.adj,note:r.note,hints:r.hints,prevTotal:prev?prev.t:null};
   tab='bal';draw();bdSum();scrollTo(0,0)}catch(_){}}
 const PR=['Низкий','Обычный','Срочно'],TST={todo:'К выполнению',doing:'В работе',done:'Готово'};
 const KIND={task:['Задача','✅'],note:['Заметка','📝'],reminder:['Напоминание','🔔']},COLS=[['','Без цвета'],['y','Жёлтый'],['g','Зелёный'],['b','Синий'],['p','Фиолетовый'],['r','Красный']];
@@ -4501,7 +4722,7 @@ return head+currentSettlement+`<div class="hero"><div style="opacity:.65;font-si
 <div class="bar"><input type="date" id="bday" value="${b.day}" min="${b.first}" max="${b.last}" style="width:auto"><button class="btn sm" data-act="blday">Показать день</button><button class="btn sm o" data-act="bllast">Последний</button></div>
 <div class="grid"><div class="card"><div class="k">За день</div>${dd(b.d1)}</div><div class="card"><div class="k">За неделю</div>${dd(b.d7)}</div><div class="card"><div class="k">За 30 дней</div>${dd(b.d30)}</div><div class="card"><div class="k">С начала данных</div>${dd(b.dfirst)}</div></div>
 ${Math.abs(b.diff)>1?`<div class="card w">Итог в таблице отличается от суммы статей на ${fu(b.diff)}. Проверьте строки таблицы.</div>`:''}
-<div class="bar" style="margin:0 0 10px">${b.shifted?'<span class="k">USD в F · Обратная выгрузка отключена для защиты листа. Исправляйте данные в таблице.</span>':''}<button ${b.shifted?'hidden disabled':''} class="btn sm o" data-act="gpday" data-day="${b.day}" >↑ Перенести ${dmy(b.day).slice(0,5)} в таблицу</button><button class="btn sm o" data-act="gppull" data-day="${b.day}">↓ Загрузить ${dmy(b.day).slice(0,5)} из таблицы</button></div>
+<div class="bar" style="margin:0 0 10px"><span class="k" data-balance-state="${b.day}">Google · ${b.syncOn?'автоотправка включена':'автоотправка выключена'} ${b.syncDay?.ok?'· отправка подтверждена '+new Date(b.syncDay.t).toLocaleString('ru-RU'):esc(b.syncDay?.err||'')}</span><button class="btn sm o" data-act="gpday" data-day="${b.day}" >↑ Перенести ${dmy(b.day).slice(0,5)} в таблицу</button><button class="btn sm o" data-act="gppull" data-day="${b.day}">↓ Загрузить ${dmy(b.day).slice(0,5)} из таблицы</button></div>
 <div class="card ${b.issues.some(x=>x.lvl=='err')?'bad':b.issues.length?'amb':''}"><h3>Проверка дня ${b.srcOf?`<span class="tag">${b.srcOf.src=='app'?'внесён в софте':'из таблицы'}</span>`:''}</h3>${b.issues.map(x=>`<div class="r"><span class="${x.lvl=='err'?'w':'k'}">${x.lvl=='err'?'⚠ ':'• '}${esc(x.text)}</span></div>`).join('')||'<span class="g">✓ Замечаний нет</span>'}${Object.keys(b.bad).length?`<div class="k" style="margin-top:10px">Дни с замечаниями:</div><div class="nm" style="margin-top:4px">${Object.entries(b.bad).sort().reverse().slice(0,14).map(([d,[e,w]])=>`<button class="dchip ${e?'o':'m'}" data-act="bdgo" data-v="${d}" style="cursor:pointer;background:none">${dmy(d).slice(0,5)} ${e?'⚠'+e:''}${w?' •'+w:''}</button>`).join('')}</div>`:''}</div>
 <div class="card"><h3>Динамика баланса</h3>${line(b.days,b.bad)}</div>
 <h3 style="margin-top:20px">Из чего состоит баланс</h3>
@@ -4911,7 +5132,7 @@ document.addEventListener('click',async e=>{
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
   else if(a=='gpall'||a=='gppullall'||a=='gpday'||a=='gppull')run(async()=>{const d=b.dataset.day,dn=d?d.split('-').reverse().join('.'):'';
-    const msg={gpall:'Перенести в Google Таблицу все дни, внесённые в софте? Листы с этими датами в таблице будут перезаписаны.',gppullall:'Загрузить все дни из Google Таблицы? Дни, внесённые в софте, будут заменены данными из таблицы.',gpday:'Перенести '+dn+' в Google Таблицу? Лист '+dn+' будет перезаписан данными из софта.',gppull:'Загрузить '+dn+' из Google Таблицы? День в софте будет заменён данными листа.'}[a];
+    const msg={gpall:'Перенести в Google Таблицу все дни, внесённые в софте? При расхождениях отправка остановится для сверки.',gppullall:'Загрузить все дни из Google Таблицы? Дни, внесённые в софте, будут заменены данными из таблицы.',gpday:'Перенести '+dn+' в Google Таблицу? CRM сначала проверит изменения в таблице.',gppull:'Загрузить '+dn+' из Google Таблицы? День в софте будет заменён данными листа.'}[a];
     if(!confirm(msg))return;const t=b.textContent;b.disabled=true;b.textContent='Подождите…';
     try{const r=await api('/api/gs-push',a=='gpall'?{all:1}:a=='gppullall'?{pull:1}:a=='gpday'?{day:d}:{pull:d});GP=r;
       toast(r.pulled!=null?'Загружено из таблицы дней: '+r.pulled:'Перенесено в таблицу дней: '+r.pushed+(r.errs&&r.errs.length?' · ошибки: '+r.errs.join('; '):''));
@@ -4932,7 +5153,7 @@ document.addEventListener('click',async e=>{
   else if(a=='bdrm'){(b.dataset.k=='item'?bd.items:bd.exp).splice(+b.dataset.i,1);draw();bdSum();bdAuto()}
   else if(a=='bdfill'){const st=b.dataset.v=='stock',sec=st?'Товар':'В пути',nm=st?'Склад (МойСклад, себестоимость)':'Заказы поставщикам (МойСклад)',val=String(Math.round(st?bd.hints.stock:bd.hints.transit));
     let it=bd.items.find(i=>i.name==nm)||bd.items.find(i=>i.sec==sec&&!i.name.trim()&&!N(i.amt));if(!it){it={sec,name:nm,amt:'',cur:'USD'};bd.items.push(it)}it.name=nm;it.amt=val;it.cur='USD';draw();bdSum();bdAuto()}
-  else if(a=='bdsave')run(async()=>{GP=null;b.disabled=true;try{const r=await api('/api/day',{day:bd.day,items:bd.items.filter(i=>i.name.trim()||N(i.amt)).map(i=>({sec:i.sec,name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),exp:bd.exp.filter(i=>i.name.trim()||N(i.amt)).map(i=>({name:i.name.trim()||'(без названия)',amt:N(i.amt),cur:i.cur})),profit:bd.profit===''||bd.profit==null?'':N(bd.profit),adj:bd.adj===''||bd.adj==null?0:N(bd.adj),note:bd.note});
+  else if(a=='bdsave')run(async()=>{GP=null;b.disabled=true;try{clearTimeout(bdT);const r=await api('/api/day',bdPayload());
     const e=r.issues.filter(x=>x.lvl=='err').length,w=r.issues.length-e;bl.day=bd.day;bd=null;toast(e?'Сохранено. Ошибок: '+e+', замечаний: '+w:w?'Сохранено. Замечаний: '+w:'Сохранено, ошибок нет',!!e);await load();await loadBal();scrollTo(0,0)}catch(err){b.disabled=false;throw err}});
   else if(a=='bddel'){if(confirm('Удалить баланс за '+dmy(bd.day)+'?'))run(async()=>{await api('/api/day-del',{day:bd.day});bl.day='';bd=null;toast('День удалён');await load();await loadBal()})}
   else if(a=='newtask'){const t=$('#qa');const v=t?t.value.trim():'';taskDialog(v?{title:v,prio:1,kind:b.dataset.v}:null,b.dataset.v)}
