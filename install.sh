@@ -621,7 +621,12 @@ async function hubReadMoney(){
 }
 // Record a draft seen during normal MoySklad polling. Do not overwrite local sales during a fetch.
 function observeDraft(r){
-  if(!uuidOK(r.syncId)||!hubCfg().on)return;
+  if(!uuidOK(r.syncId))return;
+  if(postedSale(r.syncId)){
+    db.prepare("UPDATE sale_delivery SET state='review',error='Отгрузка изменена в МойСкладе. Сверьте документ' WHERE dest='ms' AND uid=? AND remote=? AND state='sent' AND (stamp<? OR ?=0)").run(r.syncId,r.id,r.updated||'',r.applicable===false?0:1);
+    return;
+  }
+  if(!hubCfg().on)return;
   const job=db.prepare("SELECT * FROM sale_delivery WHERE dest='ms' AND uid=? AND remote=?").get(r.syncId,r.id);
   if(!job||job.stamp===r.updated||!r.updated||r.updated<job.stamp)return;
   const lines=r.positions?.rows||[];
@@ -847,6 +852,17 @@ db.exec(`CREATE TABLE IF NOT EXISTS sale_delivery(
  CREATE INDEX IF NOT EXISTS delivery_sale ON sale_delivery(sid,created);
  CREATE TABLE IF NOT EXISTS sale_requests(token TEXT PRIMARY KEY, actor INTEGER, sid INTEGER, hash TEXT);`);
 if(!db.prepare('pragma table_info(sales)').all().some(x=>x.name==='export_uid'))db.exec('ALTER TABLE sales ADD COLUMN export_uid TEXT');
+// Posting is a per-sale decision. Previous drafts and imports are never promoted.
+db.exec(`CREATE TABLE IF NOT EXISTS posted_sales(
+ uid TEXT PRIMARY KEY, org TEXT, store TEXT, walkIn TEXT, confirmed TEXT, attempted TEXT, number TEXT)`);
+const postedSale=uid=>db.prepare('SELECT * FROM posted_sales WHERE uid=?').get(uid);
+function shipmentStatus(uid){
+ if(!uid)return null;
+ const row=db.prepare("SELECT state,error FROM sale_delivery WHERE uid=? AND dest='ms'").get(uid);
+ if(!row)return null;
+ const posted=postedSale(uid);
+ return {...row,posted:!!posted,number:posted?.number||'',paused:!saleConfig().ms};
+}
 const saleConfig=()=>get('sale_delivery_config',{gs:false,ms:false,stores:{}});
 const deliveryIssue=message=>{throw new Bad(message)};
 // Once a SKU has a local movement, only the CRM journal changes its quantity.
@@ -1318,12 +1334,15 @@ function saleNames(lines){
   return lines;
 }
 
-function enqueueSale(id,event){
+function enqueueSale(id,event,fromCRM=false){
   const c=saleConfig();
   const s=db.prepare(`SELECT s.*,c.name customer,u.name seller FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?`).get(id);
   if(!s)return;
   if(event==='new'&&(c.gs||c.ms)){
     s.export_uid=crypto.randomUUID();
+    if(c.ms&&c.post&&fromCRM){
+     db.prepare('INSERT INTO posted_sales(uid,org,store,walkIn) VALUES(?,?,?,?)').run(s.export_uid,c.org,c.stores[s.city]||'',c.walkIn||'');
+    }
     db.prepare('UPDATE sales SET export_uid=? WHERE id=?').run(s.export_uid,id);
   }
   if(!s.export_uid)return;
@@ -1357,6 +1376,7 @@ async function saleMS(path,method='GET',body){
   return r.json();
 }
 async function sendDemand(job,s,c){
+  const posted=postedSale(job.uid);
   const path='/entity/demand',code='smcrm-'+job.uid;
   const existing=await saleMS(path+'?filter='+encodeURIComponent('syncId='+job.uid)+'&limit=2');
   if(!Array.isArray(existing.rows)||existing.meta?.size!==existing.rows.length||existing.rows.length>1)deliveryIssue('Нужна сверка идентификатора отгрузки');
@@ -1369,9 +1389,11 @@ async function sendDemand(job,s,c){
     return {};
   }
   const marker='SM CRM №'+s.id+' · '+job.uid+' · v'+job.revision;
-  if(doc&&doc.description===marker&&doc.applicable===false&&doc.updated&&doc.sum===Math.round(s.total*100))return {remote:doc.id,stamp:doc.updated};
-  if(doc&&(doc.applicable!==false||!job.stamp||doc.updated!==job.stamp))deliveryIssue('Отгрузка проведена или менялась вне CRM. Нужна сверка');
+  if(!posted&&doc&&doc.description===marker&&doc.applicable===false&&doc.updated&&doc.sum===Math.round(s.total*100))return {remote:doc.id,stamp:doc.updated};
+  if(!posted&&doc&&(doc.applicable!==false||!job.stamp||doc.updated!==job.stamp))deliveryIssue('Отгрузка проведена или менялась вне CRM. Нужна сверка');
   const store=c.stores[s.city];
+  if(posted&&(posted.org!==c.org||posted.store&&posted.store!==store||!s.cp&&posted.walkIn&&posted.walkIn!==c.walkIn))deliveryIssue('Изменились организация, склад или розничный покупатель. Сверьте настройки');
+  if(posted&&db.prepare('SELECT 1 FROM inv_missed WHERE sid=?').get(s.id))deliveryIssue('Не все товары списаны в CRM. Проверьте карточки');
   if(!uuidOK(store))deliveryIssue('Выберите склад для города продажи');
   const agent=s.cp?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(s.cp)?.ms_id:c.walkIn;
   if(!uuidOK(agent))deliveryIssue(s.cp?'У клиента нет связи с МойСкладом':'Не выбран покупатель для анонимной продажи');
@@ -1385,7 +1407,22 @@ async function sendDemand(job,s,c){
     const p=found[0];return {quantity:i.qty,price:Math.round(i.price*100),assortment:msRef(p.msType,p.msId)};
   });
   const data={organization:msRef('organization',c.org),agent:msRef('counterparty',agent),store:msRef('store',store),
-    applicable:false,moment:s.date+' '+s.time,description:marker,rate:{currency:msRef('currency',currencies[0])},positions};
+    applicable:!!posted,moment:s.date+' '+s.time,description:marker,rate:{currency:msRef('currency',currencies[0])},positions};
+  if(posted){
+    const local=crmStock(),moves=db.prepare('SELECT k,qty FROM inv_lines WHERE sid=?').all(s.id);
+    const expected=new Map();
+    for(const pos of positions){
+      const sku=idOf(pos.assortment);
+      expected.set(sku,invRound((expected.get(sku)||0)+pos.quantity));
+    }
+    for(const move of moves){
+      const rows=local.filter(x=>x.key===move.k);
+      if(rows.length!==1||expected.get(rows[0].msId)!==invRound(move.qty))deliveryIssue('Состав отгрузки отличается от списания в CRM');
+      expected.delete(rows[0].msId);
+    }
+    if(expected.size)deliveryIssue('Проверьте списание в CRM');
+    return postShipment(job,c,path,doc,{...data,syncId:job.uid,externalCode:code},posted,Math.round(s.total*100));
+  }
   if(!doc)Object.assign(data,{syncId:job.uid,externalCode:code});
   if(!saleConfig().ms||!db.prepare('SELECT 1 FROM sale_delivery WHERE uid=? AND dest=? AND revision=?').get(job.uid,job.dest,job.revision))return {remote:job.remote,stamp:job.stamp,skip:true};
   if(!doc)db.prepare('UPDATE sale_delivery SET pending=1 WHERE uid=? AND dest=?').run(job.uid,job.dest);
@@ -1394,6 +1431,37 @@ async function sendDemand(job,s,c){
   if(!uuidOK(r.id)||r.syncId!==job.uid||r.applicable!==false||r.description!==marker||!r.updated)throw Error('ack');
   return {remote:r.id,stamp:r.updated};
 }
+// Persist the proposed body before writing. A timeout can trigger a readback,
+// never another blind create. A changed external version requires owner review.
+async function postShipment(job,c,path,doc,target,link,total){
+ const demandOK=(d,b,rows)=>d.syncId===job.uid&&d.moment?.slice(0,19)===b.moment&&matchesDoc(d,b,rows);
+ const current=()=>encoded(saleConfig())===encoded(c)&&db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND uid=? AND revision=? AND state='waiting'").get(job.uid,job.revision);
+ const verify=async d=>{
+   if(!uuidOK(d?.id)||job.remote&&job.remote!==d.id||!d.updated||d.sum!==total||!demandOK(d,target,await remoteLines(path+'/'+d.id)))deliveryIssue('Сверьте проведение, сумму и позиции отгрузки');
+   db.prepare('UPDATE posted_sales SET confirmed=?,attempted=NULL,number=? WHERE uid=?').run(encoded(target),str(d.name,80),job.uid);
+   return {remote:d.id,stamp:d.updated};
+ };
+ if(doc){
+   if(link.confirmed===encoded(target)&&!link.attempted&&doc.updated===job.stamp)return verify(doc);
+   if(link.attempted===encoded(target)&&doc.description===target.description)return verify(doc);
+   if(!link.confirmed||link.attempted||doc.updated!==job.stamp||doc.id!==job.remote||
+     !demandOK(doc,JSON.parse(link.confirmed),await remoteLines(path+'/'+doc.id)))
+     deliveryIssue('Отгрузка изменилась в МойСкладе. Нужна сверка владельца');
+ }else if(link.attempted||link.confirmed)deliveryIssue('Проверьте отгрузку. Повторное создание заблокировано');
+ if(doc){
+   const live=await saleMS(path+'/'+doc.id);
+   if(live.id!==doc.id||live.updated!==job.stamp||live.applicable!==true||live.syncId!==job.uid)deliveryIssue('Изменения в МойСкладе. Нужна сверка');
+ }
+ if(!current())return {skip:true};
+ tx(()=>{
+   db.prepare('UPDATE posted_sales SET attempted=?,store=?,walkIn=? WHERE uid=?').run(encoded(target),idOf(target.store),c.walkIn||'',job.uid);
+   db.prepare("UPDATE sale_delivery SET pending=1 WHERE uid=? AND dest='ms'").run(job.uid);
+ });
+ const {syncId,externalCode,...fields}=target;
+ const response=await saleMS(path+(doc?'/'+doc.id:''),doc?'PUT':'POST',doc?fields:target);
+ return verify(response);
+}
+
 const runningDest=new Set();
 async function flushSales(dest){
   if(runningDest.has(dest))return;
@@ -1423,12 +1491,13 @@ async function deliverySettings(me,b){
   if(b?.action==='catalog'){
     const data={};
     for(const name of ['organization','store']){
-      const list=await all('/entity/'+name+'?filter=archived=false');
+      const list=await routeList(name,name==='store'?'склады':'организации');
       data[name]=list.filter(x=>uuidOK(x.id)&&!x.archived).map(x=>({id:x.id,name:x.name}));
     }
     put('sale_catalog',data);
   }else if(b?.action==='save'){
-    const next={...c,gs:!!b.gs,ms:!!b.ms};
+    const next={...c,gs:!!b.gs,ms:!!b.ms,post:b.post===true};
+    if(next.post&&!next.ms)throw new Bad('Включите МойСклад для автопроведения');
     if(next.ms){
       const cat=get('sale_catalog',{});
       if(!TOKEN||!cat.organization?.some(x=>x.id===b.org))throw new Bad('Загрузите справочники и выберите организацию');
@@ -1450,15 +1519,16 @@ async function deliverySettings(me,b){
       if(c.target&&c.target!==r.sheetId)throw new Bad('Другая таблица. Проверьте назначение экспорта');
     }
     if(JSON.stringify(saleConfig())!==JSON.stringify(c))throw new Bad('Настройки уже изменились. Откройте заново',409);
+    if(next.post&&!next.walkIn)throw new Bad('Выберите розничного покупателя для продаж без клиента');
     put('sale_delivery_config',next);
   }else if(b?.action==='retry'){
     if(!['ms','gs'].includes(b.dest)||!uuidOK(b.uid))throw new Bad('Проверьте запись');
-    db.prepare("UPDATE sale_delivery SET state='waiting',pending=CASE WHEN state='review' THEN 0 ELSE pending END,attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
+    db.prepare("UPDATE sale_delivery SET state='waiting',attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
   }
   const {url,target,...config}=saleConfig();
   return {config,cat:get('sale_catalog',{}),cities:routeCities,google:!!gpCfg().url,token:!!TOKEN,
     counts:db.prepare('SELECT dest,state,COUNT(*) n FROM sale_delivery GROUP BY dest,state').all(),
-    jobs:db.prepare("SELECT uid,dest,sid,state,attempts,error,touched,remote,pending FROM sale_delivery ORDER BY state='sent',touched DESC LIMIT 60 OFFSET ?").all(Math.max(0,parseInt(b?.offset,10)||0))};
+    jobs:db.prepare("SELECT uid,dest,sid,state,attempts,error,touched,remote,pending,CASE WHEN dest='ms' THEN EXISTS(SELECT 1 FROM posted_sales p WHERE p.uid=sale_delivery.uid) ELSE 0 END posted FROM sale_delivery ORDER BY state='sent',touched DESC LIMIT 60 OFFSET ?").all(Math.max(0,parseInt(b?.offset,10)||0))};
 }
 
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
@@ -1848,7 +1918,7 @@ function salesFeed(u,q){
   const msRows={},apRows={};
   if(msIds.length){const rows=db.prepare(`SELECT * FROM ms_docs WHERE id IN (${qs(msIds)})`).all(...msIds),it=group('ms_items','doc',msIds);rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];if(!adm){delete o.cash}msRows[r.id]=o})}
   if(apIds.length){const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id WHERE X.id IN (${qs(apIds)})`).all(...apIds),it=group('sale_items','sale_id',apIds),py=paysOf('sale',apIds);
-    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];apRows[r.id]=o})}
+    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];o.shipment=shipmentStatus(r.export_uid);apRows[r.id]=o})}
   const out=page.map(x=>x.src=='ms'?{src:'ms',...msRows[x.id]}:{src:'app',...apRows[+x.id]}).filter(x=>x.id!=null);
   cmtAttach('ms',out.filter(r=>r.src=='ms'));cmtAttach('sale',out.filter(r=>r.src=='app'));
   return {total,rows:out};
@@ -2529,7 +2599,7 @@ function saveSale(u,b,wrap=tx){
     }
     if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
     const stockWarnings=invSale(sid,id?'edit':'new',u.id);
-    enqueueSale(sid,id?'edit':'new');
+    enqueueSale(sid,id?'edit':'new',wrap===tx);
     return {id:sid,stockWarnings};
   });
 }
@@ -2794,7 +2864,12 @@ http.createServer(async(q,s)=>{
     if(p=='/api/inventory'&&POST)return j(200,inventory(me,await json(q)));
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
-    if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
+    if(p=='/api/sale'&&POST){
+      const result=saveSale(me,await json(q));
+      dispatchSales();
+      const row=db.prepare('SELECT export_uid FROM sales WHERE id=?').get(result.id);
+      return j(200,{...result,shipment:shipmentStatus(row?.export_uid)});
+    }
     if(p=='/api/supply-settings'&&POST)return j(200,await supplySettings(me,await json(q)));
     if(p=='/api/receive'&&POST)return j(200,receiveGoods(me,await json(q)));
     if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
@@ -3464,8 +3539,14 @@ function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудни
   async f=>{await api('/api/user',{...f,id:u.id||0,active:f.active?1:0});toast('Сохранено');await load()})}
 
 /* ---------- страницы ---------- */
+function shipmentText(j){
+ if(!j)return 'Без автоматической отправки в МойСклад';
+ if(j.state==='sent')return j.posted?'МойСклад · проведено '+(j.number?'№'+j.number:''):'МойСклад · черновик';
+ if(j.state==='review')return 'МойСклад · нужна сверка · '+j.error;
+ return j.paused?'МойСклад · на паузе':'МойСклад · в очереди'+(j.error?' · '+j.error:'');
+}
 const sale1=s=>{const left=Math.max(0,s.total-s.paid);
-return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(s.cp_name||'Без контрагента')}</b><div class="k">${s.date} · ${esc(s.city||'')}${adm()?' · '+esc(s.user_name||''):''}</div>${s.cmt?`<div class="k">💬 ${esc(s.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(s.total,s.cur)}</b>${s.cur!='USD'&&(s.rate||rateOf(s.cur))?`<div class="k">≈ ${fu(s.total/(s.rate||rateOf(s.cur)))}</div>`:''}<div class="${left>.009?'w':'k'}">${left>.009?'долг '+fm(left,s.cur):'оплачено'}</div></div></div></summary><div class="in">
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(s.cp_name||'Без контрагента')}</b><div class="k">${esc(shipmentText(s.shipment))}</div><div class="k">${s.date} · ${esc(s.city||'')}${adm()?' · '+esc(s.user_name||''):''}</div>${s.cmt?`<div class="k">💬 ${esc(s.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(s.total,s.cur)}</b>${s.cur!='USD'&&(s.rate||rateOf(s.cur))?`<div class="k">≈ ${fu(s.total/(s.rate||rateOf(s.cur)))}</div>`:''}<div class="${left>.009?'w':'k'}">${left>.009?'долг '+fm(left,s.cur):'оплачено'}</div></div></div></summary><div class="in">
 ${s.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${fm(i.qty*i.price,s.cur)}</span></div>`).join('')}
 ${s.pays.length?`<div class="k" style="margin-top:8px">Оплаты</div>`+s.pays.map(p=>`<div class="r"><span class="k">${p.date} · ${esc(p.method||'')}</span><span>${fm(p.amount,s.cur)}${adm()?` <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${p.id}">×</button>`:''}</span></div>`).join(''):''}
 ${s.note?`<div class="k" style="margin-top:6px">${esc(s.note)}</div>`:''}
@@ -3642,14 +3723,15 @@ async function invDialog(key){
 function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button> <button class="btn sm o" data-act="exchange">Синхронизация</button>':''}
 function deliveryDialog(data,offset=0){
  const c=data.config,cat=data.cat,path='/api/sale-delivery',dest={gs:'Google Sheets',ms:'МойСклад'},status={waiting:'В очереди',review:'Нужна сверка',sent:'Готово'};
- const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>`;
- const fields=()=>({action:'save',ms:form.elements.ms.checked,gs:form.elements.gs.checked,org:form.elements.org.value,walkIn:form.elements.walkIn.value,stores:Object.fromEntries(data.cities.map((k,i)=>[k,form.elements['city'+i].value]))});
+ const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)} · ${esc(x.id.slice(-6))}</option>`).join('')}</select></label>`;
+ const fields=()=>({action:'save',post:form.elements.ms.checked&&form.elements.post.checked,ms:form.elements.ms.checked,gs:form.elements.gs.checked,org:form.elements.org.value,walkIn:form.elements.walkIn.value,stores:Object.fromEntries(data.cities.map((k,i)=>[k,form.elements['city'+i].value]))});
  dlg('Обмен продажами',`<p class="mut">Только новые продажи из CRM. Отключение приостанавливает очередь. Продажи, созданные за время паузы, не выгружаются.</p>
  <div class="card"><label><input type="checkbox" style="width:auto" name="gs" ${c.gs?'checked':''}> Google Sheets</label>
  <p>Лист «Продажи CRM» · одна строка на продажу, включая товары, имена клиента и сотрудника, оплаты и остаток.</p>
  <div class="mut">${data.google?'Адрес сохранён':'Добавьте адрес в настройках баланса'} ${esc(c.name||'')} · перед включением обновите веб-приложение Apps Script до v3 из раздела «Баланс». Дневной баланс включается отдельно.</div></div>
  <div class="card"><label><input style="width:auto" type="checkbox" name="ms" ${c.ms?'checked':''}> МойСклад</label>
- <p>Создаём и обновляем непроведённую отгрузку. Без списания товара, чеков и платежей. Проведение и отмена вручную в МойСкладе.</p>
+ <p><label><input type="checkbox" name="post" style="width:auto" ${c.post?'checked':''}> Автопроведение отгрузок</label></p>
+ <p>Новые продажи из CRM сразу списывают товар в МойСкладе. Без галочки создаются черновики. Ранее созданные продажи сохраняют свой режим. Чеки, оплаты и отмены оформляются отдельно.</p>
  <button type="button" class="btn sm o" id="dcat" ${data.token?'':'disabled'}>${data.token?'Загрузить организации и склады':'Нет подключения к МойСкладу'}</button>
  ${sel('Организация','org',cat.organization,c.org)}
  <div class="fg">${data.cities.map((k,i)=>sel(k,'city'+i,cat.store,c.stores[k])).join('')}</div>
@@ -3657,7 +3739,10 @@ function deliveryDialog(data,offset=0){
  <small>Если город или товар не сопоставлен, продажа останется на сверке.</small></div>
  <h4>Очередь отправки</h4><button type="button" class="btn o sm" id="drefresh">Обновить</button>
  <p>${data.counts.map(j=>dest[j.dest]+' · '+status[j.state]+' '+j.n).join('<br>')||'Отправок ещё нет'}</p>
- <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{await api(path,fields());toast('Настройки сохранены')});
+ <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${j.posted&&j.state==='sent'?'Проведено':status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{
+ const v=fields();
+ if(v.post&&!confirm('Проводить новые продажи CRM в МойСкладе со списанием товара?\n'+data.cities.filter(k=>v.stores[k]).map(k=>k+' → '+cat.store.find(x=>x.id===v.stores[k])?.name).join('\n')))throw Error();
+ await api(path,v);toast('Настройки сохранены')});
  const form=$('#dform');
  async function refresh(body,page=offset){
    try{const r=await api(path,{...body,offset:page});if(form.isConnected&&$('#dlg').open){Object.assign(r.config,fields());$('#dlg').close();deliveryDialog(r,page)}}catch{}
@@ -3666,7 +3751,7 @@ function deliveryDialog(data,offset=0){
  $('#dnext').onclick=()=>refresh({},offset+60);
  $('#dcat').onclick=()=>refresh({action:'catalog'});
  $('#drefresh').onclick=()=>refresh();
- form.querySelectorAll('[data-retry]').forEach(btn=>btn.onclick=()=>{if(btn.dataset.check==='1'&&!confirm('Проверьте МойСклад. Если отгрузка уже создана, повтор может создать дубль. Повторить?'))return;refresh({action:'retry',uid:btn.dataset.retry,dest:btn.dataset.service})});
+ form.querySelectorAll('[data-retry]').forEach(btn=>btn.onclick=()=>{if(btn.dataset.check==='1'&&!confirm('Проверить подтверждение в МойСкладе без повторного создания отгрузки?'))return;refresh({action:'retry',uid:btn.dataset.retry,dest:btn.dataset.service})});
 }
 
 function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;if(tab==='bal'&&!bd)draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
@@ -4158,7 +4243,7 @@ ${A&&po.some(p=>!String(p.id).startsWith('man-'))?`<div class="card posbar"><lab
 ${trP.map(buy1).join('')}${po.map(poCard).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 `}`},
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${tdy?`<div class="card"><div class="k">Отчёт за сегодня, ${dmy(tdy.day)}</div><div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin-top:4px"><div><b style="font-size:26px">${fu(tdy.usd)}</b><div class="k">продаж: ${tdy.n}${tdy.ret_n?' · возвратов: '+tdy.ret_n:''}</div></div><div class="k">из МойСклад: ${tdy.ms_n} (${fu(tdy.ms_usd)})<br>внесено здесь: ${tdy.app_n} (${fu(tdy.app_usd)})</div></div><div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div></div>`:''}
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -4406,7 +4491,8 @@ document.addEventListener('click',async e=>{
   else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
   else if(a=='savesale')run(async()=>{const p={...sf,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
-    const result=await api('/api/sale',p);toast(result.stockWarnings?.length?'Продажа сохранена. '+result.stockWarnings.join(' · '):sf.id?'Продажа обновлена':'Продажа проведена');sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
+    const result=await api('/api/sale',p);toast(['Продажа №'+result.id+' сохранена',shipmentText(result.shipment),...(result.stockWarnings||[])].join(' · '));
+    if(result.shipment?.state==='waiting')setTimeout(()=>{if(tab==='sale'&&!ui.so&&!sf.id&&!$('#dlg').open)loadFeed(true)},3000);sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
   else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,contact_channel:s.contact_channel||"",date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
   else if(a=='cancelsale'){sf=newSale();ui.so=false;draw()}
   else if(a=='sfopen'){ui.so=true;draw();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
@@ -4414,7 +4500,7 @@ document.addEventListener('click',async e=>{
   else if(a=='pfopen'){ui.po=true;draw()}
   else if(a=='pfclose'){ui.po=false;draw()}
   else if(a=='cmt')cmtDialog(b.dataset.kind,b.dataset.ref,b.dataset.t)
-  else if(a=='delsale'){if(confirm('Удалить продажу и её оплаты?'))run(async()=>{await api('/api/delete',{t:'sale',id});toast('Удалено');await load()})}
+  else if(a=='delsale'){if(confirm('Удалить продажу и её оплаты из CRM? Если в МойСкладе есть отгрузка, её нужно отменить отдельно.'))run(async()=>{await api('/api/delete',{t:'sale',id});toast('Удалено');await load()})}
   else if(a=='savebuy')run(async()=>{const p={...pf,cp_id:+pf.cp_id||null,items:pf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:N(pf.paid),rate:N(pf.rate)||0};
     if(!pf.id&&!p.cp_id)return toast('Выберите поставщика из списка','err');
     if(pf.items.some(i=>i.name.trim()&&(!String(i.qty).trim()||!String(i.price).trim())))return toast('Заполните количество и цену','err');
@@ -4434,6 +4520,7 @@ document.addEventListener('click',async e=>{
   else if(a=='anmore')run(async()=>{if(await loadDocs(an.rows.length)&&tab==='an')draw()});
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
+  else if(a==='ship-refresh')loadFeed(true)
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
