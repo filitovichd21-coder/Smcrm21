@@ -26,7 +26,7 @@ try{
   assert.equal(q(),9);
   assert.ok(save(1,0,sku.n,'a'.repeat(32)).repeated);
   assert.equal(q(),9);
-  sync(10);assert.equal(q(),9);
+  sync(10);assert.equal(q(),9);assert.equal(m.dataFor(owner).stock[0].q,10);
   sync(9);assert.equal(q(),9);
   assert.equal(m.dataFor(owner).stock[0].q,9);
   assert.equal(m.dataFor({id:1,role:'manager'}).stock[0].q,9);
@@ -41,7 +41,7 @@ try{
   m.inventory(owner,snapshot);assert.equal(q(),6);
   assert.throws(()=>m.inventory(owner,snapshot),/изменился/);
   m.inventory(owner,{...snapshot,action:'receive',qty:2,before:6,rev:row().rev});assert.equal(q(),8);
-  sync(10);assert.equal(q(),8);assert.equal(m.stockValue(),13*66);
+  sync(10);assert.equal(q(),8);assert.equal(m.stockValue(),15*66);
   assert.throws(()=>m.saveSale(owner,{cur:'USD',contact_channel:'invalid',items:[{name:sku.n,qty:8,price:1}]}));
   assert.equal(q(),8);
   assert.equal(save(1,0,'not a SKU').stockWarnings.length,1);
