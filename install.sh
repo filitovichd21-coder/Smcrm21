@@ -153,6 +153,7 @@ function docUsd(r){
 }
 function storeDocs(kind,rows,run){
   tx(()=>{for(const r of rows){
+    if(kind==='demand')observeDraft(r);
     const {iso,f}=docUsd(r),sum=(r.sum||0)/100;
     db.prepare('DELETE FROM ms_items WHERE doc=?').run(r.id);
     db.prepare('INSERT OR REPLACE INTO ms_docs(id,kind,name,moment,sum,cur,usd,agent,owner,store,applicable,run,cash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,kind,r.name||'',r.moment||'',sum,iso,f==null?null:r2(sum*f),r.agent?.name||'',r.owner?.name||'',r.store?.name||'',r.applicable===false?0:1,run,kind=='retail'&&typeof r.cashSum=='number'?r2(r.cashSum/100):null);
@@ -259,6 +260,7 @@ async function sync(){
     prog='Заказы поставщикам…';
     try{await syncPO(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'заказы поставщикам: '+String(e.message||e).slice(0,100)}
     await syncDocs(st);
+    try{await hubReadMoney();put('money_error',false)}catch{put('money_error',true)}
     st.ok=true;
   }catch(e){st.err=String(e.message||e);console.error(st.err)}
   st.t=Date.now();put('status',st);busy=false;prog='';
@@ -323,11 +325,26 @@ function parseDay(rows){
   }
   return {items,exp,total};
 }
+function duplicateDays(workbook){
+  const seen=new Set(),dups=new Set();
+  for(const s of workbook){
+    const m=txt(s.name).match(/^(\d{2})\.(\d{2})\.(\d{4})$/);if(!m)continue;
+    const day=m[3]+'-'+m[2]+'-'+m[1];
+    if(seen.has(day))dups.add(day);
+    seen.add(day);
+  }
+  return dups;
+}
 function storeWorkbook(buf,src,force,only){
   const days=[];
-  for(const s of readXlsx(buf)){
+  const workbook=readXlsx(buf),collisions=duplicateDays(workbook);
+  if(collisions.size){
+    put('date_conflicts',{src,days:Array.from(collisions),at:Date.now()});
+    if(only?.some(day=>collisions.has(day)))throw new Bad('Два листа за одну дату. Сначала уточните источник баланса.');
+  }else if(get('date_conflicts',{}).src===src)put('date_conflicts',{});
+  for(const s of workbook){
     const m=txt(s.name).match(/^(\d{2})\.(\d{2})\.(\d{4})$/);if(!m)continue;
-    const day=m[3]+'-'+m[2]+'-'+m[1];if(only&&!only.includes(day))continue;if(!force&&db.prepare("SELECT 1 FROM gs_days WHERE day=? AND src='app'").get(day))continue;const p=parseDay(s.rows);
+    const day=m[3]+'-'+m[2]+'-'+m[1];if(collisions.has(day)||only&&!only.includes(day))continue;if(!force&&db.prepare("SELECT 1 FROM gs_days WHERE day=? AND src='app'").get(day))continue;const p=parseDay(s.rows);
     if(!p.items.length&&p.total===null)continue;
     days.push([day,p]);
   }
@@ -365,6 +382,390 @@ async function syncSheets(manual){
 
 /* ---------- запись баланса обратно в Google Таблицу (через Apps Script) ---------- */
 db.exec("CREATE TABLE IF NOT EXISTS gs_push(day TEXT PRIMARY KEY,t INTEGER,ok INTEGER,err TEXT,tries INTEGER DEFAULT 0)");
+// Independent registers. The day workbook is never used as a journal of payments.
+const syncScript="// SM CRM · рабочие регистры v4. Устанавливается отдельно от скрипта дневного баланса.\nconst SECRET='__KEY__';\nfunction doPost(e){\n  const out=o=>ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);\n  const lock=LockService.getScriptLock();\n  try{\n    const b=JSON.parse(e.postData.contents);\n    if(b.secret!==SECRET)return out({ok:false});\n    const book=SpreadsheetApp.getActiveSpreadsheet();\n    if(book.getId()!==b.target)return out({ok:false});\n    if(DriveApp.getFileById(b.target).getSharingAccess()!==DriveApp.Access.PRIVATE)return out({ok:false});\n    if(b.check)return out({ok:true,v:4,name:book.getName()});\n    lock.waitLock(25000);\n    const rows=[],accepted=[],issues=[];\n    for(const group of b.groups){\n      const name=group.name,h=group.head,width=h.length;\n      if(!['CRM · Продажи','CRM · Оплаты','CRM · Долги','CRM · Закупки','CRM · Остатки'].includes(name))throw Error('Лист');\n      const tab=book.getSheetByName(name)||book.insertSheet(name);\n      if(!tab.getLastRow()){\n        tab.getRange(1,1,1,width).setValues([h]);\n        tab.setFrozenRows(1);\n        tab.getRange(1,1,1,width).setBackground('#143446').setFontColor('#ffffff').setFontWeight('bold');\n      }\n      const size=tab.getLastRow(),area=tab.getRange(1,1,size,width),data=area.getValues(),formulas=area.getFormulas();\n      if(JSON.stringify(data[0])!==JSON.stringify(h)||formulas[0].some(Boolean))throw Error('Заголовки');\n      const byId=new Map(),append=[];\n      for(let i=1;i<size;i++){\n        const r=data[i];\n        if(r[3] instanceof Date)r[3]=Utilities.formatDate(r[3],book.getSpreadsheetTimeZone(),'yyyy-MM-dd');\n        if(!r[0]&&!formulas[i].some(Boolean)){\n          if(!b.read||r[1]!=='В CRM')continue;\n          const prefix={'CRM · Продажи':'sale','CRM · Долги':'debt','CRM · Закупки':'purchase'}[name];\n          if(!prefix)continue;\n          r[0]=prefix+':'+Utilities.getUuid().replace(/-/g,'');\n          tab.getRange(i+1,1).setValue(r[0]);\n        }\n        if(!r.some(v=>v!==''))continue;\n        if(!r[0]||byId.has(r[0])||formulas[i].some(Boolean))throw Error('Ключ или формула');\n        byId.set(r[0],i);\n        if(b.read)rows.push([name,r]);\n      }\n      for(const change of group.changes||[]){\n        const row=change.row,key=row[0],i=byId.get(key);\n        const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);\n        const clean=row.map(v=>typeof v==='string'&&/^[=+@-]/.test(v.trim())?\"'\"+v:v);\n        if(i){\n          const range=tab.getRange(i+1,1,1,width),now=range.getValues()[0];\n          if(now[3] instanceof Date)now[3]=Utilities.formatDate(now[3],book.getSpreadsheetTimeZone(),'yyyy-MM-dd');\n          if(range.getFormulas()[0].some(Boolean)){issues.push(key);continue}\n          if(!same(now,row)){\n            if(!same(now,change.before)){issues.push(key);continue}\n            range.setValues([clean]);\n          }\n        }else if(change.before){issues.push(key);continue}\n        else append.push(clean);\n        accepted.push(key);\n      }\n      if(append.length){\n        const last=tab.getLastRow(),more=last+append.length-tab.getMaxRows();\n        if(more>0)tab.insertRowsAfter(tab.getMaxRows(),more);\n        tab.getRange(last+1,1,append.length,width).setValues(append);\n      }\n    }\n    SpreadsheetApp.flush();\n    return out({ok:true,v:4,rows,accepted,issues});\n  }catch(_){return out({ok:false})}\n  finally{if(lock.hasLock())lock.releaseLock()}\n}\n";
+db.exec(`CREATE TABLE IF NOT EXISTS hub_rows(k TEXT PRIMARY KEY,base TEXT);
+CREATE TABLE IF NOT EXISTS hub_review(k TEXT PRIMARY KEY,at INTEGER,local TEXT,remote TEXT,reason TEXT);
+CREATE TABLE IF NOT EXISTS hub_history(id INTEGER PRIMARY KEY,at INTEGER,k TEXT,actor INTEGER,local TEXT,remote TEXT,decision TEXT);`);
+for(const table of ['sales','purchases','debts','payments']){
+  if(!db.prepare('PRAGMA table_info('+table+')').all().some(x=>x.name==='hub_id'))db.exec('ALTER TABLE '+table+' ADD COLUMN hub_id TEXT');
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS hub_"+table+" ON "+table+"(hub_id)");
+}
+const hubGroups=['Продажи','Оплаты','Долги','Закупки','Остатки'].map(n=>({name:'CRM · '+n,head:['Ключ','Источник','Документ','Дата','Контрагент / товар','Валюта','Сумма / шт.','Оплачено','Детали','Состояние','Доплата','Способ оплаты']}));
+const hubCfg=()=>get('exchange_cfg',{on:false}),encoded=v=>JSON.stringify(v??null);
+function hubRows(){
+  const map=new Map(),add=(g,k,...args)=>{
+    if(map.has(k))throw new Bad('Повтор ключа. Проверьте справочник товаров');
+    map.set(k,{g,row:[k,...args,'',''].map(x=>x??'')});
+  };
+  const paid=new Map(),refs=new Map();
+  for(const p of db.prepare('SELECT kind,ref,SUM(amount) v FROM payments GROUP BY kind,ref').all())paid.set(p.kind+p.ref,r2(p.v));
+  for(const [tab,kind,g] of [['sales','sale',0],['purchases','purchase',3],['debts','debt',2]]){
+    const it=new Map();
+    if(kind!=='debt')for(const i of db.prepare('SELECT * FROM '+kind+'_items ORDER BY id').all()){
+      const id=i[kind+'_id'];if(!it.has(id))it.set(id,[]);it.get(id).push(i.name+' × '+i.qty+' × '+i.price);
+    }
+    for(const d of db.prepare('SELECT t.*,c.name customer FROM '+tab+' t LEFT JOIN cps c ON c.id=t.cp_id').all()){
+      const id=d.id,key=kind+':'+d.hub_id;
+      const detail=kind==='debt'?(d.dir==='we_owe'?'Мы должны':'Нам должны'):(it.get(id)||[]).join(' | ');
+      refs.set(kind+id,d);
+      add(g,key,'CRM',String(id),d.date,d.customer,d.cur,d.total??d.amount,paid.get(kind+id)||0,detail,d.status||d.city||'Активно');
+    }
+  }
+  for(const p of db.prepare('SELECT * FROM payments').all()){
+    const d=refs.get(p.kind+p.ref);
+    add(1,'pay:'+p.hub_id,'CRM',p.kind+' №'+p.ref,p.date,d?.customer,d?.cur,p.amount,'',p.method,'Учтено');
+  }
+  for(const d of db.prepare(`SELECT * FROM ms_docs WHERE applicable=1 AND NOT EXISTS
+    (SELECT 1 FROM sale_delivery f JOIN sales s ON s.export_uid=f.uid WHERE f.dest='ms' AND f.remote=ms_docs.id)`).all())
+    add(0,'ms:'+d.id,'МойСклад',d.name,d.moment.slice(0,10),d.agent,d.cur,d.sum,'',d.store,d.kind==='return'?'Возврат':'Проведено');
+  for(const d of db.prepare('SELECT * FROM ms_sup WHERE applicable=1').all())
+    add(3,'supply:'+d.id,'МойСклад',d.name,d.moment.slice(0,10),d.agent,d.cur,d.sum,'',d.store,'Приёмка');
+  const sent=new Set(db.prepare("SELECT remote FROM hub_out WHERE remote IS NOT NULL").all().map(x=>x.remote));
+  for(const d of db.prepare('SELECT * FROM ms_po WHERE applicable=1').all())if(!sent.has(d.id))add(3,'order:'+d.id,'МойСклад',d.name,d.moment.slice(0,10),d.agent,d.cur,d.sum,'','Заказ поставщику',d.state);
+  if(hubCfg().money)for(const p of get('hub_money',{}).out||[])if(!sent.has(p.id))add(1,'money:'+p.id,'МойСклад',p.name,p.day,p.agent,p.cur,p.amount,'',p.kind,'Справочно');
+  const ledger=get('settlement_ms',null);
+  for(const d of ledger?.rows||[])add(2,'balance:'+d.id,'МойСклад','Сальдо','',d.name,ledger.base,d.amount,'','Остаток по отчёту','Справочно');
+  for(const p of get('stock',[]))if(uuidOK(p.msId))add(4,'stock:'+p.msId,'МойСклад',p.c,'',p.n,'',p.q,'','Резерв '+p.res+' · В пути '+p.tr,'Остаток');
+  return map;
+}
+function initKeys(){
+  tx(()=>{for(const tab of ['sales','purchases','debts','payments'])db.exec('UPDATE '+tab+' SET hub_id=lower(hex(randomblob(16))) WHERE hub_id IS NULL')});
+}
+const hubBase=k=>JSON.parse(db.prepare('SELECT base FROM hub_rows WHERE k=?').get(k)?.base||'null');
+const remember=(k,row)=>db.prepare('INSERT OR REPLACE INTO hub_rows(k,base) VALUES(?,?)').run(k,encoded(row));
+function dispute(k,local,remote,why){
+  db.prepare('INSERT OR IGNORE INTO hub_review VALUES(?,?,?,?,?)').run(k,Date.now(),encoded(local),encoded(remote),why);
+}
+function history(k,actor,local,remote,what){
+  db.prepare('INSERT INTO hub_history(at,k,actor,local,remote,decision) VALUES(?,?,?,?,?,?)').run(Date.now(),k,actor,encoded(local),encoded(remote),what);
+}
+function pullEdit(k,a,b,actor){
+  const [kind,key]=k.split(':'),tab=({sale:'sales',purchase:'purchases',debt:'debts',pay:'payments'})[kind];
+  if(!tab||!a||!b||a.length!==12||b.length!==12)deliveryIssue('Источник или удаление требуют проверки');
+  const d=db.prepare('SELECT * FROM '+tab+' WHERE hub_id=?').get(key);
+  if(!d)deliveryIssue('Документ не найден');
+  const diff=b.flatMap((x,i)=>a[i]===x?[]:[i]);
+  const money=v=>Number.isFinite(v)&&v>0&&v<1e12&&r2(v)===v;
+  if(kind!=='pay'&&diff.every(i=>i===10||i===11)&&money(b[10])&&['Наличные','QR','Карта','Перевод','USDT'].includes(b[11])){
+    pay(actor,{kind,ref:d.id,date:today(),amount:b[10],method:b[11],expectedLeft:r2(a[6]-a[7])},f=>f());
+  }else if(kind==='debt'&&diff.join()==='6'&&money(b[6])){
+    checkSettledEdit(kind,d.id,b[6],d.cur,d.cp_id);
+    db.prepare('UPDATE debts SET amount=? WHERE id=?').run(b[6],d.id);
+  }else if(kind==='purchase'&&diff.join()==='9'&&STAT.includes(b[9])){
+    db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b[9],d.id);
+  }else if(kind==='pay'&&diff.join()==='8'&&['Наличные','QR','Карта','Перевод','USDT'].includes(b[8])){
+    db.prepare('UPDATE payments SET method=? WHERE id=?').run(b[8],d.id);
+    if(d.kind==='sale')enqueueSale(d.ref,'pay');
+  }else if((kind==='sale'||kind==='purchase')&&diff.join()==='8'&&typeof b[8]==='string'){
+    const parts=b[8].split(' | '),old=a[8].split(' | ');
+    if(parts.length!==old.length||parts.length>80)deliveryIssue('Проверьте состав');
+    const lines=parts.map((line,i)=>{
+      const [name,q,p,...rest]=line.split(' × '),qty=Number(q),price=Number(p);
+      if(rest.length||!q||!p||old[i].split(' × ')[0]!==name||!Number.isFinite(qty)||qty<=0||qty>1e6||!money(price))deliveryIssue('Проверьте товар, количество и цену');
+      return {name,qty,price};
+    });
+    const total=r2(lines.reduce((n,i)=>n+i.qty*i.price,0));
+    checkSettledEdit(kind,d.id,total,d.cur,d.cp_id);
+    const ids=db.prepare('SELECT id FROM '+kind+'_items WHERE '+kind+'_id=? ORDER BY id').all(d.id);
+    if(ids.length!==lines.length)deliveryIssue('Нужна сверка состава');
+    lines.forEach((v,i)=>db.prepare('UPDATE '+kind+'_items SET price=?,qty=? WHERE id=?').run(v.price,v.qty,ids[i].id));
+    db.prepare('UPDATE '+tab+' SET total=? WHERE id=?').run(total,d.id);
+    if(kind==='sale')enqueueSale(d.id,'edit');
+  }else deliveryIssue('Поле расчётное или правка требует проверки');
+}
+const exchangeSecret=()=>{let s=get('hub_secret','');if(!s){s=crypto.randomBytes(24).toString('hex');put('hub_secret',s)}return s};
+async function hubCall(c,body){
+  const r=await fetch(c.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({...body,target:c.target,secret:exchangeSecret()}),signal:AbortSignal.timeout(60000)});
+  const reply=await r.json();if(!r.ok||!reply?.ok||reply.v!==4)throw new Bad('Проверьте подключение, ключи и заголовки листов v4');
+  return reply;
+}
+let exchanging=false;
+async function exchangeTick(){
+  const c=hubCfg();
+  if(!c.on||exchanging)return;
+  exchanging=true;
+  try{
+    const actor=db.prepare("SELECT id,role FROM users WHERE id=? AND role='owner' AND active=1").get(c.actor);
+    if(!actor)throw new Bad('Требуется владелец');
+    const {rows}=await hubCall(c,{read:true,groups:hubGroups});
+    if(encoded(c)!==encoded(hubCfg()))return;
+    const inbound=new Map();
+    for(const [name,r] of rows){
+      const g=hubGroups.findIndex(x=>x.name===name);
+      if(g<0||!Array.isArray(r)||r.length!==12||typeof r[0]!=='string'||r[0].length>120||inbound.has(r[0]))throw new Bad('Неверный или повторный ключ');
+      inbound.set(r[0],{g,row:r});
+    }
+    initKeys();
+    readDraftChanges(actor,inbound);
+    let here=hubRows(),changed=0;
+    const pending=new Set(db.prepare('SELECT k FROM hub_review').all().map(r=>r.k));
+    for(const [k,{g,row:b}] of inbound){
+      if(pending.has(k))continue;
+      const a=here.get(k),base=hubBase(k);
+      if(!a){
+        if(!base&&b[1]==='В CRM'&&c.edit){
+          try{tx(()=>createFromSheet(actor,g,b));changed++}
+          catch(e){dispute(k,null,b,e instanceof Bad?e.message:'Нужна проверка')}
+          continue;
+        }
+        if(base&&b[9]==='Удалено в CRM'&&encoded(base)===encoded(b))continue;
+        if(!base||encoded(base)!==encoded(b))dispute(k,null,b,'Неизвестная строка или удаление');
+        continue;
+      }
+      if(g!==a.g){dispute(k,a.row,b,'Другой лист');continue}
+      if(encoded(a.row)===encoded(b)){
+        if(encoded(base)!==encoded(b))remember(k,b);
+        continue;
+      }
+      if(encoded(b)===encoded(base))continue;
+      if(!base||encoded(a.row)!==encoded(base)||!c.edit){
+        dispute(k,a.row,b,'Разные версии. Сравните записи');continue;
+      }
+      try{
+        tx(()=>{pullEdit(k,a.row,b,actor);remember(k,b);history(k,actor.id,a.row,b,'Google → CRM')});
+        changed++;
+      }catch(e){dispute(k,a.row,b,e instanceof Bad?e.message:'Нужна проверка')}
+    }
+    if(changed){initKeys();here=hubRows()}
+    const groups=hubGroups.map(x=>({...x,changes:[]})),writes=new Map();
+    for(const [k,v] of new Map([...here,...[...inbound].filter(([k])=>!here.has(k))])){
+      if(db.prepare('SELECT 1 FROM hub_review WHERE k=?').get(k))continue;
+      const base=hubBase(k),b=inbound.get(k)?.row;
+      if(!here.has(k)&&k.startsWith('money:')&&!c.money)continue;
+      const row=v.row.slice();
+      if(!here.has(k))row[9]='Удалено в CRM';
+      if(encoded(row)===encoded(b))continue;
+      if(encoded(base)!==encoded(b)){dispute(k,row,b,'Строка удалена или изменена');continue}
+      groups[v.g].changes.push({row,before:base});writes.set(k,row);
+      if(writes.size>=500)break;
+    }
+    if(writes.size){
+      const ack=await hubCall(c,{groups:groups.filter(g=>g.changes.length)});
+      if(encoded(c)!==encoded(hubCfg()))return;
+      tx(()=>{for(const k of ack.accepted)if(writes.has(k))remember(k,writes.get(k))});
+      if(ack.issues?.length||ack.accepted.length!==writes.size)throw new Bad('Во время обмена изменились строки. Повторная проверка через минуту');
+    }
+    put('hub_status',{at:Date.now(),sent:writes.size,changed});
+  }catch(e){put('hub_status',{at:Date.now(),error:e instanceof Bad?e.message:'Обмен не завершён. Проверьте веб-приложение Google'})}
+  finally{exchanging=false}
+}
+async function exchange(me,b){
+  if(me.role!=='owner')throw new Bad('Только владелец',403);
+  let c=hubCfg();
+  if(b.action==='stop'){c={...c,on:false};put('exchange_cfg',c)}
+  if(b.action==='connect'){
+    if(exchanging)throw new Bad('Дождитесь завершения обмена');
+    const url=String(b.url||'').trim(),target=sheetId(b.target);
+    if(!target||!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url))throw new Bad('Проверьте обе ссылки');
+    if(c.target&&target!==c.target)throw new Bad('Нельзя менять таблицу с привязанными строками');
+    if(b.drafts&&!saleConfig().ms)throw new Bad('Включите МойСклад в обмене продажами');
+    if(b.drafts&&b.expense&&!get('hub_expenses',[]).some(x=>x.id===b.expense))throw new Bad('Выберите статью из справочника');
+    const next={on:true,drafts:!!b.drafts,expense:b.expense||'',since:c.drafts&&c.since||Date.now(),money:b.money===true,from:c.from||today(),edit:b.edit===true,url,target,actor:me.id};
+    const r=await hubCall(next,{check:true}).catch(()=>null);
+    if(!r||encoded(c)!==encoded(hubCfg()))throw new Bad('Проверьте скрипт и ссылку на таблицу');
+    c={...next,name:r.name};put('exchange_cfg',c);
+  }
+  if(b.action==='expenses'){
+    if(!TOKEN)throw new Bad('Подключите МойСклад');
+    const rows=await all('/entity/expenseitem');
+    put('hub_expenses',rows.filter(x=>uuidOK(x.id)&&!x.archived).map(x=>({id:x.id,name:x.name})));
+  }
+  if(b.action==='retryDraft'&&!sendingDrafts)db.prepare("UPDATE hub_out SET error='',pending=0 WHERE k=? AND error!=''").run(b.k);
+  if(b.action==='run'){await exchangeTick();await sendDrafts()}
+  if(b.action==='resolve'){
+    if(exchanging)throw new Bad('Дождитесь завершения обмена');
+    const x=db.prepare('SELECT * FROM hub_review WHERE k=? AND at=?').get(b.k,b.at);
+    if(!x)throw new Bad('Обновите список');
+    const a=JSON.parse(x.local),remote=JSON.parse(x.remote);
+    if(b.choice==='sheet'){
+      if(!c.on||!c.edit)throw new Bad('Включите приём изменений из таблицы');
+      const result=await hubCall(c,{read:true,groups:hubGroups});
+      const current=result.rows.filter(([name,r])=>r[0]===x.k);
+      if(current.length!==1||encoded(current[0][1])!==x.remote||encoded(c)!==encoded(hubCfg())||exchanging||!db.prepare('SELECT 1 FROM hub_review WHERE k=? AND at=?').get(x.k,x.at))throw new Bad('Данные изменились. Повторите сверку');
+    }
+    initKeys();
+    if(b.choice==='check'||!a||encoded(hubRows().get(x.k)?.row)!==x.local){
+      db.prepare('DELETE FROM hub_review WHERE k=?').run(x.k);
+      history(x.k,me.id,a,remote,'Повторная сверка');return exchange(me,{});
+    }
+    tx(()=>{
+      if(b.choice==='sheet')pullEdit(x.k,a,remote,me);
+      else if(b.choice!=='crm')throw new Bad('Выберите версию');
+      remember(x.k,remote);history(x.k,me.id,a,remote,b.choice);
+      db.prepare('DELETE FROM hub_review WHERE k=?').run(x.k);
+    });
+  }
+  return {c,expenses:get('hub_expenses',[]),draftErrors:db.prepare("SELECT k,error FROM hub_out WHERE error!='' LIMIT 50").all(),
+    draftCount:db.prepare("SELECT COUNT(*) n FROM hub_out WHERE remote IS NOT NULL").get().n,moneyError:c.money&&get('money_error',false),status:get('hub_status',{}),dates:get('date_conflicts',{}).days||[],busy:exchanging,
+    script:syncScript.replace('__KEY__',exchangeSecret()),headers:hubGroups[0].head,
+    review:db.prepare('SELECT * FROM hub_review ORDER BY at LIMIT 50').all(),count:db.prepare('SELECT COUNT(*) n FROM hub_review').get().n};
+}
+// Pull external payments separately from local cash and payment totals.
+async function hubReadMoney(){
+  const c=hubCfg();if(!c.on||!c.money)return;
+  const out=[];
+  for(const kind of ['paymentin','paymentout','cashin','cashout']){
+    const filter=encodeURIComponent('moment>='+c.from+' 00:00:00');
+    await pages('/entity/'+kind+'?filter='+filter+'&expand=agent',100,rs=>{
+      for(const r of rs){
+        if(!r.applicable||!uuidOK(r.id)||!Number.isSafeInteger(r.sum))continue;
+        out.push({id:r.id,kind,name:r.name,day:r.moment.slice(0,10),agent:r.agent?.name,cur:docUsd(r).iso,amount:r.sum/100});
+      }
+    });
+  }
+  if(encoded(c)===encoded(hubCfg()))put('hub_money',{at:Date.now(),out});
+}
+// Record a draft seen during normal MoySklad polling. Do not overwrite local sales during a fetch.
+function observeDraft(r){
+  if(!uuidOK(r.syncId)||!hubCfg().on)return;
+  const job=db.prepare("SELECT * FROM sale_delivery WHERE dest='ms' AND uid=? AND remote=?").get(r.syncId,r.id);
+  if(!job||job.stamp===r.updated||!r.updated||r.updated<job.stamp)return;
+  const lines=r.positions?.rows||[];
+  const remote={id:r.id,stamp:r.updated,date:r.moment?.slice(0,10),cur:docUsd(r).iso,total:r.sum/100,org:idOf(r.organization),agent:idOf(r.agent),store:idOf(r.store),draft:r.applicable===false,items:lines.map(i=>({name:i.assortment?.name,msId:idOf(i.assortment),qty:i.quantity,price:i.price/100,discount:i.discount||0})),count:r.positions?.meta?.size};
+  put('draft_'+job.uid,remote);
+}
+function readDraftChanges(actor,inbound){
+  if(!saleConfig().ms)return;
+  for(const j of db.prepare("SELECT f.*,s.hub_id FROM sale_delivery f JOIN sales s ON s.export_uid=f.uid JOIN snap p ON p.k='draft_'||f.uid WHERE f.dest='ms'").all()){
+    const d=get('draft_'+j.uid,null);if(!d||d.stamp<=j.stamp||!j.hub_id)continue;
+    const local=JSON.parse(j.payload),c=saleConfig(),k='sale:'+j.hub_id;
+    const key='draft:'+j.uid,old=db.prepare('SELECT 1 FROM hub_review WHERE k IN (?,?)').get(k,key);
+    if(old)continue;
+    const cp=local.cp?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(local.cp)?.ms_id:c.walkIn;
+    const stock=get('stock',[]);
+    const aligned=d.org===c.org&&d.agent===cp&&d.store===c.stores[local.city]&&d.cur===local.cur&&d.date===local.date&&d.count===d.items.length&&d.items.length===local.items.length&&d.items.every((x,i)=>{
+      const p=stock.filter(y=>ledgerNorm(y.n)===ledgerNorm(local.items[i].name));
+      return p.length===1&&p[0].msId===x.msId&&x.discount===0&&x.qty>0&&x.qty<=1e6&&Number.isFinite(x.price)&&x.price>=0&&x.price<1e12&&r2(x.price)===x.price;
+    })&&r2(d.items.reduce((v,x)=>v+x.qty*x.price,0))===d.total;
+    const same=aligned&&d.items.every((x,i)=>x.qty===local.items[i].qty&&x.price===local.items[i].price);
+    const clash=encoded(inbound.get(k)?.row)!==encoded(hubBase(k));
+    try{
+      if((j.state!=='sent'&&!same)||!aligned||(!same&&(!d.draft||clash)))deliveryIssue('Сверьте отгрузку и продажу');
+      tx(()=>{
+        if(!same){
+          checkSettledEdit('sale',j.sid,d.total,local.cur,local.cp);
+          const ids=db.prepare('SELECT id FROM sale_items WHERE sale_id=? ORDER BY id').all(j.sid);
+          if(ids.length!==d.count)deliveryIssue('Проверьте состав');
+          d.items.forEach((v,i)=>db.prepare('UPDATE sale_items SET price=?,qty=? WHERE id=?').run(v.price,v.qty,ids[i].id));
+          db.prepare('UPDATE sales SET total=? WHERE id=?').run(d.total,j.sid);
+          enqueueSale(j.sid,'edit');history(key,actor.id,local,d,'МойСклад → CRM');
+        }
+        db.prepare("UPDATE sale_delivery SET stamp=?,state='sent',error='' WHERE uid=? AND dest='ms'").run(d.stamp,j.uid);
+        db.prepare('DELETE FROM snap WHERE k=?').run('draft_'+j.uid);
+      });
+    }catch{
+      dispute(key,local,d,'Конфликт МойСклада. Сверьте отгрузку вручную');
+      db.prepare("UPDATE sale_delivery SET state='review',error='Проверьте версии отгрузки' WHERE dest='ms' AND uid=?").run(j.uid);
+      if(clash)dispute(k,hubRows().get(k)?.row,inbound.get(k)?.row,'Правки в нескольких источниках');
+    }
+  }
+}
+// Optional new drafts only. Never post, cancel or pay an external document.
+db.exec(`CREATE TABLE IF NOT EXISTS hub_out(k TEXT PRIMARY KEY,kind TEXT,uid TEXT UNIQUE,remote TEXT,stamp TEXT,body TEXT,pending INTEGER DEFAULT 0,error TEXT DEFAULT '',t INTEGER)`);
+function draftData(k,c){
+  const [type,key]=k.split(':'),routing=saleConfig();
+  if(!routing.ms||!uuidOK(routing.org))deliveryIssue('Выберите организацию в обмене продажами');
+  const payRow=type==='pay'?db.prepare('SELECT * FROM payments WHERE hub_id=?').get(key):null;
+  const tab=payRow?({sale:'sales',purchase:'purchases',debt:'debts'})[payRow.kind]:'purchases';
+  const d=payRow&&tab?db.prepare('SELECT * FROM '+tab+' WHERE id=?').get(payRow.ref):type==='purchase'?db.prepare('SELECT * FROM purchases WHERE hub_id=?').get(key):null;
+  if(!d||d.created<c.since&&!payRow)deliveryIssue('Документ отсутствует или изменился');
+  const agent=d.cp_id?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(d.cp_id)?.ms_id:tab==='sales'?routing.walkIn:null;
+  const cur=Object.keys(FX.ids).filter(id=>FX.ids[id]===d.cur);
+  if(cur.length!==1||!uuidOK(agent))deliveryIssue('Проверьте валюту и привязку контрагента');
+  const doc=payRow||d;
+  const body={organization:msRef('organization',routing.org),agent:msRef('counterparty',agent),rate:{currency:msRef('currency',cur[0])},
+    applicable:false,moment:doc.date+' '+new Date(doc.created+10800000).toISOString().slice(11,19)};
+  let kind='purchaseorder';
+  if(payRow){
+    const out=tab==='purchases'||d.dir==='we_owe';
+    if(!['Наличные','QR','Карта','Перевод'].includes(doc.method))deliveryIssue('Не определён способ платежа');
+    kind=(doc.method==='Наличные'?'cash':'payment')+(out?'out':'in');
+    body.sum=ledgerCents(doc.amount);
+    if(out){
+      if(!uuidOK(c.expense))deliveryIssue('Выберите статью расходов');
+      body.expenseItem=msRef('expenseitem',c.expense);
+    }
+  }else{
+    const stock=get('stock',[]);
+    body.positions=db.prepare('SELECT * FROM purchase_items WHERE purchase_id=? ORDER BY id').all(d.id).map(i=>{
+      const match=stock.filter(p=>ledgerNorm(p.n)===ledgerNorm(i.name));
+      if(match.length!==1||!['product','variant'].includes(match[0].msType)||r2(i.price)!==i.price)deliveryIssue('Проверьте товары закупки');
+      return {assortment:msRef(match[0].msType,match[0].msId),price:ledgerCents(i.price),quantity:i.qty};
+    });
+    if(!body.positions.length)deliveryIssue('Пустой заказ');
+  }
+  return {kind,body,total:ledgerCents(doc.amount??doc.total)};
+}
+let sendingDrafts=false;
+async function sendDrafts(){
+  const c=hubCfg();if(sendingDrafts||!c.on||!c.drafts||!saleConfig().ms)return;
+  sendingDrafts=true;
+  try{
+    initKeys();
+    const q=db.prepare("INSERT OR IGNORE INTO hub_out(k,uid,t) VALUES(?,?,0)");
+    for(const [kind,tab] of [['pay','payments'],['purchase','purchases']])
+      for(const d of db.prepare('SELECT hub_id FROM '+tab+' WHERE created>=?').all(c.since))q.run(kind+':'+d.hub_id,crypto.randomUUID());
+    let n=0;
+    for(const item of db.prepare('SELECT * FROM hub_out ORDER BY t').all()){
+      if(n>=8||encoded(c)!==encoded(hubCfg())||!saleConfig().ms)break;
+      if(item.error||db.prepare('SELECT 1 FROM hub_review WHERE k=?').get(item.k))continue;
+      try{
+        const {kind,body,total}=draftData(item.k,c),serialized=encoded(body);
+        if(item.kind&&item.kind!==kind)deliveryIssue('Изменился тип документа. Сверьте вручную');
+        if(item.remote&&item.body===serialized)continue;
+        n++;
+        const path='/entity/'+kind,code='smcrm-'+item.uid;
+        const marker='SM CRM '+item.k+' '+crypto.createHash('sha256').update(serialized).digest('hex').slice(0,20);
+        const found=await saleMS(path+'?filter='+encodeURIComponent('syncId='+item.uid)+'&limit=2');
+        if(!Array.isArray(found.rows)||found.rows.length>1||found.rows.length!==found.meta?.size)deliveryIssue('Проверьте поиск документа');
+        let r=found.rows[0];
+        if(item.remote&&item.remote!==r?.id||r&&(r.syncId!==item.uid||r.externalCode!==code||!uuidOK(r.id)||r.applicable!==false))deliveryIssue('Проведён или изменён вручную');
+        if(!r&&item.pending)deliveryIssue('Создание не подтверждено. Проверьте МойСклад перед повтором');
+        if(!r||r.description!==marker){
+          if(r&&(!item.stamp||item.stamp!==r.updated))deliveryIssue('Изменено в МойСкладе. Сверьте документ');
+          if(encoded(c)!==encoded(hubCfg())||encoded(draftData(item.k,c).body)!==serialized)continue;
+          db.prepare('UPDATE hub_out SET pending=1,kind=?,t=? WHERE k=?').run(kind,Date.now(),item.k);
+          r=await saleMS(path+(r?'/'+r.id:''),r?'PUT':'POST',{...body,description:marker,...(r?{}:{syncId:item.uid,externalCode:code})});
+        }
+        if(!uuidOK(r.id)||r.syncId!==item.uid||r.description!==marker||r.sum!==total||r.applicable!==false||!r.updated)deliveryIssue('Проверьте сумму и статус в МойСкладе');
+        db.prepare("UPDATE hub_out SET pending=0,remote=?,stamp=?,kind=?,body=?,t=?,error='' WHERE k=?").run(r.id,r.updated,kind,serialized,Date.now(),item.k);
+      }catch(e){
+        db.prepare("UPDATE hub_out SET error=?,t=? WHERE k=?").run(e instanceof Bad?e.message:'Нет подтверждения МойСклада. Проверьте документ',Date.now(),item.k);
+      }
+    }
+  }finally{sendingDrafts=false}
+}
+function createFromSheet(actor,g,row){
+  const [k,source,no,date,name,cur,total,paid,detail,state,extra,method]=row;
+  const type=({0:'sale',2:'debt',3:'purchase'})[g];
+  if(!type||!new RegExp('^'+type+':[0-9a-f]{32}$').test(k)||source!=='В CRM'||no!==''||extra!==''||method!==''||!['',0].includes(paid))deliveryIssue('Проверьте шаблон новой строки');
+  if(!DATE.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date||!CUR.includes(cur)||!(total>0&&total<1e12&&r2(total)===total))deliveryIssue('Проверьте дату, валюту и сумму');
+  const cp=db.prepare('SELECT id,name FROM cps').all().filter(x=>ledgerNorm(x.name)===ledgerNorm(name));
+  if(name&&cp.length!==1||!name&&g!==0)deliveryIssue('Контрагент не определён однозначно');
+  const body={date,cp_id:cp[0]?.id||null,cur,paid:0};
+  if(type==='debt'){
+    if(!['Мы должны','Нам должны'].includes(detail))deliveryIssue('Укажите направление долга');
+    body.amount=total;body.dir=detail==='Мы должны'?'we_owe':'owe_us';
+  }else{
+    if(typeof detail!=='string')deliveryIssue('Проверьте состав');
+    body.items=detail.split(' | ').map(s=>{
+      const [name,q,p,...rest]=s.split(' × '),qty=Number(q),price=Number(p);
+      if(!name||name.trim()!==name||name.length>200||rest.length||!(qty>0&&qty<1e6&&price>0&&price<1e12&&r2(price)===price))deliveryIssue('Проверьте строки товаров');
+      return {name,qty,price};
+    });
+    if(body.items.length>80||r2(body.items.reduce((a,i)=>a+i.qty*i.price,0))!==total)deliveryIssue('Сумма не совпадает с товарами');
+    if(g===0){if(!routeCities.includes(state))deliveryIssue('Укажите город');body.city=state}
+    else{if(!STAT.includes(state))deliveryIssue('Проверьте статус закупки');body.status=state}
+  }
+  const tab=type+'s';
+  if(db.prepare('SELECT 1 FROM '+tab+' WHERE date=? AND cp_id IS ? AND cur=? AND '+(g===2?'amount':'total')+'=?').get(date,body.cp_id,cur,total))deliveryIssue('Возможный дубль документа');
+  if(g!==2&&db.prepare('SELECT 1 FROM '+(g===0?'ms_docs':'ms_sup')+' WHERE substr(moment,1,10)=? AND cur=? AND sum=? AND applicable=1').get(date,cur,total))deliveryIssue('Похожий документ есть в МойСкладе');
+  const {id}=({sale:saveSale,purchase:savePurchase,debt:saveDebt})[type](actor,body,f=>f());
+  db.prepare('UPDATE '+tab+' SET hub_id=? WHERE id=?').run(k.split(':')[1],id);
+  remember(k,row);history(k,actor.id,null,row,'Создано из Google');
+}
+
 const gpCfg=()=>{let c=get('gs_push_cfg',null);if(!c||!c.key){c={url:'',on:false,...(c||{}),key:crypto.randomBytes(18).toString('hex')};put('gs_push_cfg',c)}return c};
 const GS_SCRIPT=key=>`// SM CRM → продажи и ежедневный баланс (v3)
 const KEY='${key}';
@@ -399,7 +800,9 @@ function doPost(e){
       var name=b.day.split('-').reverse().join('.'),nm=function(x){return String(x.getName()).trim()};
       var re=/^\\d\\d\\.\\d\\d\\.\\d{4}$/,iso=function(n){return n.split('.').reverse().join('-')};
       var ds=ss.getSheets().filter(function(x){return re.test(nm(x))});
-      var sh=ds.filter(function(x){return nm(x)==name})[0]||null;
+      var matchesDay=ds.filter(function(x){return nm(x)==name});
+      if(matchesDay.length>1)throw Error('Несколько листов за '+name+'. Запись остановлена');
+      var sh=matchesDay[0]||null;
       if(!sh){
         var desc=ds.length>1&&iso(nm(ds[0]))>iso(nm(ds[ds.length-1]));
         var srt=ds.slice().sort(function(a,c){return iso(nm(a))<iso(nm(c))?-1:1});
@@ -584,7 +987,8 @@ async function deliverySettings(me,b){
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
   return {day,profit:d.profit,adj:d.adj||0,note:d.note||'',items:db.prepare('SELECT sec,name,local,usd FROM gs_items WHERE day=? ORDER BY id').all(day).map(x=>({...x})),exp:db.prepare('SELECT name,local,usd FROM gs_exp WHERE day=? ORDER BY id').all(day).map(x=>({...x}))}}
 const gpBusy=new Set();
-async function gpPush(day,manual){const c=gpCfg();if((!manual&&!c.on)||!c.url||gpBusy.has(day))return;const p=gpPayload(day);if(!p)return;gpBusy.add(day);
+async function gpPush(day,manual){const c=gpCfg();if((!manual&&!c.on)||!c.url||gpBusy.has(day))return;if(get('date_conflicts',{}).days?.includes(day))throw new Bad('Сначала сверьте одноимённые листы за '+day);
+  const p=gpPayload(day);if(!p)return;gpBusy.add(day);
   try{await gpCall(p);db.prepare('INSERT OR REPLACE INTO gs_push(day,t,ok,err,tries) VALUES(?,?,1,\'\',0)').run(day,Date.now())}
   catch(e){db.prepare('INSERT INTO gs_push(day,t,ok,err,tries) VALUES(?,?,0,?,?) ON CONFLICT(day) DO UPDATE SET t=excluded.t,ok=0,err=excluded.err,tries=excluded.tries').run(day,Date.now(),String(e.message||e).slice(0,200),manual?99:1);if(manual)throw e}
   finally{gpBusy.delete(day)}}
@@ -656,7 +1060,7 @@ function saveDay(u,b){
     items.forEach(x=>db.prepare('INSERT INTO gs_items(day,sec,name,local,usd) VALUES(?,?,?,?,?)').run(day,x.sec,x.name,x.local,x.usd));
     exp.forEach(x=>db.prepare('INSERT INTO gs_exp(day,name,local,usd) VALUES(?,?,?,?)').run(day,x.name,x.local,x.usd))});
   const iss=dayIssues(db.prepare('SELECT day FROM gs_days ORDER BY day').all().map(x=>x.day))[day]||[];
-  setImmediate(()=>gpPush(day));
+  setImmediate(()=>gpPush(day).catch(()=>{}));
   return {ok:1,total,issues:iss,gs:!!gpCfg().on};
 }
 function delDay(u,b){if(u.role!='owner')throw new Bad('Нет прав',403);const day=b.day;if(!DATE.test(day))throw new Bad('Дата?');
@@ -1608,7 +2012,7 @@ function items(arr,what){
   return it;
 }
 const cpCheck=id=>{if(!id)return null;const c=db.prepare('SELECT id FROM cps WHERE id=?').get(+id);if(!c)throw new Bad('Контрагент не найден');return +id};
-function saveSale(u,b){
+function saveSale(u,b,wrap=tx){
   const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
   const token=!id&&/^[a-f0-9]{32}$/.test(b.requestId||'')?b.requestId:null;
   const hash=token?crypto.createHash('sha256').update(JSON.stringify(b)).digest('hex'):'';
@@ -1624,7 +2028,7 @@ function saveSale(u,b){
   const it=items(b.items),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
   if(id)checkSettledEdit('sale',id,total,cur,cp);
   const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
-  return tx(()=>{
+  return wrap(()=>{
     let sid=id;
     if(id){
       if(!db.prepare('SELECT id FROM sales WHERE id=?').get(id))throw new Bad('Продажа не найдена',404);
@@ -1650,7 +2054,7 @@ function saveSale(u,b){
   });
 }
 const STAT=['Заказан','В пути','Таможня','Получен'];
-function savePurchase(u,b){
+function savePurchase(u,b,wrap=tx){
   if(!isAdm(u))throw new Bad('Нет прав',403);
   const id=+b.id||0,date=DATE.test(b.date)?b.date:today(),cur=CUR.includes(b.cur)?b.cur:'USD',rate=cur=='USD'?1:(+b.rate>0?+b.rate:needRate(cur));
   const it=items(b.items),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
@@ -1659,7 +2063,7 @@ function savePurchase(u,b){
   let fid=str(b.file_id,40),fname=str(b.file_name,160);
   if(fid&&(!/^[a-f0-9]{32}$/.test(fid)||!existsSync(DIR+'/files/'+fid)))throw new Bad('Файл инвойса не найден, загрузите его заново');
   if(!fid)fname='';
-  return tx(()=>{
+  return wrap(()=>{
     let pid=id;
     if(id){
       const old=db.prepare('SELECT file_id FROM purchases WHERE id=?').get(id);if(!old)throw new Bad('Закупка не найдена',404);
@@ -1720,14 +2124,14 @@ function docLeft(kind,ref){
   const paid=db.prepare('SELECT COALESCE(SUM(amount),0) s FROM payments WHERE kind=? AND ref=?').get(kind,ref).s;
   return {doc:d,left:r2(d[t[1]]-paid)};
 }
-function pay(u,b){
+function pay(u,b,wrap=tx){
   const kind=String(b.kind),ref=+b.ref,{doc,left}=docLeft(kind,ref);
   if(kind=='sale'){if(!isAdm(u)&&doc.user_id!=u.id)throw new Bad('Нет прав',403)}else if(!isAdm(u))throw new Bad('Нет прав',403);
   const amount=num(b.amount);if(!(amount>0))throw new Bad('Укажите сумму');
   if(ledgerCents(amount)<=0||r2(amount)!==amount)throw new Bad('Введите сумму с точностью до сотых');
   if(b.expectedLeft!=null&&ledgerCents(num(b.expectedLeft))!==ledgerCents(left))throw new Bad('Остаток изменился. Обновите сводку и проверьте оплаты.',409);
   if(ledgerCents(amount)>ledgerCents(left))throw new Bad('Сумма больше остатка долга ('+left+')');
-  return tx(()=>{db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(kind,ref,DATE.test(b.date)?b.date:today(),r2(amount),str(b.method,30),str(b.note,200),u.id,Date.now());
+  return wrap(()=>{db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run(kind,ref,DATE.test(b.date)?b.date:today(),r2(amount),str(b.method,30),str(b.note,200),u.id,Date.now());
   if(kind==='sale')enqueueSale(ref,'pay');return {ok:1}});
 }
 function del(u,b){
@@ -1886,6 +2290,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/analytics'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,await analytics(url.searchParams))}
     if(p=='/api/ms-docs'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,docsList(url.searchParams))}
     if(p=='/api/ms-export'){if(!isAdm(me))throw new Bad('Нет прав',403);s.writeHead(200,{'content-type':'text/csv;charset=utf-8','content-disposition':'attachment; filename="moysklad-sales.csv"','cache-control':'no-store',...SEC});return s.end(exportCsv(url.searchParams))}
+    if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
     if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
@@ -1964,7 +2369,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
-dispatchSales();setInterval(dispatchSales,3000);
+dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
 sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
 SM_EOF
 cat > package.json <<'SM_EOF'
@@ -2526,7 +2931,49 @@ function line(days,bad){bad=bad||{};const n=days.length;if(n<2)return '<div clas
 const v=days.map(x=>x.t),mn=Math.min(...v),mx=Math.max(...v),pad=(mx-mn)*.15||1,lo=mn-pad,hi=mx+pad,W=600,H=180,X=i=>10+i*(W-20)/(n-1),Y=t=>H-10-(t-lo)/(hi-lo)*(H-20);
 return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="Баланс по дням"><polyline class="ln" pathLength="1" points="${days.map((x,i)=>X(i).toFixed(1)+','+Y(x.t).toFixed(1)).join(' ')}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>${days.map((x,i)=>`<circle cx="${X(i).toFixed(1)}" cy="${Y(x.t).toFixed(1)}" r="${bad[x.d]?(n>40?3.5:6):(n>40?2:4)}" fill="${bad[x.d]?(bad[x.d][0]?'#e5484d':'#e0a84a'):'currentColor'}"><title>${dmy(x.d)}: ${fu(x.t)}</title></circle>`).join('')}</svg><div class="r" style="border:0;padding:4px 0 0"><span class="k">${dmy(days[0].d)} · ${fu(days[0].t)}</span><span class="k">${dmy(days[n-1].d)} · ${fu(days[n-1].t)}</span></div>`}
 let GP=null,gpLoading=false;
-function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button>':''}
+function exchangePanel(data){
+ const {c,status:s,dates}=data,path='/api/exchange';
+ const version=(a)=>Array.isArray(a)?a.map((v,i)=>v!==''&&i?esc(data.headers[i])+' · '+esc(String(v)):'').filter(Boolean).join('<br>'):a?esc(JSON.stringify(a,null,2)):'Строка отсутствует';
+ const review=data.review.map((x,i)=>{
+   const a=JSON.parse(x.local),b=JSON.parse(x.remote);
+   return `<details class="card"><summary>${esc(x.reason)} · ${esc(x.k.slice(0,16))}</summary><div style="overflow-wrap:anywhere"><b>В программе</b><p>${version(a)}</p><b>Внешняя версия</b><p>${version(b)}</p></div><div class="bar">
+   ${Array.isArray(a)?`<button type="button" class="btn o sm" data-choice="crm" data-num="${i}">Оставить данные программы</button><button type="button" class="btn sm o" data-choice="check" data-num="${i}">Сверить заново</button>${b?`<button type="button" class="btn o sm" data-choice="sheet" data-num="${i}">Принять правку таблицы</button>`:''}`:'<button type="button" class="btn o sm" data-choice="check" data-num="'+i+'">Проверить после исправления</button>'}</div></details>`;
+ }).join('');
+ dlg('Синхронизация',`<div class="card"><b>${c.on?'Включена · '+esc(c.name):'Выключена'}</b>
+ <p>${s.at?esc(new Date(s.at).toLocaleString('ru-RU'))+' · '+(s.error?esc(s.error):'Отправлено '+s.sent+' · принято '+s.changed):'Обмена пока не было'}</p>
+ ${dates.length?'<p class="w">Два листа за одну дату. Перенос этих дней приостановлен · '+esc(dates.join(', '))+'</p>':''}
+ ${data.moneyError?'<p class="w">Не обновлены платежи МойСклада. Проверьте права.</p>':''}
+ <div class="bar">${c.on?'<button type="button" class="btn sm" id="hubRun">Синхронизировать</button><button type="button" class="btn sm o" id="hubStop">Приостановить</button>':''}<button type="button" class="btn sm o" id="hubRefresh">Обновить</button></div></div>
+ <h4>На сверке · ${data.count}</h4>${review}
+ <p>Связано черновиков оплат и закупок · ${data.draftCount}</p>
+ ${data.draftErrors.map((d,i)=>`<p>${esc(d.k.slice(0,16))} · ${esc(d.error)} <button class="btn sm o" type="button" data-draft="${i}">Повторить</button></p>`).join('')}
+ <button id="hubCosts" type="button" class="btn o sm">Получить статьи расходов</button>
+ <label>Статья исходящих оплат<select name="expense"><option value="">Оставлять на сверку</option>${data.expenses.map(x=>`<option value="${x.id}" ${c.expense===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>
+ <label><input type="checkbox" style="width:auto" name="drafts" ${c.drafts?'checked':''}> Создавать в МойСкладе черновики новых заказов поставщикам и оплат</label>
+ <p>Отдельные непроведённые документы. Проверяйте назначения, привязки, счета и статьи перед проведением. Одна статья применяется ко всем исходящим платежам. Переводы денег не выполняются.</p>
+ <details ${c.on?'':'open'}><summary>Настроить закрытую таблицу</summary>
+ <p>Скрипт проверяет через Google Диск, что общий доступ ограничен. В отдельной закрытой таблице откройте Расширения → Apps Script. Вставьте скрипт в пустой проект, сохраните и опубликуйте веб-приложение для вызовов CRM. Код содержит ключ. Ограничьте круг редакторов.</p>
+ <textarea readonly rows="4" id="hubCode">${esc(data.script)}</textarea>
+ <label>Ссылка на закрытую таблицу<input name="target" value="${esc(c.target||'')}"></label>
+ <label>Ссылка на веб-приложение /exec<input name="url" value="${esc(c.url||'')}"></label>
+ <label><input type="checkbox" style="width:auto" name="edit" ${c.edit?'checked':''}> Разрешить редакторам таблицы менять документы CRM и добавлять оплаты</label>
+ <label><input type="checkbox" style="width:auto" name="money" ${c.money?'checked':''}> Читать платежи МойСклада с даты подключения</label>
+ <p>При первом подключении выгружается вся история CRM. Пять листов с данными CRM и данными МойСклада. Строки из разных источников нельзя суммировать без сверки. Связанные отгрузки обновляются через «Обмен продажами». Остатки меняйте в МойСкладе.</p></details>
+ <details><summary>Что можно менять в Google</summary><p>Проверка каждую минуту, МойСклад по расписанию загрузки. Для строк CRM можно менять количество и цену в «Деталях», статус закупки, сумму долга и способ оплаты. Чтобы добавить платёж, заполните «Доплата» и «Способ оплаты» в строке документа. После приёма эти поля очистятся. Не трогайте ключи, не удаляйте строки и не добавляйте формулы. Для новой продажи, закупки или долга оставьте A и C пустыми. Заполните дату, контрагента, валюту, сумму и детали. Пример товара «A × 2 × 100». Для долга укажите «Мы должны» или «Нам должны». В J укажите город продажи или статус закупки. Последним шагом впишите «В CRM» в B. Оплаты добавляйте после появления номера.</p></details>`,
+ async f=>{await api(path,{action:'connect',url:f.url,target:f.target,edit:!!f.edit,money:!!f.money,drafts:!!f.drafts,expense:f.expense});toast('Обмен включён')},'Подключить');
+ const form=$('#dform');
+ const action=async b=>{try{const res=await api(path,b);if(form.isConnected&&$('#dlg').open){$('#dlg').close();exchangePanel(res)}}catch{}};
+ $('#hubCosts').onclick=()=>action({action:'expenses'});
+ form.querySelectorAll('[data-draft]').forEach(btn=>btn.onclick=()=>{if(confirm('Проверьте отсутствие дубликата в МойСкладе. Повторить?'))action({action:'retryDraft',k:data.draftErrors[btn.dataset.draft].k})});
+ $('#hubRefresh').onclick=()=>action({});
+ if(c.on){$('#hubRun').onclick=()=>action({action:'run'});$('#hubStop').onclick=()=>action({action:'stop'})}
+ form.querySelectorAll('[data-choice]').forEach(el=>el.onclick=()=>{
+   const x=data.review[+el.dataset.num],choice=el.dataset.choice;
+   if(choice==='check'||confirm('Подтвердить выбранную версию? Исходные данные останутся в журнале.'))action({action:'resolve',choice,k:x.k,at:x.at});
+ });
+}
+
+function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button> <button class="btn sm o" data-act="exchange">Синхронизация</button>':''}
 function deliveryDialog(data,offset=0){
  const c=data.config,cat=data.cat,path='/api/sale-delivery',dest={gs:'Google Sheets',ms:'МойСклад'},status={waiting:'В очереди',review:'Нужна сверка',sent:'Готово'};
  const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>`;
@@ -3302,6 +3749,7 @@ document.addEventListener('click',async e=>{
   else if(a=='ansearch'){an.q=$('#adq').value.trim();run(async()=>{if(await loadDocs(0)&&tab==='an')draw()})}
   else if(a=='anmore')run(async()=>{if(await loadDocs(an.rows.length)&&tab==='an')draw()});
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
+  else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
