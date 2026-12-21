@@ -1073,11 +1073,11 @@ function checkStock(delta,stock){
   if(rows.length!==1||invRound((rows[0].msQty??0)+delta.reduce((s,x)=>s+(x.sku===key?x.change:0),0))<0)throw new Bad('Недостаточный остаток или изменилась карточка товара');
  }
 }
+const shipmentLines=xs=>encoded(xs.map(x=>[idOf(x.assortment),x.quantity,x.price,x.discount||0]).sort());
 function matchesDoc(d,b,rows){
- const sig=xs=>encoded(xs.map(x=>[idOf(x.assortment),x.quantity,x.price,x.discount||0]).sort());
  return uuidOK(d.id)&&d.externalCode===b.externalCode&&d.description===b.description&&d.applicable===b.applicable&&
  ['organization','agent','store','supply','purchaseOrder'].every(k=>idOf(d[k])===idOf(b[k]))&&
- idOf(d.rate?.currency)===idOf(b.rate.currency)&&sig(rows)===sig(b.positions);
+ idOf(d.rate?.currency)===idOf(b.rate.currency)&&shipmentLines(rows)===shipmentLines(b.positions);
 }
 async function remoteLines(path){
  const a=await saleMS(path+'/positions?limit=1000');
@@ -1550,6 +1550,100 @@ async function flushSales(dest){
     }
   }finally{runningDest.delete(dest)}
 }
+// Read-only in MoySklad. Recover identity separately from approval of document contents.
+db.exec(`CREATE TABLE IF NOT EXISTS demand_audit(
+ uid TEXT PRIMARY KEY, checked INTEGER, result TEXT, detail TEXT, number TEXT,
+ actual REAL, currency TEXT, recovered INTEGER DEFAULT 0, due INTEGER);`);
+function shipmentDifferences(d,b,rows,total){
+ const diff=[];
+ if(d.applicable!==true)diff.push('проведение');
+ if(d.sum!==total)diff.push('сумма');
+ if(d.moment?.slice(0,19)!==b.moment)diff.push('дата или время');
+ if(d.description!==b.description)diff.push('версия или комментарий');
+ for(const [k,label] of Object.entries({organization:'организация',agent:'покупатель',store:'склад',supply:'приёмка',purchaseOrder:'заказ'}))
+   if(idOf(d[k])!==idOf(b[k]))diff.push(label);
+ if(idOf(d.rate?.currency)!==idOf(b.rate.currency))diff.push('валюта');
+ if(shipmentLines(rows)!==shipmentLines(b.positions))diff.push('товары, количество, цена или скидка');
+ return diff;
+}
+let auditBusy=false;
+async function auditShipments(){
+ if(auditBusy||!TOKEN||!saleConfig().ms)return;
+ auditBusy=true;
+ try{
+  const job=db.prepare(`SELECT f.*,p.attempted,p.confirmed FROM sale_delivery f
+   JOIN posted_sales p ON p.uid=f.uid JOIN sales s ON s.id=f.sid AND s.export_uid=f.uid
+   LEFT JOIN demand_audit a ON a.uid=f.uid
+   WHERE f.dest='ms' AND f.state IN ('review','sent') AND (p.attempted IS NOT NULL OR p.confirmed IS NOT NULL)
+   AND (a.due IS NULL OR a.due<=? OR f.touched>a.checked)
+   ORDER BY (f.remote='') DESC, a.checked, f.touched LIMIT 1`).get(Date.now());
+  if(!job)return;
+  const uid=job.uid,body=JSON.parse(job.attempted||job.confirmed),s=JSON.parse(job.payload);
+  const save=(result,detail,d=null)=>{
+   if(!saleConfig().ms)return;
+   tx(()=>{
+    const live=db.prepare(`SELECT f.*,p.attempted,p.confirmed FROM sale_delivery f JOIN posted_sales p ON p.uid=f.uid
+     JOIN sales s ON s.export_uid=f.uid AND s.id=f.sid WHERE f.dest='ms' AND f.uid=?`).get(uid);
+    if(!live||encoded(live)!==encoded(job))return;
+    const now=Date.now();
+    if(d&&db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND remote=? AND uid<>?").get(d.id,uid)){
+      d=null;result='conflict';detail='Отгрузка связана с другим чеком';
+    }
+    if(d){
+     // Existing combined reports exclude the linked ID even while the amounts are under review.
+     db.prepare("UPDATE sale_delivery SET remote=? WHERE uid=? AND dest='ms'").run(d.id,uid);
+     db.prepare('UPDATE posted_sales SET number=? WHERE uid=?').run(str(d.name,80),uid);
+     if(result==='ok'&&job.attempted){
+      db.prepare('UPDATE posted_sales SET confirmed=attempted,attempted=NULL WHERE uid=?').run(uid);
+      db.prepare("UPDATE sale_delivery SET state='sent',error='',pending=0,stamp=?,touched=? WHERE uid=? AND dest='ms'").run(d.updated,now,uid);
+     }
+    }
+    if(result==='conflict')db.prepare("UPDATE sale_delivery SET state='review',error=?,touched=? WHERE uid=? AND dest='ms'").run(detail,now,uid);
+    db.prepare(`INSERT INTO demand_audit(uid,checked,result,detail,number,actual,currency,recovered,due)
+     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET checked=excluded.checked,
+     result=excluded.result,detail=excluded.detail,number=excluded.number,actual=excluded.actual,
+     currency=excluded.currency,recovered=max(recovered,excluded.recovered),due=excluded.due`)
+     .run(uid,now,result,detail,str(d?.name||'',80),Number.isFinite(d?.sum)?d.sum/100:null,
+      FX.ids[idOf(d?.rate?.currency)]||(d&&idOf(d.rate?.currency)===idOf(body.rate.currency)?s.cur:''),d&&!job.remote?1:0,
+      now+(result==='error'?300000:result==='ok'?86400000:1800000));
+   });
+  };
+  try{
+   const path='/entity/demand';
+   const found=await saleMS(path+'?filter='+encodeURIComponent('syncId='+uid)+'&limit=2');
+   if(!Array.isArray(found.rows)||found.meta?.size!==found.rows.length)throw Error('incomplete');
+   if(found.rows.length!==1)return save('conflict',found.rows.length?'Несколько отгрузок с одним ID':'Отгрузка по ID не найдена');
+   const d=found.rows[0];
+   if(!uuidOK(d.id)||!uuidOK(uid)||d.syncId!==uid||d.externalCode!=='smcrm-'+uid||
+      body.syncId!==uid||body.externalCode!==d.externalCode||job.remote&&job.remote!==d.id)
+     return save('conflict','Не совпадают идентификаторы отгрузки');
+   const rows=await remoteLines(path+'/'+d.id);
+   if(!Array.isArray(body.positions)||!body.positions.length||!rows.every(x=>uuidOK(idOf(x.assortment))))throw Error('incomplete lines');
+   const diff=shipmentDifferences(d,body,rows,Math.round(s.total*100));
+   if(!d.updated||!job.attempted&&d.updated!==job.stamp)diff.push('версия МойСклада');
+   if(body.description!=='SM CRM №'+job.sid+' · '+uid+' · v'+job.revision)diff.push('чек изменён');
+   if(job.state==='review'&&!job.attempted)diff.push('требуется решение владельца');
+   if(diff.length)return save('conflict','Проверить — '+diff.join(', '),d);
+   save('ok','Сумма и позиции совпали',d);
+  }catch{save('error','Не удалось прочитать отгрузку. Повтор через 5 минут')}
+ }finally{auditBusy=false}
+}
+function shipmentReport(u,q){
+ if(u.role!=='owner')throw new Bad('Только владелец',403);
+ const from=` FROM sale_delivery f JOIN posted_sales p ON p.uid=f.uid
+ JOIN sales s ON s.export_uid=f.uid AND s.id=f.sid LEFT JOIN cps c ON c.id=s.cp_id
+ LEFT JOIN demand_audit a ON a.uid=f.uid AND a.checked>=f.touched
+ WHERE f.dest='ms'`;
+ const counts=db.prepare(`SELECT count(*) n,count(a.checked) checked,
+ count(CASE WHEN f.state='review' THEN 1 END) issues,
+ count(CASE WHEN a.recovered=1 THEN 1 END) recovered`+from).get();
+ const offset=Math.max(0,parseInt(q.get('offset'))||0);
+ const rows=db.prepare(`SELECT s.id,s.date,s.total,s.cur,c.name client,f.state,f.error,
+ f.remote<>'' linked,p.number,a.actual,a.currency,a.checked,a.detail,a.result,a.recovered`+from+
+ " ORDER BY f.state='review' DESC,a.recovered DESC,s.date DESC,s.id DESC LIMIT 30 OFFSET ?").all(offset);
+ return {...counts,rows,offset,enabled:!!TOKEN&&!!saleConfig().ms};
+}
+
 function dispatchSales(){for(const d of ['gs','ms'])flushSales(d).catch(()=>console.error('Ошибка очереди продаж',d))}
 const routeCities=['Москва','Иркутск','Дубай','Другое'];
 async function deliverySettings(me,b){
@@ -2985,6 +3079,7 @@ http.createServer(async(q,s)=>{
       db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b.status,+b.id);return j(200,{ok:1});
     }
     if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
+    if(p=='/api/shipment-report')return j(200,shipmentReport(me,url.searchParams));
     if(p=='/api/today')return j(200,todayRep(me,url.searchParams));
     if(p=='/api/po-one'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,poOne(url.searchParams.get('id')))}
     if(p=='/api/po-bulk'&&POST)return j(200,poBulk(me,await json(q)));
@@ -3057,6 +3152,8 @@ http.createServer(async(q,s)=>{
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
 setInterval(()=>flushAmend().catch(()=>console.error('Ошибка сверки приёмок')),7000);
 setInterval(()=>flushSupplies().catch(()=>console.error('Ошибка очереди приёмок')),5000);
+const runShipmentAudit=()=>auditShipments().catch(()=>console.error('Ошибка сверки отгрузки'));
+setTimeout(runShipmentAudit,2000);setInterval(runShipmentAudit,5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
 setInterval(()=>{if(TOKEN&&!busy&&!reportRunning&&get('ms_stock_info',null))requestReport()},60000);
 sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
@@ -3722,10 +3819,34 @@ function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудни
   async f=>{await api('/api/user',{...f,id:u.id||0,active:f.active?1:0});toast('Сохранено');await load()})}
 
 /* ---------- страницы ---------- */
+async function showShipmentReport(offset=0){
+ const user=D.me.id;
+ const r=await api('/api/shipment-report?offset='+offset);
+ if(!D||D.me.id!==user||D.me.role!=='owner'||tab!=='sale')return;
+ const d=$('#dlg');
+ const page=(i,label)=>`<button class="btn o sm" type="button" data-page="${i}">${label}</button>`;
+ d.innerHTML=`<h3>Сверка продаж с МойСкладом</h3>
+ <p>Проверено ${r.checked} из ${r.n} · На проверке ${r.issues} · Связь восстановлена ${r.recovered}</p>
+ <p class="k">За всё время · Только чеки CRM с автоматическим проведением. Связанные отгрузки учтены один раз по чеку CRM. При расхождениях проверьте обе версии.</p>
+ ${r.enabled?'':'<p class="w">Обмен выключен. Показаны сохранённые результаты.</p>'}
+ ${r.rows.map(x=>`<section class="card" style="padding:12px">
+ <b>Чек №${x.id} · ${esc(x.client||'Без клиента')}</b> · ${dmy(x.date)}
+ <div class="r"><span>CRM</span><b>${fm(x.total,x.cur)}</b></div>
+ <div class="r"><span>МойСклад ${x.number?'№'+esc(x.number):''}</span><b>${x.actual!=null&&x.currency?fm(x.actual,esc(x.currency)):'—'}</b></div>
+ <div class="${x.result==='ok'?'g':'w'}">${esc(x.detail||x.error||'Ожидает сверки')}</div>
+ <div class="k">${x.linked?(x.recovered?'Связь восстановлена':'Связано'):'Нет связи с документом · возможен двойной учёт'}${x.checked?' · '+new Date(x.checked).toLocaleString('ru-RU'):''}</div>
+ </section>`).join('')||'<p>Нет чеков для сверки</p>'}
+ <div class="bar">${offset?page(Math.max(0,offset-30),'Назад'):''}${offset+30<r.n?page(offset+30,'Далее'):''}<button class="btn o sm" data-page="${offset}">Обновить</button><button class="btn sm" id="report-close">Закрыть</button></div>`;
+ d.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>showShipmentReport(+b.dataset.page).catch(()=>{}));
+ $('#report-close').onclick=()=>{d.close();if(!ui.so&&!sf.id){loadFeed(true);loadToday()}};
+ if(!d.open)d.showModal();
+ d.scrollTop=0;
+}
+
 function shipmentText(j){
  if(!j)return 'Без автоматической отправки в МойСклад';
  if(j.state==='sent')return j.posted?'МойСклад · проведено '+(j.number?'№'+j.number:''):'МойСклад · черновик';
- if(j.state==='review')return 'МойСклад · нужна сверка · '+j.error;
+ if(j.state==='review')return 'МойСклад '+(j.number?'№'+j.number+' ':'')+'· нужна сверка · '+j.error;
  return j.paused?'МойСклад · на паузе':'МойСклад · в очереди'+(j.error?' · '+j.error:'');
 }
 const sale1=s=>{const left=Math.max(0,s.total-s.paid);
@@ -4467,7 +4588,7 @@ ${A&&po.some(p=>!String(p.id).startsWith('man-'))?`<div class="card posbar"><lab
 ${trP.map(buy1).join('')}${po.map(poCard).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 `}`},
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${tdy?`<div class="card"><div class="k">Отчёт за сегодня, ${dmy(tdy.day)}</div><div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin-top:4px"><div><b style="font-size:26px">${fu(tdy.usd)}</b><div class="k">продаж: ${tdy.n}${tdy.ret_n?' · возвратов: '+tdy.ret_n:''}</div></div><div class="k">из МойСклад: ${tdy.ms_n} (${fu(tdy.ms_usd)})<br>внесено здесь: ${tdy.app_n} (${fu(tdy.app_usd)})</div></div><div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div></div>`:''}
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -4745,7 +4866,8 @@ document.addEventListener('click',async e=>{
   else if(a=='anmore')run(async()=>{if(await loadDocs(an.rows.length)&&tab==='an')draw()});
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
-  else if(a==='ship-refresh')loadFeed(true)
+  else if(a==='ship-report')run(()=>showShipmentReport())
+  else if(a==='ship-refresh'){loadFeed(true);loadToday()}
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
