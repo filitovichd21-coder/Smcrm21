@@ -1779,7 +1779,8 @@ function salesFor(u){
   const adm=isAdm(u);
   const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id ${adm?'':'WHERE X.user_id=?'} ORDER BY X.date DESC,X.id DESC LIMIT 1000`).all(...(adm?[]:[u.id])).map(r=>({...r}));
   const ids=rows.map(r=>r.id),it=group('sale_items','sale_id',ids),py=paysOf('sale',ids);
-  rows.forEach(r=>{r.items=it[r.id]||[];r.pays=py[r.id]||[]});return cmtAttach('sale',rows);
+  const bases=receiptBases(ids,adm);
+  rows.forEach(r=>{if(bases.has(r.id))r.basis=bases.get(r.id);r.items=it[r.id]||[];r.pays=py[r.id]||[]});return cmtAttach('sale',rows);
 }
 const poDead=r=>/^(Successful|Unsuccessful)$/.test(r.stype||'')||/отмен|закрыт|получен|выполнен|принят/i.test(r.state||'');
 function poList(adm){
@@ -1988,8 +1989,8 @@ function salesFeed(u,q){
   const msIds=page.filter(x=>x.src=='ms').map(x=>x.id),apIds=page.filter(x=>x.src=='app').map(x=>+x.id);
   const msRows={},apRows={};
   if(msIds.length){const rows=db.prepare(`SELECT * FROM ms_docs WHERE id IN (${qs(msIds)})`).all(...msIds),it=group('ms_items','doc',msIds);rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];if(!adm){delete o.cash}msRows[r.id]=o})}
-  if(apIds.length){const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id WHERE X.id IN (${qs(apIds)})`).all(...apIds),it=group('sale_items','sale_id',apIds),py=paysOf('sale',apIds);
-    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];o.shipment=shipmentStatus(r.export_uid);apRows[r.id]=o})}
+  if(apIds.length){const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id WHERE X.id IN (${qs(apIds)})`).all(...apIds),it=group('sale_items','sale_id',apIds),py=paysOf('sale',apIds),bases=receiptBases(apIds,adm);
+    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];if(bases.has(r.id))o.basis=bases.get(r.id);o.shipment=shipmentStatus(r.export_uid);apRows[r.id]=o})}
   const out=page.map(x=>x.src=='ms'?{src:'ms',...msRows[x.id]}:{src:'app',...apRows[+x.id]}).filter(x=>x.id!=null);
   cmtAttach('ms',out.filter(r=>r.src=='ms'));cmtAttach('sale',out.filter(r=>r.src=='app'));
   return {total,rows:out};
@@ -2632,6 +2633,31 @@ function items(arr,what){
   return it;
 }
 const cpCheck=id=>{if(!id)return null;const c=db.prepare('SELECT id FROM cps WHERE id=?').get(+id);if(!c)throw new Bad('Контрагент не найден');return +id};
+// Private receipt basis. Never include costs in sale_items, exports or manager responses.
+db.exec('CREATE TABLE IF NOT EXISTS sale_basis(sid INTEGER PRIMARY KEY, data TEXT NOT NULL)');
+function saveSaleBasis(sid,it,cur,rate,editing){
+ const old=db.prepare('SELECT data FROM sale_basis WHERE sid=?').get(sid);
+ const prior=old?JSON.parse(old.data):null;
+ const prices=new Map(prior?.prices||[]),catalog=new Map();
+ for(const x of get('stock',[])){
+  const key=ledgerNorm(x.n);
+  catalog.set(key,catalog.has(key)||!(x.cost>0)?null:x.cost);
+ }
+ const keys=new Set(it.map(i=>ledgerNorm(i.name)));
+ const data={
+  prices:[...keys].map(k=>[k,prices.has(k)?prices.get(k):catalog.get(k)??null]),
+  rub:cur==='RUB'?rate:prior?.rub||effRate('RUB')||null,
+  estimate:prior?prior.estimate:!!editing,
+  stale:!!(prior?.stale||get('ms_stock_error',null))
+ };
+ db.prepare('INSERT OR REPLACE INTO sale_basis(sid,data) VALUES(?,?)').run(sid,JSON.stringify(data));
+}
+function receiptBases(ids,adm){
+ const out=new Map();
+ if(adm&&ids.length)for(const r of db.prepare('SELECT sid,data FROM sale_basis WHERE sid IN ('+qs(ids)+')').all(...ids))out.set(r.sid,JSON.parse(r.data));
+ return out;
+}
+
 function saveSale(u,b,wrap=tx){
   const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
   const token=!id&&/^[a-f0-9]{32}$/.test(b.requestId||'')?b.requestId:null;
@@ -2669,6 +2695,7 @@ function saveSale(u,b,wrap=tx){
       db.prepare('UPDATE sales SET contact_channel=? WHERE id=?').run(b.contact_channel,sid);
     }
     if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
+    saveSaleBasis(sid,it,cur,rate,!!id);
     const stockWarnings=invSale(sid,id?'edit':'new',u.id);
     enqueueSale(sid,id?'edit':'new',wrap===tx);
     return {id:sid,stockWarnings};
@@ -2783,7 +2810,7 @@ function del(u,b){
   }else if(t=='sale'){
     const s=db.prepare('SELECT * FROM sales WHERE id=?').get(id);if(!s)throw new Bad('Не найдено',404);
     if(!isAdm(u)&&!(s.user_id==u.id&&Date.now()-s.created<30*60000))throw new Bad('Менеджер может удалить свою продажу только в первые 30 минут',403);
-    tx(()=>{invSale(id,'delete',u.id);enqueueSale(id,'delete');db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='sale' AND ref=?").run(id);db.prepare('DELETE FROM sales WHERE id=?').run(id)});
+    tx(()=>{invSale(id,'delete',u.id);enqueueSale(id,'delete');db.prepare('DELETE FROM sale_basis WHERE sid=?').run(id);db.prepare('DELETE FROM sale_items WHERE sale_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='sale' AND ref=?").run(id);db.prepare('DELETE FROM sales WHERE id=?').run(id)});
   }else{
     if(!isAdm(u))throw new Bad('Нет прав',403);
     if(t=='purchase'){
@@ -3352,9 +3379,9 @@ $('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',
 const newSale=()=>({id:0,requestId:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join(''),date:today(),city:localStorage.getItem('sm-city')||'Москва',cp_id:'',cp_q:'',cur:'RUB',rate:'',method:'Наличные',items:[{name:'',qty:'1',price:''}],paid:'',paidTouched:false,note:''});
 const newBuy=()=>({id:0,requestId:newSale().requestId,date:today(),cp_id:'',cp_q:'',inv_no:'',cur:'USD',rate:'',status:'Заказан',eta:'',items:[{name:'',qty:'1',price:''}],paid:'',note:'',file_id:'',file_name:''});
 const totalOf=o=>Math.round(o.items.reduce((a,i)=>a+N(i.qty)*N(i.price),0)*100)/100;
-const frate=o=>+o.rate>0?+o.rate:rateOf(o.cur);
+const frate=o=>o.cur==='USD'?1:N(o.rate)>0?N(o.rate):rateOf(o.cur);
 function eqText(o){if(o.cur=='USD')return 'Сумма в долларах совпадает с итогом';const r=frate(o);if(!r)return `<span class="w">Курс ${o.cur} к доллару не задан. Владелец указывает его в «Баланс → Курсы».</span>`;
-  return `≈ <b>${fu(totalOf(o)/r)}</b> по курсу ${+r.toFixed(4)} ${SYM[o.cur]||o.cur} за 1 $`+(+o.rate>0?' (указан вручную)':' (курс из софта)')}
+  return `≈ <b>${fu(totalOf(o)/r)}</b> по курсу ${+r.toFixed(4)} ${SYM[o.cur]||o.cur} за 1 $`+(N(o.rate)>0?' (курс документа)':' (курс из софта)')}
 function rateRow(f,o){return adm()?`<label class="rr" id="rr-${f}" ${o.cur=='USD'?'hidden':''}>Курс для этого документа, ${SYM[o.cur]||o.cur} за 1 $ <span class="k">(пусто = курс из софта: ${rateOf(o.cur)||'не задан'})</span><input inputmode="decimal" data-form="${f}" data-f="rate" value="${esc(o.rate)}" placeholder="${rateOf(o.cur)||''}"></label>`:''}
 const cpName=o=>{const c=D.cps.find(x=>x.id==o.cp_id);return c?c.name:(o.cp_q||'')};
 function cbox(f,o,label,want){return `<label>${label}<div class="cb"><input type="text" data-cb="${f}" data-want="${want}" value="${esc(cpName(o))}" placeholder="Начните вводить…" autocomplete="off">${o.cp_id?`<button type="button" class="x cbx" data-act="cbclear" data-form="${f}" aria-label="Очистить">×</button>`:''}<div class="cbl" id="cbl-${f}" hidden></div></div></label>`}
@@ -3369,6 +3396,76 @@ document.addEventListener('focusin',e=>{if(e.target.dataset&&e.target.dataset.cb
 document.addEventListener('click',e=>{if(!e.target.closest('.cb'))document.querySelectorAll('.cbl').forEach(x=>x.hidden=true)});
 document.addEventListener('keydown',e=>{const t=e.target;if(t.dataset&&t.dataset.cb){if(e.key=='Enter'){e.preventDefault();const b=$('#cbl-'+t.dataset.cb+' button[data-act=cbpick]');if(b)b.click()}else if(e.key=='Escape')$('#cbl-'+t.dataset.cb).hidden=true}});
 function itemsHtml(f,o){return `<div>${o.items.map((it,i)=>`<div class="it"><input ${f=='sf'?'list="stk"':'list="buyStock"'} placeholder="Товар" data-form="${f}" data-i="${i}" data-k="name" value="${esc(it.name)}" autocomplete="off"><input inputmode="decimal" placeholder="Шт." data-form="${f}" data-i="${i}" data-k="qty" value="${esc(it.qty)}"><input inputmode="decimal" placeholder="Цена" data-form="${f}" data-i="${i}" data-k="price" value="${esc(it.price)}"><button type="button" class="x" aria-label="Убрать позицию" data-act="delrow" data-form="${f}" data-i="${i}">×</button></div>`).join('')}</div><button type="button" class="btn o sm" data-act="addrow" data-form="${f}">+ Позиция</button>`}
+const profitKey=v=>String(v||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+function receiptIndex(){
+ if(receiptIndex.source===D.stock)return receiptIndex.index;
+ const names=new Map(),codes=new Map();
+ for(const x of D.stock){
+  const name=profitKey(x.n),code=profitKey(x.c);
+  names.set(name,names.has(name)?null:x);
+  if(code)codes.set(code,codes.has(code)?null:x);
+ }
+ receiptIndex.source=D.stock;
+ return receiptIndex.index={names,codes};
+}
+function receiptCost(name,prices){
+ const {names,codes}=receiptIndex(),k=profitKey(name);
+ if(prices.has(k))return prices.get(k);
+ const row=names.has(k)?names.get(k):codes.get(k);
+ if(!row||names.get(profitKey(row.n))!==row||row.msQty===null)return null;
+ const key=profitKey(row.n);
+ return prices.has(key)?prices.get(key):row.cost;
+}
+function profitPanel(s,live=false,external=false){
+ if(!adm())return '';
+ const basis=s.basis,prices=new Map(basis?.prices||[]);
+ const rate=s.cur==='USD'||s.cur==='USDT'?1:frate(s);
+ const rub=s.cur==='RUB'?rate:basis?basis.rub:rateOf('RUB');
+ const money=usd=>{
+  const pair=[fm(usd,'USD'),...(rub>0?[fm(usd*rub,'RUB')]:[])];
+  return (s.cur==='RUB'?pair.reverse():pair).join(' · ');
+ };
+ const lines=s.items.filter(i=>String(i.name||'').trim());
+ const sign=external&&s.kind==='return'?-1:1;
+ let revenue=0,cost=0,missing=0;
+ const html=lines.map(i=>{
+  const unit=receiptCost(i.name,prices),qty=N(i.qty),price=N(i.price);
+  const amount=external?i.usd:rate>0?qty*price/rate:null;
+  const issue=!(qty>0)||!external&&(!String(i.price??'').trim()||price<0||!Number.isFinite(+String(i.price).replace(/\s/g,'').replace(',','.')))?'Укажите цену и количество':
+    !Number.isFinite(amount)?'Нет курса или суммы':!(unit>0)?'Проверьте товар и себестоимость':'';
+  const gain=sign*(amount-qty*unit);
+  if(issue)missing++;else{cost+=qty*unit;revenue+=amount}
+  return `<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} × ${qty}</span><span class="${issue||gain<0?'w':'g'}" style="text-align:right">${issue||money(gain)}</span></div>`;
+ }).join('');
+ const total=sign*((!missing&&!external&&rate>0?(live?totalOf({...s,items:lines}):s.total)/rate:revenue)-cost);
+ const label=missing?'Прибыль по известным позициям':'Валовая прибыль';
+ const caption=external||!live&&(!basis||basis.estimate)?'Оценка по доступной себестоимости':live?'До комиссий, доставки и налогов':'По данным чека';
+ return `<section style="border:1px solid var(--line);padding:10px 14px;border-radius:14px;margin:12px 0;font-variant-numeric:tabular-nums">
+ ${html}<div class="r" style="border:0;flex-wrap:wrap"><b>${label}</b><b class="${total<0?'w':'g'}">${lines.length>missing?money(total):'—'}</b></div>
+ ${missing?`<div class="w">Итог неполный · исключено позиций ${missing} из ${lines.length}</div>`:''}
+ <div class="k">${caption} · ${rub>0?'1 $ = '+fm(rub,'RUB'):'нет курса рубля'}${basis?.stale||(!basis&&D.stockFailed)?' · последняя загрузка склада не удалась':''}</div></section>`;
+}
+// Refresh the preview without redrawing the form or changing a manual rate.
+let readingPrices=false;
+async function refreshReceipt(){
+ if(readingPrices||!D||!adm()||tab!=='sale'||document.hidden||!$('#profit-sf'))return;
+ const user=D.me.id,form=sf,prior=D;
+ readingPrices=true;
+ try{
+  const current=await api('/api/data');
+  if(D!==prior||current.me.id!==user||current.me.role!==D.me.role||sf!==form||!$('#profit-sf'))return;
+  for(const k of ['eff','rates','fx','stock','stockReport','stockStamp','stockFailed'])D[k]=current[k];
+  const hint=$('#rr-sf .k'),input=$('#rr-sf input');
+  if(input)input.placeholder=rateOf(sf.cur)||'';
+  if(hint)hint.textContent='(пусто = курс из софта: '+(rateOf(sf.cur)||'не задан')+')';
+  $('#profit-sf').innerHTML=profitPanel(sf,true);
+  $('#eq-sf').innerHTML=eqText(sf);
+ }catch{
+  if(form===sf&&$('#profit-sf'))$('#profit-sf').textContent='Нет связи для обновления расчёта';
+ }finally{readingPrices=false}
+}
+setInterval(refreshReceipt,60000);
+
 function saleForm(){const f=sf,cl=D.cps.filter(c=>c.type!='supplier');
 return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px"><h3 style="margin:0">${f.id?'Изменить продажу №'+f.id:'Новая продажа'}</h3><button type="button" class="btn o sm" data-act="${f.id?'cancelsale':'sfclose'}">Свернуть</button></div>
 <div class="fg"><label>Дата<input type="date" data-form="sf" data-f="date" value="${f.date}"></label><label>Город<select data-form="sf" data-f="city">${opt(CITIES,f.city)}</select></label>
@@ -3377,6 +3474,7 @@ return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px">
 <div class="fg"><label>Канал продажи<select data-form="sf" data-f="contact_channel">${optionsDesk({'':'Не указан',shop:'В магазине',wholesale_chat:'Оптовый чат',direct:'Личное общение'},f.contact_channel)}</select></label><label>Валюта продажи<select data-form="sf" data-f="cur">${curOpt(f.cur)}</select></label><label>Способ оплаты<select data-form="sf" data-f="method">${opt(METHODS,f.method)}</select></label></div>
 ${rateRow('sf',f)}
 ${itemsHtml('sf',f)}
+${adm()?`<div id="profit-sf">${profitPanel(f,true)}</div>`:''}
 <div class="tot"><span>Итого</span><b id="tot-sf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-sf">${eqText(f)}</div>
 <div class="fg">${f.id?'':`<label>Оплачено сейчас<input inputmode="decimal" id="paid-sf" data-form="sf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="sf" data-f="note" value="${esc(f.note)}"></label></div>
 ${f.id?'':'<div class="k" style="margin-bottom:10px">Если оплачено меньше суммы, остаток запишется как долг клиента.</div>'}
@@ -3538,6 +3636,7 @@ ${itemsHtml('pf',f)}
 <div class="fg">${f.id?'':`<label>Уже оплачено<input inputmode="decimal" data-form="pf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="pf" data-f="note" value="${esc(f.note)}"></label></div>
 <div class="bar"><button class="btn" data-act="savebuy">${f.id?'Сохранить изменения':'Создать заказ'}</button>${f.id?'<button class="btn o" data-act="cancelbuy">Отмена</button>':''}</div></div>`}
 function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.textContent=fm(t,o.cur);const q=$('#eq-'+f);if(q)q.innerHTML=eqText(o);
+  if(f==='sf'&&$('#profit-sf'))$('#profit-sf').innerHTML=profitPanel(o,true);
   const rr=$('#rr-'+f);if(rr){rr.hidden=o.cur=='USD';rr.firstChild.textContent='Курс для этого документа, '+(SYM[o.cur]||o.cur)+' за 1 $ '}
   if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}}
 document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
@@ -3551,7 +3650,12 @@ document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   if(!f)return;const o=f=='sf'?sf:pf;
   if(t.dataset.i!==undefined){const it=o.items[+t.dataset.i];it[t.dataset.k]=t.value;
     if(f=='sf'&&t.dataset.k=='name'&&!N(it.price)){const s=D.stock.find(x=>x.n.toLowerCase()==t.value.trim().toLowerCase()),r=frate(o);if(s&&s.p&&(o.cur=='USD'||r)){const pr=o.cur=='USD'?s.p:Math.round(s.p*r*100)/100;it.price=String(pr);t.closest('.it').querySelector('[data-k=price]').value=pr}}}
-  else{o[t.dataset.f]=t.value;if(t.dataset.f=='paid')o.paidTouched=true;if(t.dataset.f=='city'&&f=='sf')localStorage.setItem('sm-city',t.value)}
+  else{if(f==='sf'&&t.dataset.f==='cur'&&o.cur!==t.value){
+    o.rate='';const input=$('#rr-sf input');
+    if(input){input.value='';input.placeholder=rateOf(t.value)||''}
+    const hint=$('#rr-sf .k');if(hint)hint.textContent='(пусто = курс из софта: '+(rateOf(t.value)||'не задан')+')';
+  }
+  o[t.dataset.f]=t.value;if(t.dataset.f=='paid')o.paidTouched=true;if(t.dataset.f=='city'&&f=='sf')localStorage.setItem('sm-city',t.value)}
   updTot(f)});
 document.addEventListener('change',async e=>{const t=e.target;
   if(t.dataset.posel){t.checked?psel.add(t.dataset.posel):psel.delete(t.dataset.posel);draw();return}
@@ -3629,7 +3733,7 @@ return `<details class="card"><summary><div class="r" style="border:0;padding:0"
 ${s.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${fm(i.qty*i.price,s.cur)}</span></div>`).join('')}
 ${s.pays.length?`<div class="k" style="margin-top:8px">Оплаты</div>`+s.pays.map(p=>`<div class="r"><span class="k">${p.date} · ${esc(p.method||'')}</span><span>${fm(p.amount,s.cur)}${adm()?` <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${p.id}">×</button>`:''}</span></div>`).join(''):''}
 ${s.note?`<div class="k" style="margin-top:6px">${esc(s.note)}</div>`:''}
-${(()=>{const r=s.cur=='USD'||s.cur=='USDT'?1:(s.rate||rateOf(s.cur));return r?profitBox(s.items.map(i=>[i.name,+i.qty,i.qty*i.price/r])):''})()}${cmtLine(s.cmt)}<div class="bar">${cmtBtn('sale',s.id,s.cmt)}${left>.009?`<button class="btn sm" data-act="pay" data-kind="sale" data-id="${s.id}" data-left="${Math.round(left*100)/100}" data-cur="${s.cur}">Принять оплату</button>`:''}${adm()?`<button class="btn o sm" data-act="editsale" data-id="${s.id}">Изменить</button>`:''}<button class="btn o sm" data-act="delsale" data-id="${s.id}">Удалить</button></div></div></details>`};
+${profitPanel(s)}${cmtLine(s.cmt)}<div class="bar">${cmtBtn('sale',s.id,s.cmt)}${left>.009?`<button class="btn sm" data-act="pay" data-kind="sale" data-id="${s.id}" data-left="${Math.round(left*100)/100}" data-cur="${s.cur}">Принять оплату</button>`:''}${adm()?`<button class="btn o sm" data-act="editsale" data-id="${s.id}">Изменить</button>`:''}<button class="btn o sm" data-act="delsale" data-id="${s.id}">Удалить</button></div></div></details>`};
 const buy1=p=>{const left=Math.max(0,p.total-p.paid);
 return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(p.cp_name||'Поставщик не указан')}</b> ${p.inv_no?`<span class="k">инвойс ${esc(p.inv_no)}</span>`:''}<div class="k">${p.date}${p.eta?' · прибытие '+p.eta:''}</div><div class="k" style="overflow-wrap:anywhere">${p.items.slice(0,3).map(i=>esc(i.name)+' × '+i.qty).join(', ')}${p.items.length>3?' и ещё '+(p.items.length-3):''}</div>${p.cmt?`<div class="k">💬 ${esc(p.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(p.total,p.cur)}</b><div><span class="tag ${p.status=='Получен'?'':'f'}">${p.openForReceipt&&p.records.length?'Частично':p.status}</span></div>${p.records.length?`<div class="k">Принято ${rcSum(p,'arrived')} из ${rcSum(p,'qty')}</div>`:''}</div></div></summary><div class="in">
 ${p.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty} по ${fm(i.price,p.cur)}${p.records.length?' · принято '+i.arrived+' · ждём '+i.pending:''}</span></span><span>${fm(i.qty*i.price,p.cur)}</span></div>`).join('')}
@@ -3656,10 +3760,7 @@ async function loadPo(reset,more){if(pfd.busy)return;pfd.busy=true;try{const kee
   pfd.rows=more?pfd.rows.concat(r.rows):r.rows;pfd.total=r.total;pfd.states=r.states;pfd.loaded=true}catch(_){pfd.loaded=true}pfd.busy=false;if(tab=='inc'){const a=document.activeElement,fd=a&&a.dataset&&a.dataset.fd,pos=a&&a.selectionStart;draw();if(fd){const n=document.querySelector('[data-fd="'+fd+'"]');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(_){}}}}}
 async function loadSup(reset,more){if(sud.busy)return;sud.busy=true;try{const keep=reset?40:Math.max(40,sud.rows.length);const r=await api('/api/sup-feed?'+qsf(sud,more?40:keep,more?sud.rows.length:0));sud.rows=more?sud.rows.concat(r.rows):r.rows;sud.total=r.total;sud.loaded=true}catch(_){sud.loaded=true}sud.busy=false;if(tab=='inc'||tab=='buy'){const a=document.activeElement,fd=a&&a.dataset&&a.dataset.fd,pos=a&&a.selectionStart;draw();if(fd){const n=document.querySelector('[data-fd="'+fd+'"]');if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch(_){}}}}}
 const KTX={demand:'Отгрузка',retail:'Розница',return:'Возврат'};
-const costMap=()=>{if(!costMap.m||costMap.v!==D.stock){costMap.m=new Map(D.stock.filter(x=>x.cost>0).map(x=>[String(x.n).trim().toLowerCase(),x.cost]));costMap.v=D.stock}return costMap.m};
-const profitBox=(lines,sign=1)=>{if(!adm())return '';const m=costMap();let rev=0,cost=0,miss=0;lines.forEach(([n,q,usd])=>{const c=m.get(String(n).trim().toLowerCase());if(usd==null)return;rev+=usd;if(c)cost+=c*q;else miss++});if(!rev)return '';const pr=rev-cost;
-  return `<div class="card" style="margin:8px 0;padding:10px 12px"><div class="r" style="border:0;padding:0"><span>Прибыль${miss?' <span class="k">(без '+miss+' поз. без себестоимости)</span>':''}</span><b class="${pr*sign<0?'w':'g'}">${sign<0?'−':''}${fu(pr)}</b></div><div class="k">выручка ${fu(rev)} · себестоимость ${fu(cost)} · маржа ${rev?Math.round(pr/rev*1000)/10:0}% · по текущей себестоимости склада</div></div>`};
-const msale1=r=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(r.agent||'Без клиента')}</b> <span class="tag ${r.kind=='return'?'f':''}">${KTX[r.kind]||r.kind}</span><div class="k">${esc(r.moment.slice(0,16))} · ${esc(r.name)} · МойСклад</div><div class="k">${esc(r.owner||'')}${r.store?' · '+esc(r.store):''}</div>${r.cmt?`<div class="k">💬 ${esc(r.cmt.text.slice(0,80))}</div>`:''}</div><b style="white-space:nowrap;text-align:right">${r.kind=='return'?'−':''}${r.usd==null?'—':fu(r.usd)}${r.cur&&r.cur!='USD'?`<div class="k">${fm(r.sum,r.cur)}</div>`:''}</b></div></summary><div class="in">${r.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${i.usd==null?'—':fu(i.usd)}</span></div>`).join('')||'<div class="k">Позиции не загружены</div>'}${profitBox(r.items.map(i=>[i.name,i.qty,i.usd]),r.kind=='return'?-1:1)}${cmtLine(r.cmt)}<div class="bar">${cmtBtn('ms',r.id,r.cmt)}</div></div></details>`;
+const msale1=r=>`<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(r.agent||'Без клиента')}</b> <span class="tag ${r.kind=='return'?'f':''}">${KTX[r.kind]||r.kind}</span><div class="k">${esc(r.moment.slice(0,16))} · ${esc(r.name)} · МойСклад</div><div class="k">${esc(r.owner||'')}${r.store?' · '+esc(r.store):''}</div>${r.cmt?`<div class="k">💬 ${esc(r.cmt.text.slice(0,80))}</div>`:''}</div><b style="white-space:nowrap;text-align:right">${r.kind=='return'?'−':''}${r.usd==null?'—':fu(r.usd)}${r.cur&&r.cur!='USD'?`<div class="k">${fm(r.sum,r.cur)}</div>`:''}</b></div></summary><div class="in">${r.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${i.usd==null?'—':fu(i.usd)}</span></div>`).join('')||'<div class="k">Позиции не загружены</div>'}${profitPanel(r,false,true)}${cmtLine(r.cmt)}<div class="bar">${cmtBtn('ms',r.id,r.cmt)}</div></div></details>`;
 const po2=p=>{const A=adm(),dd=p.eta?Math.round((Date.parse(p.eta)-Date.parse(today()))/864e5):null;
 return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(A&&p.agent?p.agent:'Заказ '+p.name)}</b> ${p.state?`<span class="tag">${esc(p.state)}</span>`:''}${p.edited?' <span class="tag f">изменён вручную</span>':''}<div class="k">${A&&p.agent?'Заказ '+esc(p.name)+' · ':''}${esc((p.moment||'').slice(0,10).split('-').reverse().join('.'))} · ${p.items.length} поз.${A&&p.cur&&p.cur!='USD'?' · '+p.cur:''}</div></div><div style="text-align:right;white-space:nowrap">${A&&p.usd!=null?`<b>${fu(p.usd)}</b>`:''}<div class="k">${p.eta?'прибытие '+dmy(p.eta):'без даты'}</div></div></div></summary><div class="in">${p.items.map(i=>`<div class="r"><span style="overflow-wrap:anywhere">${esc(i.name)} <span class="k">${esc(i.code||'')}</span></span><span style="white-space:nowrap">× ${i.qty}${A&&i.usd!=null?` <span class="k">по ${fu(i.usd)}</span>`:''}${i.qty-i.wait>0?` <span class="k" style="color:var(--ok,#1a7f37)">принято ${Math.round((i.qty-i.wait)*100)/100}</span>`:''}${i.wait>0?` <span class="k">ждём ${i.wait}</span>`:''}</span></div>`).join('')}${cmtLine(p.cmt)}${A?`<div class="bar">${cmtBtn('po',p.id,p.cmt)}<button class="btn o sm" data-act="poedit" data-id="${esc(p.id)}">Изменить</button></div>`:''}</div></details>`};
 const feedBar=(st,S,extra)=>`<div class="bar"><input data-fd="${st}:q" placeholder="Поиск: номер, клиент или товар" value="${esc(S.q)}" style="flex:1;min-width:170px"></div><div class="bar"><input type="date" data-fd="${st}:from" value="${S.from}" style="width:auto" aria-label="С"><span class="k">—</span><input type="date" data-fd="${st}:to" value="${S.to}" style="width:auto" aria-label="По">${extra||''}</div>`;
@@ -4614,12 +4715,12 @@ document.addEventListener('click',async e=>{
   else if(a=='newcp')cpDialog(null,nid=>{if(f){o.cp_id=String(nid);draw()}});
   else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
-  else if(a=='savesale')run(async()=>{const p={...sf,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
+  else if(a=='savesale')run(async()=>{const {basis,...saleFields}=sf;const p={...saleFields,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
     const result=await api('/api/sale',p);toast(['Продажа №'+result.id+' сохранена',shipmentText(result.shipment),...(result.stockWarnings||[])].join(' · '));
     if(result.shipment?.state==='waiting')setTimeout(()=>{if(tab==='sale'&&!ui.so&&!sf.id&&!$('#dlg').open)loadFeed(true)},3000);sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
-  else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,contact_channel:s.contact_channel||"",date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
+  else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,basis:s.basis,contact_channel:s.contact_channel||"",date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0);refreshReceipt();}
   else if(a=='cancelsale'){sf=newSale();ui.so=false;draw()}
-  else if(a=='sfopen'){ui.so=true;draw();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
+  else if(a=='sfopen'){ui.so=true;draw();refreshReceipt();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
   else if(a=='sfclose'){ui.so=false;draw()}
   else if(a=='pfopen'){ui.po=true;draw()}
   else if(a=='pfclose'){ui.po=false;draw()}
