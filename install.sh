@@ -574,7 +574,7 @@ async function exchange(me,b){
     const rows=await all('/entity/expenseitem');
     put('hub_expenses',rows.filter(x=>uuidOK(x.id)&&!x.archived).map(x=>({id:x.id,name:x.name})));
   }
-  if(b.action==='retryDraft'&&!sendingDrafts)db.prepare("UPDATE hub_out SET error='',pending=0 WHERE k=? AND error!=''").run(b.k);
+  if(b.action==='retryDraft'&&!sendingDrafts)db.prepare("UPDATE hub_out SET error='' WHERE k=? AND error!=''").run(b.k);
   if(b.action==='run'){await exchangeTick();await sendDrafts()}
   if(b.action==='resolve'){
     if(exchanging)throw new Bad('Дождитесь завершения обмена');
@@ -621,7 +621,12 @@ async function hubReadMoney(){
 }
 // Record a draft seen during normal MoySklad polling. Do not overwrite local sales during a fetch.
 function observeDraft(r){
-  if(!uuidOK(r.syncId)||!hubCfg().on)return;
+  if(!uuidOK(r.syncId))return;
+  if(postedSale(r.syncId)){
+    db.prepare("UPDATE sale_delivery SET state='review',error='Отгрузка изменена в МойСкладе. Сверьте документ' WHERE dest='ms' AND uid=? AND remote=? AND state='sent' AND (stamp<? OR ?=0)").run(r.syncId,r.id,r.updated||'',r.applicable===false?0:1);
+    return;
+  }
+  if(!hubCfg().on)return;
   const job=db.prepare("SELECT * FROM sale_delivery WHERE dest='ms' AND uid=? AND remote=?").get(r.syncId,r.id);
   if(!job||job.stamp===r.updated||!r.updated||r.updated<job.stamp)return;
   const lines=r.positions?.rows||[];
@@ -667,7 +672,7 @@ function readDraftChanges(actor,inbound){
 // Optional new drafts only. Never post, cancel or pay an external document.
 db.exec(`CREATE TABLE IF NOT EXISTS hub_out(k TEXT PRIMARY KEY,kind TEXT,uid TEXT UNIQUE,remote TEXT,stamp TEXT,body TEXT,pending INTEGER DEFAULT 0,error TEXT DEFAULT '',t INTEGER)`);
 function draftData(k,c){
-  const [type,key]=k.split(':'),routing=saleConfig();
+  const [type,key]=k.split(':'),routing=c.purchaseRoute?{ms:true,org:c.purchaseRoute.org}:saleConfig();
   if(!routing.ms||!uuidOK(routing.org))deliveryIssue('Выберите организацию в обмене продажами');
   const payRow=type==='pay'?db.prepare('SELECT * FROM payments WHERE hub_id=?').get(key):null;
   const tab=payRow?({sale:'sales',purchase:'purchases',debt:'debts'})[payRow.kind]:'purchases';
@@ -690,6 +695,7 @@ function draftData(k,c){
       body.expenseItem=msRef('expenseitem',c.expense);
     }
   }else{
+    if(c.purchaseRoute)body.store=msRef('store',c.purchaseRoute.store);
     const stock=get('stock',[]);
     body.positions=db.prepare('SELECT * FROM purchase_items WHERE purchase_id=? ORDER BY id').all(d.id).map(i=>{
       const match=stock.filter(p=>ledgerNorm(p.n)===ledgerNorm(i.name));
@@ -702,16 +708,20 @@ function draftData(k,c){
 }
 let sendingDrafts=false;
 async function sendDrafts(){
-  const c=hubCfg();if(sendingDrafts||!c.on||!c.drafts||!saleConfig().ms)return;
+  const cfg=hubCfg(),legacy=cfg.on&&cfg.drafts&&saleConfig().ms;
+  if(sendingDrafts||(!legacy&&!supplyConfig().on))return;
   sendingDrafts=true;
   try{
     initKeys();
     const q=db.prepare("INSERT OR IGNORE INTO hub_out(k,uid,t) VALUES(?,?,0)");
-    for(const [kind,tab] of [['pay','payments'],['purchase','purchases']])
-      for(const d of db.prepare('SELECT hub_id FROM '+tab+' WHERE created>=?').all(c.since))q.run(kind+':'+d.hub_id,crypto.randomUUID());
+    if(legacy)for(const [kind,tab] of [['pay','payments'],['purchase','purchases']])
+      for(const d of db.prepare('SELECT hub_id FROM '+tab+' WHERE created>=?').all(cfg.since))q.run(kind+':'+d.hub_id,crypto.randomUUID());
     let n=0;
     for(const item of db.prepare('SELECT * FROM hub_out ORDER BY t').all()){
-      if(n>=8||encoded(c)!==encoded(hubCfg())||!saleConfig().ms)break;
+      if(n>=8||encoded(cfg)!==encoded(hubCfg()))break;
+      const route=db.prepare('SELECT * FROM order_routes WHERE k=?').get(item.k);
+      if(route?!sameRoute(route):!legacy)continue;
+      const c=route?{purchaseRoute:route,since:0}:cfg;
       if(item.error||db.prepare('SELECT 1 FROM hub_review WHERE k=?').get(item.k))continue;
       try{
         const {kind,body,total}=draftData(item.k,c),serialized=encoded(body);
@@ -727,7 +737,7 @@ async function sendDrafts(){
         if(!r&&item.pending)deliveryIssue('Создание не подтверждено. Проверьте МойСклад перед повтором');
         if(!r||r.description!==marker){
           if(r&&(!item.stamp||item.stamp!==r.updated))deliveryIssue('Изменено в МойСкладе. Сверьте документ');
-          if(encoded(c)!==encoded(hubCfg())||encoded(draftData(item.k,c).body)!==serialized)continue;
+          if((route?!sameRoute(route):encoded(c)!==encoded(hubCfg()))||encoded(draftData(item.k,c).body)!==serialized)continue;
           db.prepare('UPDATE hub_out SET pending=1,kind=?,t=? WHERE k=?').run(kind,Date.now(),item.k);
           r=await saleMS(path+(r?'/'+r.id:''),r?'PUT':'POST',{...body,description:marker,...(r?{}:{syncId:item.uid,externalCode:code})});
         }
@@ -842,6 +852,17 @@ db.exec(`CREATE TABLE IF NOT EXISTS sale_delivery(
  CREATE INDEX IF NOT EXISTS delivery_sale ON sale_delivery(sid,created);
  CREATE TABLE IF NOT EXISTS sale_requests(token TEXT PRIMARY KEY, actor INTEGER, sid INTEGER, hash TEXT);`);
 if(!db.prepare('pragma table_info(sales)').all().some(x=>x.name==='export_uid'))db.exec('ALTER TABLE sales ADD COLUMN export_uid TEXT');
+// Posting is a per-sale decision. Previous drafts and imports are never promoted.
+db.exec(`CREATE TABLE IF NOT EXISTS posted_sales(
+ uid TEXT PRIMARY KEY, org TEXT, store TEXT, walkIn TEXT, confirmed TEXT, attempted TEXT, number TEXT)`);
+const postedSale=uid=>db.prepare('SELECT * FROM posted_sales WHERE uid=?').get(uid);
+function shipmentStatus(uid){
+ if(!uid)return null;
+ const row=db.prepare("SELECT state,error FROM sale_delivery WHERE uid=? AND dest='ms'").get(uid);
+ if(!row)return null;
+ const posted=postedSale(uid);
+ return {...row,posted:!!posted,number:posted?.number||'',paused:!saleConfig().ms};
+}
 const saleConfig=()=>get('sale_delivery_config',{gs:false,ms:false,stores:{}});
 const deliveryIssue=message=>{throw new Bad(message)};
 // Once a SKU has a local movement, only the CRM journal changes its quantity.
@@ -933,10 +954,166 @@ db.exec(`CREATE TABLE IF NOT EXISTS supply_queue(
  receipt INTEGER PRIMARY KEY,uid TEXT NOT NULL UNIQUE,org TEXT NOT NULL,store TEXT NOT NULL,
  state TEXT NOT NULL,body TEXT,remote TEXT,error TEXT DEFAULT '',attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0)`);
 const supplyConfig=()=>get('supply_moscow',{on:false});
-const isMoscow=x=>uuidOK(x.id)&&!x.archived&&ledgerNorm(x.name)==='москва';
+const activeRef=x=>uuidOK(x.id)&&!x.archived&&!!String(x.name||'').trim();
+async function routeList(type,label){
+ try{
+  const rows=(await all('/entity/'+type)).filter(activeRef);
+  if(!rows.length)throw new Bad('МойСклад не вернул активные '+label+'. Проверьте права и архив.');
+  return rows;
+ }catch(e){if(e instanceof Bad)throw e;throw new Bad('Не удалось загрузить '+label+' из МойСклада. Проверьте доступ интеграции.')}
+}
+// The journal records intent before network I/O. Only a verified remote
+// result advances the local receipt and inventory in one SQLite transaction.
+db.exec(`CREATE TABLE IF NOT EXISTS order_routes(k TEXT PRIMARY KEY,org TEXT,store TEXT);
+CREATE TABLE IF NOT EXISTS receipt_versions(receipt INTEGER PRIMARY KEY,stamp TEXT);
+CREATE TABLE IF NOT EXISTS amendments(
+ token TEXT PRIMARY KEY,receipt INTEGER,kind TEXT,reason TEXT,actor INTEGER,at INTEGER,
+ delta TEXT,body TEXT,attempt INTEGER DEFAULT 0,done INTEGER DEFAULT 0,error TEXT DEFAULT '',remote TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_amend ON amendments(receipt) WHERE done=0;`);
+const checkpoint=(id,d)=>db.prepare('INSERT OR REPLACE INTO receipt_versions VALUES(?,?)').run(id,d.updated||'');
+const receiptJob=id=>db.prepare("SELECT * FROM supply_queue WHERE receipt=? AND state='sent'").get(id);
+function amend(u,b){
+ const j=receiptJob(+b.id);
+ if(!j||!sameRoute(j)||!['edit','cancel','return'].includes(b.kind)||!(/^[a-f0-9]{32}$/).test(b.token)||!str(b.reason,200).trim())throw new Bad('Проверьте склад, документ и причину');
+ if(db.prepare('SELECT 1 FROM amendments WHERE token=?').get(b.token))return {ok:1};
+ const doc=db.prepare('SELECT doc FROM goods_receipts WHERE id=?').get(j.receipt).doc;
+ const p=receiptOrder(doc,doc.startsWith('man-')),r=p.records.find(x=>x.id===j.receipt);
+ if(p.records.some(x=>x.changes.some(y=>!y.done))||b.version!==p.version||r.changes.length!==b.rev||r.changes.filter(x=>x.done===1).some(x=>x.kind==='cancel'||x.kind==='return'&&b.kind!=='return'))throw new Bad('Обновите журнал и проверьте операции');
+ const base=JSON.parse(j.body),stock=crmStock(),delta=[],positions=[];
+ if(!Array.isArray(b.qty)||b.qty.length!==r.lines.length||r.lines.length!==base.positions.length)throw new Bad('Проверьте строки');
+ r.lines.forEach((l,n)=>{
+  const pos=base.positions[n],i=p.items.find(x=>x.id===l.line),q=b.qty[n];
+  const prior=r.changes.filter(x=>x.done===1).reduce((s,x)=>x.kind==='return'?s-JSON.parse(x.delta)[n].change:s,0);
+  const available=invRound(l.qty-prior);
+  const next=b.kind==='cancel'?0:b.kind==='return'?invRound(available-q):q;
+  if(!i||!Number.isFinite(q)||q<0||invRound(q)!==q||next<0||b.kind==='edit'&&(!next||next>invRound(l.qty+i.qty-i.arrived))||l.qty!==pos.quantity)throw new Bad('Проверьте количество · '+l.name);
+  const change=invRound(next-available);
+  const matches=stock.filter(x=>x.key===l.sku);
+  if(matches.length!==1||matches[0].msId!==idOf(pos.assortment))throw new Bad('Проверьте связь товара · '+l.name);
+  delta.push({line:l.line,sku:l.sku,change,next});
+  if(b.kind==='edit'||b.kind==='return'&&q)positions.push({...pos,quantity:q});
+ });
+ if(!delta.some(x=>x.change))throw new Bad('Количество не изменилось');
+ checkStock(delta,stock);
+ const body=b.kind==='return'?{...base,externalCode:'smcrm-return-'+b.token,supply:msRef('supply',j.remote),
+  moment:new Date(Date.now()+10800000).toISOString().slice(0,19).replace('T',' '),description:'SM CRM · возврат по приёмке №'+j.receipt+' · '+b.token,positions}:
+  b.kind==='cancel'?{...base,applicable:false}:{...base,positions};
+ if(b.kind==='return')delete body.purchaseOrder;
+ db.prepare('INSERT INTO amendments(token,receipt,kind,reason,actor,at,delta,body) VALUES(?,?,?,?,?,?,?,?)').run(b.token,j.receipt,b.kind,str(b.reason,200),u.id,Date.now(),encoded(delta),encoded(body));
+ return {ok:1};
+}
+function checkStock(delta,stock){
+ for(const key of new Set(delta.map(x=>x.sku))){
+  const rows=stock.filter(x=>x.key===key);
+  if(rows.length!==1||invRound(rows[0].q+delta.reduce((s,x)=>s+(x.sku===key?x.change:0),0))<0)throw new Bad('Недостаточный остаток или изменилась карточка товара');
+ }
+}
+function matchesDoc(d,b,rows){
+ const sig=xs=>encoded(xs.map(x=>[idOf(x.assortment),x.quantity,x.price,x.discount||0]).sort());
+ return uuidOK(d.id)&&d.externalCode===b.externalCode&&d.description===b.description&&d.applicable===b.applicable&&
+ ['organization','agent','store','supply','purchaseOrder'].every(k=>idOf(d[k])===idOf(b[k]))&&
+ idOf(d.rate?.currency)===idOf(b.rate.currency)&&sig(rows)===sig(b.positions);
+}
+async function remoteLines(path){
+ const a=await saleMS(path+'/positions?limit=1000');
+ if(!Array.isArray(a.rows)||a.rows.length!==a.meta?.size)deliveryIssue('Проверьте позиции');
+ return a.rows;
+}
+let amending=false;
+async function flushAmend(){
+ if(amending||!supplyConfig().on)return;
+ const a=db.prepare("SELECT * FROM amendments WHERE done=0 AND error='' ORDER BY at LIMIT 1").get();
+ if(!a)return;
+ amending=true;
+ try{
+  const j=receiptJob(a.receipt),base=JSON.parse(j.body),target=JSON.parse(a.body),delta=JSON.parse(a.delta);
+  if(!sameRoute(j))deliveryIssue('Сменился склад');
+  const path='/entity/supply/'+j.remote,isReturn=a.kind==='return';
+  let d=await saleMS(path),rows=await remoteLines(path);
+  const stamp=db.prepare('SELECT stamp FROM receipt_versions WHERE receipt=?').get(j.receipt)?.stamp;
+  if(d.id!==j.remote)deliveryIssue('Изменился документ');
+  if(!a.attempt||isReturn){
+   if(!matchesDoc(d,base,rows)||(!isReturn&&(!stamp||d.updated!==stamp||d.returns?.length)))deliveryIssue('Приёмка изменилась или нет исходной версии. Сверьте с МойСкладом');
+  }
+  let result;
+  if(isReturn){
+   const list=await saleMS('/entity/purchasereturn?filter='+encodeURIComponent('externalCode='+target.externalCode)+'&limit=2');
+   if(list.meta?.size!==list.rows.length||list.rows.length>1)deliveryIssue('Проверьте дубли возврата');
+   result=list.rows[0];
+   if(result&&!a.attempt)deliveryIssue('Возврат уже существует');
+  }
+  if(!a.attempt){
+   const store=await saleMS('/entity/store/'+j.store);
+   if(!sameRoute(j))return;
+   if(!activeRef(store)||store.id!==j.store||store.name!==(supplyConfig().label||'Москва'))deliveryIssue('Проверьте выбранный склад');
+   checkStock(delta,crmStock());
+   db.prepare('UPDATE amendments SET attempt=1 WHERE token=?').run(a.token);
+   if(isReturn)result=await saleMS('/entity/purchasereturn','POST',target);
+   else{
+    await saleMS(path,'PUT',a.kind==='cancel'?{applicable:false}:{positions:target.positions});
+    d=await saleMS(path);rows=await remoteLines(path);
+   }
+  }
+  if(isReturn&&uuidOK(result?.id)){
+   const url='/entity/purchasereturn/'+result.id;
+   result=await saleMS(url);rows=await remoteLines(url);
+  }else if(!isReturn)result=d;
+  if(!result||!matchesDoc(result,target,rows)||!isReturn&&result.id!==j.remote)deliveryIssue('Изменение не подтверждено. Повторная запись заблокирована');
+  tx(()=>{
+   const stock=crmStock();checkStock(delta,stock);
+   const doc=db.prepare('SELECT doc FROM goods_receipts WHERE id=?').get(j.receipt).doc,manual=doc.startsWith('man-');
+   for(const l of delta){
+    if(!l.change)continue;
+    const x=stock.find(x=>x.key===l.sku),next=invRound(x.q+l.change);
+    invWrite(x,next,a.actor,'delivery',null,'Приёмка №'+j.receipt+' · '+a.reason);x.q=next;
+    if(isReturn)continue;
+    db.prepare('UPDATE goods_lines SET qty=? WHERE receipt=? AND line=?').run(l.next,j.receipt,l.line);
+    if(manual&&!isReturn)db.prepare('UPDATE ms_po_items SET wait=round(wait-?,6) WHERE doc=? AND id=?').run(l.change,doc,l.line);
+   }
+   if(!isReturn){
+   const done=receiptOrder(doc,manual).items.every(i=>i.arrived>=i.qty),status=done?'Получен':'В пути';
+   if(manual&&!isReturn)db.prepare('UPDATE ms_po SET state=?,stype=?,edited=1 WHERE id=?').run(status,done?'Successful':'Regular',doc);
+   else db.prepare('UPDATE purchases SET status=? WHERE id=?').run(status,+doc);
+    db.prepare('UPDATE supply_queue SET body=? WHERE receipt=?').run(a.body,j.receipt);
+    checkpoint(j.receipt,d);
+   }
+   db.prepare('UPDATE amendments SET done=1,remote=? WHERE token=?').run(result.id,a.token);
+  });
+ }catch(e){
+  db.prepare('UPDATE amendments SET error=? WHERE token=?').run(e instanceof Bad?e.message:'Нет подтверждения. Проверьте статус в МойСкладе',a.token);
+ }finally{amending=false}
+}
+
 let supplyBusy=false;
 async function supplySettings(u,b){
   if(u.role!=='owner')throw new Bad('Только владелец',403);
+  if(b.action==='amend')return amend(u,b);
+  if(b.action==='compareSupply'){
+   const j=receiptJob(+b.id);
+   if(!j||!sameRoute(j))throw new Bad('Выберите исходный склад');
+   const path='/entity/supply/'+j.remote,d=await saleMS(path),lines=await remoteLines(path);
+   const stamp=db.prepare('SELECT stamp FROM receipt_versions WHERE receipt=?').get(j.receipt)?.stamp;
+   if(d.id!==j.remote||!matchesDoc(d,JSON.parse(j.body),lines)||stamp&&stamp!==d.updated)
+    throw new Bad('Есть расхождения. Сверьте приёмку в МойСкладе. Записи не менялись');
+   return {ok:1};
+  }
+  if(b.action==='withdrawChange'){
+   if(amending)throw new Bad('Дождитесь окончания сверки');
+   const result=db.prepare("UPDATE amendments SET done=2 WHERE receipt=? AND done=0 AND attempt=0 AND error!=''").run(+b.id);
+   if(!result.changes)throw new Bad('Запрос уже отправлен или изменён. Проверьте журнал');
+   return {ok:1};
+  }
+  if(b.action==='amendCheck'){
+   if(!sameRoute(receiptJob(+b.id)||{}))throw new Bad('Выберите исходный склад');
+   db.prepare("UPDATE amendments SET error='' WHERE receipt=? AND done=0").run(+b.id);
+   return {ok:1};
+  }
+  if(b.action==='draftRetry'){
+    const j=db.prepare('SELECT * FROM hub_out WHERE k=?').get(String(b.key));
+    if(sendingDrafts||!j||!j.k.startsWith('purchase:')||!j.error)throw new Bad('Обновите список');
+    db.prepare("UPDATE hub_out SET error='' WHERE k=?").run(j.k);
+    return {ok:1};
+  }
   if(b.action==='retry'){
     if(supplyBusy)throw new Bad('Идёт проверка, повторите позже');
     const j=db.prepare('SELECT * FROM supply_queue WHERE receipt=?').get(+b.id);
@@ -945,18 +1122,17 @@ async function supplySettings(u,b){
     return {ok:1};
   }
   if(b.action==='off'){
-    put('supply_moscow',{on:false});return {ok:1};
+    put('supply_moscow',{...supplyConfig(),on:false});return {ok:1};
   }
   if(!['list','enable'].includes(b.action)||!TOKEN)throw new Bad('Проверьте подключение МойСклада');
-  const stores=(await all('/entity/store?filter=archived=false')).filter(isMoscow);
-  const orgs=(await all('/entity/organization?filter=archived=false')).filter(x=>uuidOK(x.id)&&!x.archived);
-  if(!stores.length||!orgs.length)throw new Bad('Нужны активный склад «Москва» и организация в МойСкладе');
+  const stores=await routeList('store','склады'),orgs=await routeList('organization','организации');
   const pick=x=>({id:x.id,name:x.name});
   if(b.action==='list')return {stores:stores.map(pick),orgs:orgs.map(pick)};
   const org=orgs.find(x=>x.id===b.org),store=stores.find(x=>x.id===b.store);
-  if(!org||!store)throw new Bad('Выберите организацию и склад «Москва»');
+  if(!org||!store||b.confirmStore!==store.name)throw new Bad('Подтвердите выбранный склад и организацию');
+  if(db.prepare("SELECT 1 FROM amendments WHERE done=0").get()&&(org.id!==supplyConfig().org||store.id!==supplyConfig().store))throw new Bad('Завершите сверку документов на прежнем складе');
   if(db.prepare("SELECT 1 FROM supply_queue WHERE state!='sent' AND (org!=? OR store!=?)").get(org.id,store.id))throw new Bad('Сначала сверьте незавершённые приёмки предыдущей организации и склада');
-  put('supply_moscow',{on:true,org:org.id,name:org.name,store:store.id});return {ok:1};
+  put('supply_moscow',{on:true,org:org.id,name:org.name,store:store.id,label:store.name,orders:b.orders==='on'});return {ok:1};
 }
 function sameRoute(j){
  const c=supplyConfig();return c.on&&j.store===c.store&&j.org===c.org;
@@ -985,6 +1161,8 @@ function supplyData(j){
    store:msRef('store',j.store),agent:msRef('counterparty',cp[0].ms_id),rate:{currency:msRef('currency',cur[0])},positions};
  if(p.hub_id){
    const link=db.prepare("SELECT remote FROM hub_out WHERE k=? AND kind='purchaseorder'").get('purchase:'+p.hub_id);
+   const route=db.prepare('SELECT * FROM order_routes WHERE k=?').get('purchase:'+p.hub_id);
+   if(route&&(!sameRoute(route)||!link?.remote||db.prepare('SELECT 1 FROM hub_review WHERE k=?').get(route.k)||db.prepare('SELECT body FROM hub_out WHERE k=?').get(route.k)?.body!==encoded(draftData(route.k,{purchaseRoute:route,since:0}).body)||db.prepare('SELECT error FROM hub_out WHERE k=?').get(route.k)?.error))deliveryIssue('Сначала проверьте отправку заказа поставщику, затем повторите приёмку');
    if(link?.remote)body.purchaseOrder=msRef('purchaseorder',link.remote);
  }
  return body;
@@ -997,6 +1175,11 @@ async function flushSupplies(){
   if(!j)return;
   try{
    if(!sameRoute(j))deliveryIssue('Склад или организация изменились');
+   if(db.prepare("SELECT 1 FROM goods_receipts g JOIN purchases p ON g.doc=CAST(p.id AS TEXT) JOIN order_routes o ON o.k='purchase:'||p.hub_id WHERE g.id=?").get(j.receipt)){
+    if(sendingDrafts)return;
+    await sendDrafts();
+    if(!sameRoute(j))return;
+   }
    const path='/entity/supply',code='smcrm-'+j.uid;
    const result=await saleMS(path+'?filter='+encodeURIComponent('externalCode='+code)+'&limit=2');
    if(!Array.isArray(result.rows)||result.meta?.size!==result.rows.length||result.rows.length>1)deliveryIssue('Проверьте поиск приёмки');
@@ -1004,20 +1187,23 @@ async function flushSupplies(){
    if(!doc){
      if(body)deliveryIssue('Проверьте приёмку в МойСкладе. Повторное создание заблокировано');
      const store=await saleMS('/entity/store/'+j.store);
-     if(!isMoscow(store)||store.id!==j.store)deliveryIssue('Склад «Москва» изменён или недоступен');
+     if(!activeRef(store)||store.id!==j.store||store.name!==(supplyConfig().label||'Москва'))deliveryIssue('Выбранный склад изменён или недоступен');
      if(!sameRoute(j))return;
      body=supplyData(j);
      const claim=db.prepare("UPDATE supply_queue SET body=? WHERE receipt=? AND body IS NULL AND state='waiting'").run(JSON.stringify(body),j.receipt);
      if(!claim.changes)return;
      doc=await saleMS(path,'POST',body);
    }
-   if(!body||!uuidOK(doc.id)||doc.externalCode!==code||!doc.applicable||doc.description!==body.description||
+   if(!body||idOf(doc.purchaseOrder)!==idOf(body.purchaseOrder)||!uuidOK(doc.id)||doc.externalCode!==code||!doc.applicable||doc.description!==body.description||
       ['store','organization','agent'].some(k=>idOf(doc[k])!==idOf(body[k]))||idOf(doc.rate?.currency)!==idOf(body.rate.currency))
      deliveryIssue('Сверьте склад, поставщика и проведение приёмки');
    const details=await saleMS(path+'/'+doc.id+'/positions?limit=1000');
    const signature=rows=>JSON.stringify(rows.map(x=>[idOf(x.assortment),x.quantity,x.price]).sort());
    if(!Array.isArray(details.rows)||details.meta?.size!==details.rows.length||signature(details.rows)!==signature(body.positions))deliveryIssue('Сверьте состав приёмки в МойСкладе');
-   db.prepare("UPDATE supply_queue SET state='sent',remote=?,error='' WHERE receipt=?").run(doc.id,j.receipt);
+   tx(()=>{
+    db.prepare("UPDATE supply_queue SET state='sent',remote=?,error='' WHERE receipt=?").run(doc.id,j.receipt);
+    checkpoint(j.receipt,doc);
+   });
   }catch(e){
    const review=e instanceof Bad||j.attempts>=5;
    db.prepare('UPDATE supply_queue SET attempts=attempts+1,state=?,error=?,due=? WHERE receipt=?').run(review?'review':'waiting',e instanceof Bad?e.message:'Нет ответа от МойСклада',Date.now()+10000*2**j.attempts,j.receipt);
@@ -1026,12 +1212,17 @@ async function flushSupplies(){
 }
 
 function receiptHistory(doc){
+  const changes=new Map();
+  for(const v of db.prepare('SELECT receipt,kind,done,reason,error,at,actor,delta,attempt FROM amendments ORDER BY at').all()){
+   if(!changes.has(v.receipt))changes.set(v.receipt,[]);
+   changes.get(v.receipt).push(v);
+  }
   const history=new Map();
   const rows=db.prepare('SELECT r.doc,r.id,r.at,r.note,u.name actor,l.line,l.sku,l.name,l.qty,q.state,q.error,q.body IS NOT NULL pending FROM goods_receipts r JOIN goods_lines l ON l.receipt=r.id LEFT JOIN users u ON u.id=r.actor LEFT JOIN supply_queue q ON q.receipt=r.id '+(doc?'WHERE r.doc=? ':'')+'ORDER BY r.id DESC,l.id').all(...(doc?[doc]:[]));
   for(const {doc,id,at,note,actor,state,error,pending,...line} of rows){
     if(!history.has(doc))history.set(doc,[]);
     const records=history.get(doc);
-    if(records.at(-1)?.id!==id)records.push({id,at,note,actor,state,error,pending,lines:[]});
+    if(records.at(-1)?.id!==id)records.push({id,at,note,actor,state,error,pending,changes:changes.get(id)||[],lines:[]});
     records.at(-1).lines.push(line);
   }
   return history;
@@ -1077,6 +1268,7 @@ function receiveGoods(u,b){
       return {id:prior.id};
     }
     const p=receiptOrder(doc,manual);
+    if(p.records.some(r=>r.changes.some(a=>!a.done)))throw new Bad('Завершите сверку приёмки');
     if(!p.openForReceipt||p.version!==b.version)throw new Bad('Заказ изменился. Обновите страницу и проверьте остаток',409);
     const id=Number(db.prepare('INSERT INTO goods_receipts(doc,token,payload,at,actor,note) VALUES(?,?,?,?,?,?)').run(doc,b.token,payload,Date.now(),u.id,str(b.note,300)).lastInsertRowid);
     const used=new Set(),stockChanged=new Set(),stock=crmStock();
@@ -1142,12 +1334,15 @@ function saleNames(lines){
   return lines;
 }
 
-function enqueueSale(id,event){
+function enqueueSale(id,event,fromCRM=false){
   const c=saleConfig();
   const s=db.prepare(`SELECT s.*,c.name customer,u.name seller FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?`).get(id);
   if(!s)return;
   if(event==='new'&&(c.gs||c.ms)){
     s.export_uid=crypto.randomUUID();
+    if(c.ms&&c.post&&fromCRM){
+     db.prepare('INSERT INTO posted_sales(uid,org,store,walkIn) VALUES(?,?,?,?)').run(s.export_uid,c.org,c.stores[s.city]||'',c.walkIn||'');
+    }
     db.prepare('UPDATE sales SET export_uid=? WHERE id=?').run(s.export_uid,id);
   }
   if(!s.export_uid)return;
@@ -1181,6 +1376,7 @@ async function saleMS(path,method='GET',body){
   return r.json();
 }
 async function sendDemand(job,s,c){
+  const posted=postedSale(job.uid);
   const path='/entity/demand',code='smcrm-'+job.uid;
   const existing=await saleMS(path+'?filter='+encodeURIComponent('syncId='+job.uid)+'&limit=2');
   if(!Array.isArray(existing.rows)||existing.meta?.size!==existing.rows.length||existing.rows.length>1)deliveryIssue('Нужна сверка идентификатора отгрузки');
@@ -1193,9 +1389,11 @@ async function sendDemand(job,s,c){
     return {};
   }
   const marker='SM CRM №'+s.id+' · '+job.uid+' · v'+job.revision;
-  if(doc&&doc.description===marker&&doc.applicable===false&&doc.updated&&doc.sum===Math.round(s.total*100))return {remote:doc.id,stamp:doc.updated};
-  if(doc&&(doc.applicable!==false||!job.stamp||doc.updated!==job.stamp))deliveryIssue('Отгрузка проведена или менялась вне CRM. Нужна сверка');
+  if(!posted&&doc&&doc.description===marker&&doc.applicable===false&&doc.updated&&doc.sum===Math.round(s.total*100))return {remote:doc.id,stamp:doc.updated};
+  if(!posted&&doc&&(doc.applicable!==false||!job.stamp||doc.updated!==job.stamp))deliveryIssue('Отгрузка проведена или менялась вне CRM. Нужна сверка');
   const store=c.stores[s.city];
+  if(posted&&(posted.org!==c.org||posted.store&&posted.store!==store||!s.cp&&posted.walkIn&&posted.walkIn!==c.walkIn))deliveryIssue('Изменились организация, склад или розничный покупатель. Сверьте настройки');
+  if(posted&&db.prepare('SELECT 1 FROM inv_missed WHERE sid=?').get(s.id))deliveryIssue('Не все товары списаны в CRM. Проверьте карточки');
   if(!uuidOK(store))deliveryIssue('Выберите склад для города продажи');
   const agent=s.cp?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(s.cp)?.ms_id:c.walkIn;
   if(!uuidOK(agent))deliveryIssue(s.cp?'У клиента нет связи с МойСкладом':'Не выбран покупатель для анонимной продажи');
@@ -1209,7 +1407,22 @@ async function sendDemand(job,s,c){
     const p=found[0];return {quantity:i.qty,price:Math.round(i.price*100),assortment:msRef(p.msType,p.msId)};
   });
   const data={organization:msRef('organization',c.org),agent:msRef('counterparty',agent),store:msRef('store',store),
-    applicable:false,moment:s.date+' '+s.time,description:marker,rate:{currency:msRef('currency',currencies[0])},positions};
+    applicable:!!posted,moment:s.date+' '+s.time,description:marker,rate:{currency:msRef('currency',currencies[0])},positions};
+  if(posted){
+    const local=crmStock(),moves=db.prepare('SELECT k,qty FROM inv_lines WHERE sid=?').all(s.id);
+    const expected=new Map();
+    for(const pos of positions){
+      const sku=idOf(pos.assortment);
+      expected.set(sku,invRound((expected.get(sku)||0)+pos.quantity));
+    }
+    for(const move of moves){
+      const rows=local.filter(x=>x.key===move.k);
+      if(rows.length!==1||expected.get(rows[0].msId)!==invRound(move.qty))deliveryIssue('Состав отгрузки отличается от списания в CRM');
+      expected.delete(rows[0].msId);
+    }
+    if(expected.size)deliveryIssue('Проверьте списание в CRM');
+    return postShipment(job,c,path,doc,{...data,syncId:job.uid,externalCode:code},posted,Math.round(s.total*100));
+  }
   if(!doc)Object.assign(data,{syncId:job.uid,externalCode:code});
   if(!saleConfig().ms||!db.prepare('SELECT 1 FROM sale_delivery WHERE uid=? AND dest=? AND revision=?').get(job.uid,job.dest,job.revision))return {remote:job.remote,stamp:job.stamp,skip:true};
   if(!doc)db.prepare('UPDATE sale_delivery SET pending=1 WHERE uid=? AND dest=?').run(job.uid,job.dest);
@@ -1218,6 +1431,37 @@ async function sendDemand(job,s,c){
   if(!uuidOK(r.id)||r.syncId!==job.uid||r.applicable!==false||r.description!==marker||!r.updated)throw Error('ack');
   return {remote:r.id,stamp:r.updated};
 }
+// Persist the proposed body before writing. A timeout can trigger a readback,
+// never another blind create. A changed external version requires owner review.
+async function postShipment(job,c,path,doc,target,link,total){
+ const demandOK=(d,b,rows)=>d.syncId===job.uid&&d.moment?.slice(0,19)===b.moment&&matchesDoc(d,b,rows);
+ const current=()=>encoded(saleConfig())===encoded(c)&&db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND uid=? AND revision=? AND state='waiting'").get(job.uid,job.revision);
+ const verify=async d=>{
+   if(!uuidOK(d?.id)||job.remote&&job.remote!==d.id||!d.updated||d.sum!==total||!demandOK(d,target,await remoteLines(path+'/'+d.id)))deliveryIssue('Сверьте проведение, сумму и позиции отгрузки');
+   db.prepare('UPDATE posted_sales SET confirmed=?,attempted=NULL,number=? WHERE uid=?').run(encoded(target),str(d.name,80),job.uid);
+   return {remote:d.id,stamp:d.updated};
+ };
+ if(doc){
+   if(link.confirmed===encoded(target)&&!link.attempted&&doc.updated===job.stamp)return verify(doc);
+   if(link.attempted===encoded(target)&&doc.description===target.description)return verify(doc);
+   if(!link.confirmed||link.attempted||doc.updated!==job.stamp||doc.id!==job.remote||
+     !demandOK(doc,JSON.parse(link.confirmed),await remoteLines(path+'/'+doc.id)))
+     deliveryIssue('Отгрузка изменилась в МойСкладе. Нужна сверка владельца');
+ }else if(link.attempted||link.confirmed)deliveryIssue('Проверьте отгрузку. Повторное создание заблокировано');
+ if(doc){
+   const live=await saleMS(path+'/'+doc.id);
+   if(live.id!==doc.id||live.updated!==job.stamp||live.applicable!==true||live.syncId!==job.uid)deliveryIssue('Изменения в МойСкладе. Нужна сверка');
+ }
+ if(!current())return {skip:true};
+ tx(()=>{
+   db.prepare('UPDATE posted_sales SET attempted=?,store=?,walkIn=? WHERE uid=?').run(encoded(target),idOf(target.store),c.walkIn||'',job.uid);
+   db.prepare("UPDATE sale_delivery SET pending=1 WHERE uid=? AND dest='ms'").run(job.uid);
+ });
+ const {syncId,externalCode,...fields}=target;
+ const response=await saleMS(path+(doc?'/'+doc.id:''),doc?'PUT':'POST',doc?fields:target);
+ return verify(response);
+}
+
 const runningDest=new Set();
 async function flushSales(dest){
   if(runningDest.has(dest))return;
@@ -1247,12 +1491,13 @@ async function deliverySettings(me,b){
   if(b?.action==='catalog'){
     const data={};
     for(const name of ['organization','store']){
-      const list=await all('/entity/'+name+'?filter=archived=false');
+      const list=await routeList(name,name==='store'?'склады':'организации');
       data[name]=list.filter(x=>uuidOK(x.id)&&!x.archived).map(x=>({id:x.id,name:x.name}));
     }
     put('sale_catalog',data);
   }else if(b?.action==='save'){
-    const next={...c,gs:!!b.gs,ms:!!b.ms};
+    const next={...c,gs:!!b.gs,ms:!!b.ms,post:b.post===true};
+    if(next.post&&!next.ms)throw new Bad('Включите МойСклад для автопроведения');
     if(next.ms){
       const cat=get('sale_catalog',{});
       if(!TOKEN||!cat.organization?.some(x=>x.id===b.org))throw new Bad('Загрузите справочники и выберите организацию');
@@ -1274,15 +1519,16 @@ async function deliverySettings(me,b){
       if(c.target&&c.target!==r.sheetId)throw new Bad('Другая таблица. Проверьте назначение экспорта');
     }
     if(JSON.stringify(saleConfig())!==JSON.stringify(c))throw new Bad('Настройки уже изменились. Откройте заново',409);
+    if(next.post&&!next.walkIn)throw new Bad('Выберите розничного покупателя для продаж без клиента');
     put('sale_delivery_config',next);
   }else if(b?.action==='retry'){
     if(!['ms','gs'].includes(b.dest)||!uuidOK(b.uid))throw new Bad('Проверьте запись');
-    db.prepare("UPDATE sale_delivery SET state='waiting',pending=CASE WHEN state='review' THEN 0 ELSE pending END,attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
+    db.prepare("UPDATE sale_delivery SET state='waiting',attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
   }
   const {url,target,...config}=saleConfig();
   return {config,cat:get('sale_catalog',{}),cities:routeCities,google:!!gpCfg().url,token:!!TOKEN,
     counts:db.prepare('SELECT dest,state,COUNT(*) n FROM sale_delivery GROUP BY dest,state').all(),
-    jobs:db.prepare("SELECT uid,dest,sid,state,attempts,error,touched,remote,pending FROM sale_delivery ORDER BY state='sent',touched DESC LIMIT 60 OFFSET ?").all(Math.max(0,parseInt(b?.offset,10)||0))};
+    jobs:db.prepare("SELECT uid,dest,sid,state,attempts,error,touched,remote,pending,CASE WHEN dest='ms' THEN EXISTS(SELECT 1 FROM posted_sales p WHERE p.uid=sale_delivery.uid) ELSE 0 END posted FROM sale_delivery ORDER BY state='sent',touched DESC LIMIT 60 OFFSET ?").all(Math.max(0,parseInt(b?.offset,10)||0))};
 }
 
 function gpPayload(day){const d=db.prepare('SELECT * FROM gs_days WHERE day=?').get(day);if(!d)return null;
@@ -1672,7 +1918,7 @@ function salesFeed(u,q){
   const msRows={},apRows={};
   if(msIds.length){const rows=db.prepare(`SELECT * FROM ms_docs WHERE id IN (${qs(msIds)})`).all(...msIds),it=group('ms_items','doc',msIds);rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];if(!adm){delete o.cash}msRows[r.id]=o})}
   if(apIds.length){const rows=db.prepare(`SELECT X.*,c.name cp_name,us.name user_name,${PAID('sale')} paid FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN users us ON us.id=X.user_id WHERE X.id IN (${qs(apIds)})`).all(...apIds),it=group('sale_items','sale_id',apIds),py=paysOf('sale',apIds);
-    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];apRows[r.id]=o})}
+    rows.forEach(r=>{const o={...r};o.items=it[r.id]||[];o.pays=py[r.id]||[];o.shipment=shipmentStatus(r.export_uid);apRows[r.id]=o})}
   const out=page.map(x=>x.src=='ms'?{src:'ms',...msRows[x.id]}:{src:'app',...apRows[+x.id]}).filter(x=>x.id!=null);
   cmtAttach('ms',out.filter(r=>r.src=='ms'));cmtAttach('sale',out.filter(r=>r.src=='app'));
   return {total,rows:out};
@@ -2300,7 +2546,8 @@ function dataFor(u){
   if(adm){d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
-  if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.manualOrders=manualOrders();d.supplyRoute=supplyConfig();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
+  if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.manualOrders=manualOrders();d.supplyRoute=supplyConfig();
+  d.purchaseSync=db.prepare("SELECT p.id,p.inv_no,h.k,h.remote,h.error,h.pending FROM hub_out h JOIN purchases p ON h.k='purchase:'||p.hub_id ORDER BY p.id DESC LIMIT 200").all();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
   if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.balanceConflicts=get('date_conflicts',{}).days||[];d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
   if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last,desk FROM users ORDER BY id').all().map(x=>({...x}));
   workData(d);return d;
@@ -2352,7 +2599,7 @@ function saveSale(u,b,wrap=tx){
     }
     if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
     const stockWarnings=invSale(sid,id?'edit':'new',u.id);
-    enqueueSale(sid,id?'edit':'new');
+    enqueueSale(sid,id?'edit':'new',wrap===tx);
     return {id:sid,stockWarnings};
   });
 }
@@ -2392,6 +2639,13 @@ function savePurchase(u,b,wrap=tx){
     if(!id){
       let paid=num(b.paid);if(!Number.isFinite(paid))paid=0;paid=r2(Math.min(Math.max(paid,0),total));
       if(paid>0)db.prepare('INSERT INTO payments(kind,ref,date,amount,method,note,user_id,created) VALUES(?,?,?,?,?,?,?,?)').run('purchase',pid,date,paid,'','При заказе',u.id,Date.now());
+    }
+    const sc=supplyConfig();
+    if(!id&&sc.on&&sc.orders&&token){
+     const key=crypto.randomUUID().replaceAll('-','');
+     db.prepare('UPDATE purchases SET hub_id=? WHERE id=?').run(key,pid);
+     db.prepare('INSERT INTO order_routes VALUES(?,?,?)').run('purchase:'+key,sc.org,sc.store);
+     db.prepare('INSERT INTO hub_out(k,uid,t) VALUES(?,?,0)').run('purchase:'+key,crypto.randomUUID());
     }
     if(token)db.prepare('INSERT INTO order_requests VALUES(?,?,?)').run(token,hash,pid);
     return {id:pid};
@@ -2464,6 +2718,7 @@ function del(u,b){
     if(t=='purchase'){
       const p=db.prepare('SELECT * FROM purchases WHERE id=?').get(id);if(!p)throw new Bad('Не найдено',404);
       lockOrder(id);
+      if(db.prepare('SELECT 1 FROM hub_out WHERE k=?').get('purchase:'+p.hub_id))throw new Bad('Заказ связан с МойСкладом. Сначала сверьте документ');
       tx(()=>{db.prepare('UPDATE order_requests SET pid=NULL WHERE pid=?').run(id);db.prepare('DELETE FROM purchase_items WHERE purchase_id=?').run(id);db.prepare("DELETE FROM payments WHERE kind='purchase' AND ref=?").run(id);db.prepare('DELETE FROM purchases WHERE id=?').run(id)});
       if(p.file_id)try{unlinkSync(DIR+'/files/'+p.file_id)}catch{}
     }else if(t=='move'){const m=db.prepare('SELECT * FROM cash_moves WHERE id=?').get(id);if(!m)throw new Bad('Не найдено',404);if(db.prepare("SELECT 1 FROM shifts WHERE day=? AND place=? AND status='closed'").get(m.day,m.place))throw new Bad('Смена закрыта, удалить нельзя');db.prepare('DELETE FROM cash_moves WHERE id=?').run(id)
@@ -2609,7 +2864,12 @@ http.createServer(async(q,s)=>{
     if(p=='/api/inventory'&&POST)return j(200,inventory(me,await json(q)));
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
-    if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
+    if(p=='/api/sale'&&POST){
+      const result=saveSale(me,await json(q));
+      dispatchSales();
+      const row=db.prepare('SELECT export_uid FROM sales WHERE id=?').get(result.id);
+      return j(200,{...result,shipment:shipmentStatus(row?.export_uid)});
+    }
     if(p=='/api/supply-settings'&&POST)return j(200,await supplySettings(me,await json(q)));
     if(p=='/api/receive'&&POST)return j(200,receiveGoods(me,await json(q)));
     if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
@@ -2690,6 +2950,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
+setInterval(()=>flushAmend().catch(()=>console.error('Ошибка сверки приёмок')),7000);
 setInterval(()=>flushSupplies().catch(()=>console.error('Ошибка очереди приёмок')),5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
 sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
@@ -3048,17 +3309,47 @@ const rcSum=(p,k)=>rcQty(p.items.reduce((s,i)=>s+i[k],0));
 const rcSupplier=p=>p.cp_name||p.agent||'Без поставщика';
 const rcNo=p=>p.inv_no||p.name||String(p.id);
 const rcButton=p=>p.openForReceipt?`<button class="btn sm" data-act="receive" data-doc="${esc(p.id)}">Принять товар</button>`:'';
+const routeTitle=()=>D.supplyRoute?.on?'МойСклад · '+(D.supplyRoute.label||'Москва'):'МойСклад';
+function revisionButtons(p,r){
+ if(r.state!=='sent')return '';
+ const pending=r.changes.find(x=>!x.done),owner=D.me.role==='owner'&&D.supplyRoute?.on;
+ const log=r.changes.map(x=>`<p class="k">${new Date(x.at).toLocaleString('ru-RU')} · ${esc(({edit:'Исправление',cancel:'Отмена',return:'Возврат'})[x.kind])} · ${esc(x.reason)} · ${esc(JSON.parse(x.delta).filter(l=>l.change).map(l=>(r.lines.find(i=>i.line===l.line)?.name||'')+' '+(l.change>0?'+':'')+l.change).join(', '))} · ${x.done===2?'Отозвано':x.done?'Подтверждено':esc(x.error||'В очереди')}</p>`).join('');
+
+ if(!owner||r.changes.some(x=>x.kind==='cancel'&&x.done===1))return log;
+ if(pending)return log+(pending.error?`<button class="btn sm o" data-act="amend-check" data-id="${r.id}">Сверить повторно</button>${!pending.attempt?`<button class="btn sm o" data-act="withdraw-change" data-id="${r.id}">Отозвать неотправленную правку</button>`:''}`:'');
+ return log+`<button class="btn sm o" data-act="compare-supply" data-id="${r.id}">Сверить с МойСкладом</button>`+'<div class="bar">'+Object.entries({edit:'Исправить количество',return:'Вернуть поставщику',cancel:'Отменить приёмку'}).filter(([k])=>!r.changes.length||k==='return'||!r.changes.some(x=>x.kind==='return'&&x.done===1)).map(([k,v])=>`<button class="btn sm o" data-act="amend" data-kind="${k}" data-id="${r.id}">${v}</button>`).join('')+'</div>';
+}
+function revise(id,kind){
+ const p=receivingOrders().find(x=>x.records.some(r=>r.id===id)),r=p.records.find(x=>x.id===id);
+ const token=newSale().requestId;
+ const available=r.lines.map((l,n)=>Number((l.qty+r.changes.reduce((s,x)=>x.kind==='return'&&x.done===1?s+JSON.parse(x.delta)[n].change:s,0)).toFixed(6)));
+ dlg(({edit:'Новое количество',return:'Сколько вернуть',cancel:'Отменить приёмку'})[kind]+' · №'+id,
+ `<p>${esc(routeTitle())} · ${esc(rcSupplier(p))}</p>
+ ${r.lines.map((l,n)=>`<label>${esc(l.name)} · доступно ${available[n]}<input required type="number" step="0.000001" min="${kind==='edit'?'0.000001':'0'}" name="q${n}" value="${kind==='edit'?l.qty:0}" ${kind==='cancel'?'readonly':''} ${kind==='return'?'max="'+available[n]+'"':''}></label>`).join('')}
+ <label>Причина<input required maxlength="200" name="reason"></label>
+ <p>После подтверждения МойСклада изменятся остатки CRM. Возврат не создаёт новую поставку. Расчёты с поставщиком проверьте отдельно.</p><p id="amError" class="w"></p>`,async f=>{
+ try{
+  await api('/api/supply-settings',{action:'amend',kind,id,token,rev:r.changes.length,version:p.version,reason:f.reason,qty:r.lines.map((_,i)=>Number(f['q'+i]))});
+  await load();toast('Проверьте результат в журнале');
+ }catch(e){$('#amError').textContent=e.message;throw e}
+ },'Подтвердить в обеих системах');
+}
+
 function supplyBar(){
  const c=D.supplyRoute,owner=D.me.role==='owner';
  const jobs=receivingOrders().flatMap(p=>p.records).filter(r=>r.state&&r.state!=='sent');
- return `<section class="card"><div class="bar" style="justify-content:space-between"><b>МойСклад · Москва</b>${owner?`<button class="btn sm o" data-act="supply-config">${c?.on?'Приостановить':'Настроить'}</button>`:''}</div>
- <div class="k">${c?.on?'Автопроведение новых приёмок · '+esc(c.name):'Передача выключена. Товар поступает только в CRM.'}</div>
- ${jobs.length?`<p class="w">Без подтверждения · ${jobs.length}. Сначала проверьте журнал. <button class="btn sm o" data-act="supply-refresh">Обновить статус</button></p>`:''}</section>`;
+ return `<section class="card"><div class="bar" style="justify-content:space-between"><b>${esc(routeTitle())}</b>${owner?`<button class="btn sm o" data-act="supply-config">${c?.on?'Приостановить':'Настроить'}</button>`:''}</div>
+ <div class="k">${c?.on?'Автопроведение новых приёмок · '+esc(c.name)+(c.orders?' · новые заказы отправляются как черновики':''):'Передача выключена. Товар поступает только в CRM.'}</div>
+ <button class="btn sm o" data-act="supply-refresh">Обновить статус</button>
+ ${D.purchaseSync?.length?`<details><summary>Заказы в МойСкладе · ${D.purchaseSync.length}</summary>${D.purchaseSync.map(j=>`<div class="r"><b>№${esc(j.inv_no||j.id)}</b><span>${esc(j.error||(j.pending?'Отправка':j.remote?'Черновик отправлен':'Ожидает отправки'))}</span>${owner&&j.error?`<button data-act="draft-retry" data-key="${esc(j.k)}" class="btn sm o">Проверить</button>`:''}</div>`).join('')}</details>`:''}
+ ${jobs.length?`<p class="w">Без подтверждения · ${jobs.length}. Сначала проверьте журнал.</p>`:''}</section>`;
 }
 function supplyStatus(r){
  if(!r.state)return '<span class="k">Только CRM</span>';
- if(r.state==='sent')return '<span class="g">Проведено · Москва</span>';
- return `<span class="w">${r.state==='review'?'Нужна сверка':'В очереди'} · Москва</span>`;
+ if(r.changes.some(x=>!x.done))return '<span class="w">Изменение · проверьте журнал</span>';
+ if(r.changes.some(x=>x.kind==='cancel'&&x.done===1))return '<span class="k">Отменено</span>';
+ if(r.state==='sent')return '<span class="g">Подтверждено МойСкладом</span>';
+ return `<span class="w">${r.state==='review'?'Нужна сверка':'В очереди'} · МойСклад</span>`;
 }
 async function setupSupply(){
  const path='/api/supply-settings';
@@ -3067,12 +3358,15 @@ async function setupSupply(){
   await api(path,{action:'off'});await load();return;
  }
  const {stores,orgs}=await api(path,{action:'list'});
- const choices=xs=>(xs.length>1?'<option value="">Выберите</option>':'')+xs.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} · ${esc(x.id.slice(-8))}</option>`).join('');
- dlg('МойСклад · Москва',`<label>Организация<select name="org" required>${choices(orgs)}</select></label>
+ const choices=xs=>'<option value="">Выберите</option>'+xs.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} · ${esc(x.id.slice(-8))}</option>`).join('');
+ dlg('Передача в МойСклад',`<label>Организация<select name="org" required>${choices(orgs)}</select></label>
  <label>Склад<select name="store" required>${choices(stores)}</select></label>
- <p>Каждая новая партия будет проведена в МойСкладе и увеличит остаток. Вручную дублировать приёмку не нужно. Очередь возобновится, старые приёмки без очереди останутся в CRM.</p>
+ <label><input type="checkbox" name="orders"> Отправлять новые заказы из формы закупки как черновики</label>
+ <p>Выберите склад, куда поступает товар в Москве. Каждая новая партия будет проведена в МойСкладе и увеличит остаток. Вручную дублировать приёмку не нужно. Очередь возобновится, старые приёмки без очереди останутся в CRM.</p>
  <p id="routeError" class="w" role="alert"></p>`,async f=>{
-  try{await api(path,{...f,action:'enable'});await load();toast('Автоприёмка включена')}
+  const confirmStore=stores.find(s=>s.id===f.store)?.name;
+  if(!confirm('Подтвердить склад «'+confirmStore+'» для '+orgs.find(o=>o.id===f.org)?.name+'?'))throw Error();
+  try{await api(path,{...f,confirmStore,action:'enable'});await load();toast('Автоприёмка включена')}
   catch(e){$('#routeError').textContent=e.message;throw e}
  },'Включить автопроведение');
 }
@@ -3084,7 +3378,7 @@ function receiptView(){
  const history=docs.flatMap(p=>p.records.map(r=>({p,r}))).sort((a,b)=>b.r.id-a.r.id);
  return `${supplyBar()}<div class="bar" style="margin-top:16px"><input style="flex:1;min-width:180px" data-flt="receipt" aria-label="Поиск заказов" placeholder="Поставщик, товар или номер заказа" value="${esc(flt.receipt||'')}">
  <button class="btn sm o" data-act="rcview">${ui.rcHistory?'Ожидают · '+open.length:'Журнал · '+history.length}</button></div>
- ${ui.rcHistory?`<h3>Проведённые приёмки · ${history.length}</h3>${history.map(({p,r})=>`<details class="card"><summary><b>№${r.id} · ${esc(rcSupplier(p))}</b> · ${rcQty(r.lines.reduce((s,i)=>s+i.qty,0))} шт.<div class="k">Заказ №${esc(rcNo(p))} · ${new Date(r.at).toLocaleString('ru-RU')} · ${esc(r.actor)}</div>${supplyStatus(r)}</summary>
+ ${ui.rcHistory?`<h3>Проведённые приёмки · ${history.length}</h3>${history.map(({p,r})=>`<details class="card"><summary><b>№${r.id} · ${esc(rcSupplier(p))}</b> · ${rcQty(r.lines.reduce((s,i)=>s+i.qty,0))} шт.<div class="k">Заказ №${esc(rcNo(p))} · ${new Date(r.at).toLocaleString('ru-RU')} · ${esc(r.actor)}</div>${supplyStatus(r)}</summary>${revisionButtons(p,r)}
  ${r.error?`<p class="w">${esc(r.error)}</p>`:''}
  ${r.state==='review'&&D.me.role==='owner'&&D.supplyRoute?.on?`<button class="btn sm o" data-act="supply-retry" data-id="${r.id}">${r.pending?'Проверить в МойСкладе':'Повторить отправку'}</button>`:''}
  ${r.lines.map(l=>`<div class="r"><span>${esc(l.name)}</span><b class="g">+${l.qty}</b></div>`).join('')}<p class="k">${esc(r.note)}</p><b>По заказу на сегодня</b>${p.items.map(i=>`<div class="r"><span>${esc(i.name)}</span><span class="k">Принято ${i.arrived} из ${i.qty} · ждём ${i.pending}</span></div>`).join('')}${rcButton(p)}</details>`).join('')||'<p class="k">Пока нет приёмок по этим заказам.</p>'}`:
@@ -3109,7 +3403,7 @@ function openReceipt(doc){
  const options=stock.map(x=>`<option value="${esc(label(x))}">`).join('');
  const matches=i=>stock.filter(x=>norm(x.n)===norm(i.name)||x.c&&norm(x.c)===norm(i.name));
  let busy=false;
- dlg('Приёмка · №'+rcNo(p),`<b>${esc(rcSupplier(p))}</b><p class="k">${route?'МойСклад · Москва · '+esc(D.supplyRoute.name):'Только склад CRM'}. Укажите только эту партию. Пустая строка оставит товар в пути. Проверьте, что поставка ещё не включена в остаток.</p>
+ dlg('Приёмка · №'+rcNo(p),`<b>${esc(rcSupplier(p))}</b><p class="k">${route?esc(routeTitle())+' · '+esc(D.supplyRoute.name):'Только склад CRM'}. Укажите только эту партию. Пустая строка оставит товар в пути. Проверьте, что поставка ещё не включена в остаток.</p>
  <div class="bar"><button type="button" class="btn sm o" id="rcAll">Принять весь остаток</button><button type="button" class="btn sm o" id="rcZero">Очистить</button></div>
  <datalist id="rcStock">${options}</datalist>
  ${lines.map(i=>{
@@ -3137,7 +3431,7 @@ function openReceipt(doc){
  }
  if(!batch.length)throw Error('Укажите количество поступившего товара');
  const units=rcQty(batch.reduce((s,l)=>s+l.qty,0));
- if(!confirm('Зачислить '+units+' шт. по заказу №'+rcNo(p)+(route?' в CRM и МойСклад · Москва?':' в CRM?')+' После проведения состав заказа фиксируется.'))throw Error('Приёмка ещё не проведена');
+ if(!confirm('Зачислить '+units+' шт. по заказу №'+rcNo(p)+(route?' в CRM и '+routeTitle()+'?':' в CRM?')+' После проведения состав заказа фиксируется.'))throw Error('Приёмка ещё не проведена');
  const result=await api('/api/receive',{doc,route,version:p.version,token,lines:batch,note:f.note});
  ui.incv='receive';ui.rcHistory=true;flt.receipt='';toast('Приёмка №'+result.id+' проведена');
  await load().catch(()=>toast('Приёмка сохранена. Обновите страницу','err'));
@@ -3245,8 +3539,14 @@ function userDialog(u){u=u||{role:'manager',active:1};dlg(u.id?'Сотрудни
   async f=>{await api('/api/user',{...f,id:u.id||0,active:f.active?1:0});toast('Сохранено');await load()})}
 
 /* ---------- страницы ---------- */
+function shipmentText(j){
+ if(!j)return 'Без автоматической отправки в МойСклад';
+ if(j.state==='sent')return j.posted?'МойСклад · проведено '+(j.number?'№'+j.number:''):'МойСклад · черновик';
+ if(j.state==='review')return 'МойСклад · нужна сверка · '+j.error;
+ return j.paused?'МойСклад · на паузе':'МойСклад · в очереди'+(j.error?' · '+j.error:'');
+}
 const sale1=s=>{const left=Math.max(0,s.total-s.paid);
-return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(s.cp_name||'Без контрагента')}</b><div class="k">${s.date} · ${esc(s.city||'')}${adm()?' · '+esc(s.user_name||''):''}</div>${s.cmt?`<div class="k">💬 ${esc(s.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(s.total,s.cur)}</b>${s.cur!='USD'&&(s.rate||rateOf(s.cur))?`<div class="k">≈ ${fu(s.total/(s.rate||rateOf(s.cur)))}</div>`:''}<div class="${left>.009?'w':'k'}">${left>.009?'долг '+fm(left,s.cur):'оплачено'}</div></div></div></summary><div class="in">
+return `<details class="card"><summary><div class="r" style="border:0;padding:0"><div><b>${esc(s.cp_name||'Без контрагента')}</b><div class="k">${esc(shipmentText(s.shipment))}</div><div class="k">${s.date} · ${esc(s.city||'')}${adm()?' · '+esc(s.user_name||''):''}</div>${s.cmt?`<div class="k">💬 ${esc(s.cmt.text.slice(0,80))}</div>`:''}</div><div style="text-align:right"><b>${fm(s.total,s.cur)}</b>${s.cur!='USD'&&(s.rate||rateOf(s.cur))?`<div class="k">≈ ${fu(s.total/(s.rate||rateOf(s.cur)))}</div>`:''}<div class="${left>.009?'w':'k'}">${left>.009?'долг '+fm(left,s.cur):'оплачено'}</div></div></div></summary><div class="in">
 ${s.items.map(i=>`<div class="r"><span>${esc(i.name)} <span class="k">× ${i.qty}</span></span><span>${fm(i.qty*i.price,s.cur)}</span></div>`).join('')}
 ${s.pays.length?`<div class="k" style="margin-top:8px">Оплаты</div>`+s.pays.map(p=>`<div class="r"><span class="k">${p.date} · ${esc(p.method||'')}</span><span>${fm(p.amount,s.cur)}${adm()?` <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${p.id}">×</button>`:''}</span></div>`).join(''):''}
 ${s.note?`<div class="k" style="margin-top:6px">${esc(s.note)}</div>`:''}
@@ -3423,14 +3723,15 @@ async function invDialog(key){
 function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button> <button class="btn sm o" data-act="exchange">Синхронизация</button>':''}
 function deliveryDialog(data,offset=0){
  const c=data.config,cat=data.cat,path='/api/sale-delivery',dest={gs:'Google Sheets',ms:'МойСклад'},status={waiting:'В очереди',review:'Нужна сверка',sent:'Готово'};
- const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>`;
- const fields=()=>({action:'save',ms:form.elements.ms.checked,gs:form.elements.gs.checked,org:form.elements.org.value,walkIn:form.elements.walkIn.value,stores:Object.fromEntries(data.cities.map((k,i)=>[k,form.elements['city'+i].value]))});
+ const sel=(label,name,list,id)=>`<label>${esc(label)}<select name="${name}"><option value="">Не выбрано</option>${(list||[]).map(x=>`<option value="${esc(x.id)}" ${id===x.id?'selected':''}>${esc(x.name)} · ${esc(x.id.slice(-6))}</option>`).join('')}</select></label>`;
+ const fields=()=>({action:'save',post:form.elements.ms.checked&&form.elements.post.checked,ms:form.elements.ms.checked,gs:form.elements.gs.checked,org:form.elements.org.value,walkIn:form.elements.walkIn.value,stores:Object.fromEntries(data.cities.map((k,i)=>[k,form.elements['city'+i].value]))});
  dlg('Обмен продажами',`<p class="mut">Только новые продажи из CRM. Отключение приостанавливает очередь. Продажи, созданные за время паузы, не выгружаются.</p>
  <div class="card"><label><input type="checkbox" style="width:auto" name="gs" ${c.gs?'checked':''}> Google Sheets</label>
  <p>Лист «Продажи CRM» · одна строка на продажу, включая товары, имена клиента и сотрудника, оплаты и остаток.</p>
  <div class="mut">${data.google?'Адрес сохранён':'Добавьте адрес в настройках баланса'} ${esc(c.name||'')} · перед включением обновите веб-приложение Apps Script до v3 из раздела «Баланс». Дневной баланс включается отдельно.</div></div>
  <div class="card"><label><input style="width:auto" type="checkbox" name="ms" ${c.ms?'checked':''}> МойСклад</label>
- <p>Создаём и обновляем непроведённую отгрузку. Без списания товара, чеков и платежей. Проведение и отмена вручную в МойСкладе.</p>
+ <p><label><input type="checkbox" name="post" style="width:auto" ${c.post?'checked':''}> Автопроведение отгрузок</label></p>
+ <p>Новые продажи из CRM сразу списывают товар в МойСкладе. Без галочки создаются черновики. Ранее созданные продажи сохраняют свой режим. Чеки, оплаты и отмены оформляются отдельно.</p>
  <button type="button" class="btn sm o" id="dcat" ${data.token?'':'disabled'}>${data.token?'Загрузить организации и склады':'Нет подключения к МойСкладу'}</button>
  ${sel('Организация','org',cat.organization,c.org)}
  <div class="fg">${data.cities.map((k,i)=>sel(k,'city'+i,cat.store,c.stores[k])).join('')}</div>
@@ -3438,7 +3739,10 @@ function deliveryDialog(data,offset=0){
  <small>Если город или товар не сопоставлен, продажа останется на сверке.</small></div>
  <h4>Очередь отправки</h4><button type="button" class="btn o sm" id="drefresh">Обновить</button>
  <p>${data.counts.map(j=>dest[j.dest]+' · '+status[j.state]+' '+j.n).join('<br>')||'Отправок ещё нет'}</p>
- <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{await api(path,fields());toast('Настройки сохранены')});
+ <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${j.posted&&j.state==='sent'?'Проведено':status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{
+ const v=fields();
+ if(v.post&&!confirm('Проводить новые продажи CRM в МойСкладе со списанием товара?\n'+data.cities.filter(k=>v.stores[k]).map(k=>k+' → '+cat.store.find(x=>x.id===v.stores[k])?.name).join('\n')))throw Error();
+ await api(path,v);toast('Настройки сохранены')});
  const form=$('#dform');
  async function refresh(body,page=offset){
    try{const r=await api(path,{...body,offset:page});if(form.isConnected&&$('#dlg').open){Object.assign(r.config,fields());$('#dlg').close();deliveryDialog(r,page)}}catch{}
@@ -3447,7 +3751,7 @@ function deliveryDialog(data,offset=0){
  $('#dnext').onclick=()=>refresh({},offset+60);
  $('#dcat').onclick=()=>refresh({action:'catalog'});
  $('#drefresh').onclick=()=>refresh();
- form.querySelectorAll('[data-retry]').forEach(btn=>btn.onclick=()=>{if(btn.dataset.check==='1'&&!confirm('Проверьте МойСклад. Если отгрузка уже создана, повтор может создать дубль. Повторить?'))return;refresh({action:'retry',uid:btn.dataset.retry,dest:btn.dataset.service})});
+ form.querySelectorAll('[data-retry]').forEach(btn=>btn.onclick=()=>{if(btn.dataset.check==='1'&&!confirm('Проверить подтверждение в МойСкладе без повторного создания отгрузки?'))return;refresh({action:'retry',uid:btn.dataset.retry,dest:btn.dataset.service})});
 }
 
 function gpCard(){if(!GP){if(!gpLoading){gpLoading=true;api('/api/gs-push').then(r=>{GP=r;gpLoading=false;if(tab==='bal'&&!bd)draw()}).catch(e=>{gpLoading=false;GP={err:e.message}})}return '<div class="card"><h3>Запись в Google Таблицу</h3><div class="k">Загружаю…</div></div>'}
@@ -3939,7 +4243,7 @@ ${A&&po.some(p=>!String(p.id).startsWith('man-'))?`<div class="card posbar"><lab
 ${trP.map(buy1).join('')}${po.map(poCard).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 `}`},
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${tdy?`<div class="card"><div class="k">Отчёт за сегодня, ${dmy(tdy.day)}</div><div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin-top:4px"><div><b style="font-size:26px">${fu(tdy.usd)}</b><div class="k">продаж: ${tdy.n}${tdy.ret_n?' · возвратов: '+tdy.ret_n:''}</div></div><div class="k">из МойСклад: ${tdy.ms_n} (${fu(tdy.ms_usd)})<br>внесено здесь: ${tdy.app_n} (${fu(tdy.app_usd)})</div></div><div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div></div>`:''}
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -4090,6 +4394,10 @@ function draw0(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
   const run=async fn=>{try{await fn()}catch(_){}};
+  if(a==='withdraw-change'){if(confirm('Отозвать неотправленную правку? Приёмка останется прежней.'))run(async()=>{await api('/api/supply-settings',{action:'withdrawChange',id});await load()});return}
+  if(a==='compare-supply'){run(async()=>{await api('/api/supply-settings',{action:'compareSupply',id});toast('Приёмка совпадает с МойСкладом')});return}
+  if(a==='amend'){revise(id,b.dataset.kind);return}
+  if(a==='draft-retry'||a==='amend-check'){run(async()=>{await api('/api/supply-settings',{action:a==='draft-retry'?'draftRetry':'amendCheck',id,key:b.dataset.key});await load()});return}
   if(a==='supply-refresh'){run(()=>load());return}
   if(a==='supply-config'){run(setupSupply);return}
   if(a==='supply-retry'){run(async()=>{await api('/api/supply-settings',{action:'retry',id});await load()});return}
@@ -4183,7 +4491,8 @@ document.addEventListener('click',async e=>{
   else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
   else if(a=='savesale')run(async()=>{const p={...sf,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
-    const result=await api('/api/sale',p);toast(result.stockWarnings?.length?'Продажа сохранена. '+result.stockWarnings.join(' · '):sf.id?'Продажа обновлена':'Продажа проведена');sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
+    const result=await api('/api/sale',p);toast(['Продажа №'+result.id+' сохранена',shipmentText(result.shipment),...(result.stockWarnings||[])].join(' · '));
+    if(result.shipment?.state==='waiting')setTimeout(()=>{if(tab==='sale'&&!ui.so&&!sf.id&&!$('#dlg').open)loadFeed(true)},3000);sf=newSale();ui.so=false;sfd.loaded=false;await load();loadToday();scrollTo(0,0)});
   else if(a=='editsale'){const s=D.sales.find(x=>x.id==id);sf={id:s.id,contact_channel:s.contact_channel||"",date:s.date,city:s.city,cp_id:s.cp_id||'',cur:s.cur,rate:s.rate&&s.cur!='USD'?String(s.rate):'',method:s.method,items:s.items.map(i=>({name:i.name,qty:String(i.qty),price:String(i.price)})),paid:'',paidTouched:true,note:s.note||''};ui.so=true;draw();scrollTo(0,0)}
   else if(a=='cancelsale'){sf=newSale();ui.so=false;draw()}
   else if(a=='sfopen'){ui.so=true;draw();const n=$('input[data-form=sf][data-k=name]');if(n)n.focus()}
@@ -4191,7 +4500,7 @@ document.addEventListener('click',async e=>{
   else if(a=='pfopen'){ui.po=true;draw()}
   else if(a=='pfclose'){ui.po=false;draw()}
   else if(a=='cmt')cmtDialog(b.dataset.kind,b.dataset.ref,b.dataset.t)
-  else if(a=='delsale'){if(confirm('Удалить продажу и её оплаты?'))run(async()=>{await api('/api/delete',{t:'sale',id});toast('Удалено');await load()})}
+  else if(a=='delsale'){if(confirm('Удалить продажу и её оплаты из CRM? Если в МойСкладе есть отгрузка, её нужно отменить отдельно.'))run(async()=>{await api('/api/delete',{t:'sale',id});toast('Удалено');await load()})}
   else if(a=='savebuy')run(async()=>{const p={...pf,cp_id:+pf.cp_id||null,items:pf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:N(pf.paid),rate:N(pf.rate)||0};
     if(!pf.id&&!p.cp_id)return toast('Выберите поставщика из списка','err');
     if(pf.items.some(i=>i.name.trim()&&(!String(i.qty).trim()||!String(i.price).trim())))return toast('Заполните количество и цену','err');
@@ -4211,6 +4520,7 @@ document.addEventListener('click',async e=>{
   else if(a=='anmore')run(async()=>{if(await loadDocs(an.rows.length)&&tab==='an')draw()});
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
+  else if(a==='ship-refresh')loadFeed(true)
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
