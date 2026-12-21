@@ -1,0 +1,48 @@
+// node tests/avito.mjs — Node 24. Isolated SQLite, mocked source, no production credentials.
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+const tmp=mkdtempSync(join(tmpdir(),'delivery-'));
+const sh=readFileSync('install.sh','utf8');
+const block=name=>sh.split("cat > "+name+" <<'SM_EOF'\n")[1].split('\nSM_EOF')[0];
+mkdirSync(join(tmp,'public'));
+writeFileSync(join(tmp,'public/index.html'),block('public/index.html'));
+writeFileSync(join(tmp,'qa.mjs'),block('server.js').split('http.createServer(')[0]+'\nexport {db,get,put,saveSale,avito,avFile};');
+process.env={MOYSKLAD_TOKEN:'mock',DATA_DIR:tmp,SESSION_SECRET:randomUUID(),ADMIN_PASSWORD:randomUUID()};
+let db;
+try{
+  const m=await import(pathToFileURL(join(tmp,'qa.mjs')));
+  db=m.db;
+  const owner={role:'owner',id:1},go=b=>m.avito(owner,b);
+  assert.throws(()=>m.avito({role:'manager'},{}),/прав/);
+  const order={num:'001',date:'20.12.2026',name:'Тест',qty:2,state:'В пути',gross:'15 000,25',fee:'300',cost:9000,profile:'Тест'};
+  const save=o=>go({action:'save',order:o});
+  const initial=save(order).orders[0];assert.equal(initial.gross,1500025);
+  assert.equal(save(order).saved,0);
+  assert.throws(()=>save({...order,state:'Возвращён'}),/уже существует/);
+  const change={...order,rev:1,id:initial.id,state:'Выплачено'};
+  assert.throws(()=>save(change),/выплату/);
+  assert.equal(save({...change,paid:'14700.25'}).orders[0].paid,1470025);
+  assert.throws(()=>save({...change,paid:'14700'}),/изменился/);
+  assert.equal(go({action:'history',id:initial.id}).history.length,2);
+  assert.equal(save({...order,profile:'Другой'}).orders.length,2);
+  assert.throws(()=>save({...order,qty:0}),/количество/);
+  const batch={profile:'Тест',rows:[{...order,num:'002'},{...order,num:'003'}]};
+  assert.equal(go({...batch,action:'preview'}).rows.length,2);
+  assert.equal(go({}).orders.length,2);
+  assert.equal(go({...batch,action:'import'}).saved,2);
+  assert.throws(()=>go({...batch,action:'import'}),/Уже есть/);
+  assert.throws(()=>go({action:'import',profile:'Тест',rows:[{...order,num:'004'},order]}),/Уже есть/);
+  assert.equal(go({}).orders.length,4);
+  assert.equal(go({action:'balance',profile:'Тест',available:'432,76'}).balances[0].available,43276);
+  for(const table of ['sales','payments','cash_moves','sale_delivery'])assert.equal(db.prepare('SELECT COUNT(*) n FROM '+table).get().n,0);
+  const updates={profile:'Тест',rows:[{num:'002',state:'Выплачено',paid:14500}]};
+  const {changes}=go({...updates,action:'statusPreview'});
+  const apply=()=>go({profile:updates.profile,action:'statuses',rows:changes.map(x=>x.order)});
+  assert.equal(apply().saved,1);assert.throws(apply,/просмотр/);
+  assert.equal(go({}).orders.find(o=>o.num==='002').paid,1450000);
+  console.log('OK Avito');
+}finally{db?.close();rmSync(tmp,{recursive:true,force:true})}
