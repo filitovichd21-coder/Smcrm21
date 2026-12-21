@@ -2087,7 +2087,7 @@ function dataFor(u){
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
   if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
-  if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
+  if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.balanceConflicts=get('date_conflicts',{}).days||[];d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
   if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last,desk FROM users ORDER BY id').all().map(x=>({...x}));
   workData(d);return d;
 }
@@ -3458,7 +3458,9 @@ function workspace(classic){
 }
 
 const V={
-bal(){const b=bl.data,head=`<div class="bar" style="justify-content:space-between"><h2>Баланс компании, $</h2><div class="bar" style="margin:0"><button class="btn sm" data-act="bdopen" data-v="${today()}">Баланс на сегодня</button><button class="btn sm o" data-act="bdopen" data-v="">Другой день</button>${b&&b.days&&b.days.length?`<button class="btn sm o" data-act="bdopen" data-v="${b.day}">Изменить этот день</button>`:''}</div></div>`;
+bal(){const b=bl.data,conflicts=D.balanceConflicts||[],head=`<div class="bar" style="justify-content:space-between"><h2>Баланс компании, $</h2><div class="bar" style="margin:0"><button class="btn sm" data-act="bdopen" data-v="${today()}">Баланс на сегодня</button><button class="btn sm o" data-act="bdopen" data-v="">Другой день</button>${b&&b.days&&b.days.length?`<button class="btn sm o" data-act="bdopen" data-v="${b.day}">Изменить этот день</button>`:''}</div></div>
+${conflicts.length?`<div class="card w" role="alert"><b>Повторяются даты листов Google Таблиц · ${conflicts.map(d=>esc(dmy(d))).join(', ')}</b><p>Загрузка этих дней приостановлена. В CRM могут оставаться прежние суммы. Проверьте пробелы в названиях. Оставьте дату только у рабочего листа, а перед названием копии добавьте «Архив». Затем обновите источник.</p></div>`:''}
+${b&&bl.day&&bl.day!==b.day&&b.days.length?`<p class="card w" role="alert">Нет данных за ${esc(dmy(bl.day))}. Показан баланс за ${esc(dmy(b.day))}.</p>`:''}`;
 if(bd)return head+balEditor();
 const currentSettlement=`<details class="card"><summary>Взаиморасчёты на сейчас · отдельно от сохранённого баланса</summary><p class="k">Сводка не прибавляется к строкам дневного баланса, чтобы не дублировать долги.</p>${ledgerCards(D.ledger)}</details>`;
 if(!b)return head+`<div class="card k">${bl.busy?'Загружаю…':'Нет данных'}</div>`+balSettings();
