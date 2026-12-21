@@ -174,13 +174,16 @@ async function syncDocs(st){
   put('mssales',db.prepare("SELECT name n,substr(moment,1,10) d,agent cl,COALESCE(usd,0) sum FROM ms_docs WHERE kind IN ('demand','retail') AND applicable=1 AND substr(moment,1,10)>=? ORDER BY moment DESC").all(mskTime(90*864e5).slice(0,10)).map(x=>({...x})));
   st.docs=db.prepare('SELECT COUNT(*) n FROM ms_docs').get().n;st.nousd=db.prepare('SELECT COUNT(*) n FROM ms_docs WHERE usd IS NULL AND applicable=1').get().n;st.full=full;if(warn.length)st.warn=warn.join('; ');
 }
+if(!db.prepare('PRAGMA table_info(cps)').all().some(x=>x.name==='local_edit'))db.exec('ALTER TABLE cps ADD COLUMN local_edit INTEGER DEFAULT 0');
+db.function('party_key',ledgerKey);
+function ledgerKey(name){return ledgerNorm(name)}
 async function syncCps(st){
   let added=0;
   await pages('/entity/counterparty?order=name',1000,rows=>tx(()=>{for(const r of rows){
     const name=str(r.name,120);if(!name)continue;
     const tags=(r.tags||[]).join(' ').toLowerCase(),type=/поставщик|supplier/.test(tags)?'supplier':'client',phone=str(r.phone,40);
-    const ex=db.prepare('SELECT id,ms_id FROM cps WHERE ms_id=?').get(r.id)||db.prepare('SELECT id,ms_id FROM cps WHERE ms_id IS NULL AND lower(name)=lower(?)').get(name);
-    if(ex)db.prepare("UPDATE cps SET ms_id=?,name=?,phone=CASE WHEN ?!='' THEN ? ELSE phone END WHERE id=?").run(r.id,ex.ms_id?name:db.prepare('SELECT name FROM cps WHERE id=?').get(ex.id).name,phone,phone,ex.id);
+    const ex=db.prepare('SELECT id,ms_id FROM cps WHERE ms_id=?').get(r.id)||db.prepare('SELECT min(id) id,NULL ms_id FROM cps WHERE ms_id IS NULL AND party_key(name)=party_key(?) HAVING count(*)=1').get(name);
+    if(ex)db.prepare("UPDATE cps SET ms_id=?,name=CASE WHEN local_edit=1 THEN name ELSE ? END,phone=CASE WHEN local_edit!=1 AND ?!='' THEN ? ELSE phone END WHERE id=?").run(r.id,ex.ms_id?name:db.prepare('SELECT name FROM cps WHERE id=?').get(ex.id).name,phone,phone,ex.id);
     else{db.prepare('INSERT INTO cps(name,type,phone,note,created,ms_id) VALUES(?,?,?,?,?,?)').run(name,type,phone,str(r.description,500),Date.now(),r.id);added++}
   }}));
   st.cps=db.prepare('SELECT COUNT(*) n FROM cps WHERE ms_id IS NOT NULL').get().n;st.cps_new=added;
@@ -795,9 +798,70 @@ async function syncSettlements(){
 const ledgerNorm=s=>String(s||'').normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();
 const ledgerCents=n=>Math.sign(n)*Math.round((Math.abs(n)+Number.EPSILON)*100);
 const ledgerSec=s=>({
-  'долги нам':1,'нам должны':1,'дебиторы':1,'дебиторская задолженность':1,'долги клиентов':1,
-  'наши долги':-1,'мы должны':-1,'кредиторы':-1,'кредиторская задолженность':-1,'долги поставщикам':-1
+  'должники':1,'нам должны (долги)':1,'долги нам':1,'нам должны':1,'дебиторы':1,'дебиторская задолженность':1,'долги клиентов':1,
+  'долги поставщикам магазина':-1,'наши долги':-1,'мы должны':-1,'кредиторы':-1,'кредиторская задолженность':-1,'долги поставщикам':-1
 })[ledgerNorm(s)];
+// One snapshot per day. Never add yesterday's balance to today's.
+function sheetDirectory(u){
+  if(u.role!=='owner')throw new Bad('Только владелец',403);
+  const index=new Map(),byId=new Map(),links=get('settlement_links',{});
+  for(const c of db.prepare('SELECT id,name FROM cps').all()){
+    byId.set(c.id,c);
+    const k=ledgerNorm(c.name);
+    if(!index.has(k))index.set(k,[]);
+    index.get(k).push(c);
+  }
+  const days=db.prepare('SELECT day,src FROM gs_days ORDER BY day DESC').all();
+  const groups=new Map(),skipped=new Set(),outside=new Map(),counts=new Map();
+  const other=(name,day,sec)=>{
+    const k=ledgerNorm(name);
+    if(!k||k==='(без названия)')return;
+    counts.set(k,(counts.get(k)||0)+1);
+    if(!outside.has(k))outside.set(k,{name,sections:new Set(),count:0,last:day});
+    const o=outside.get(k);o.sections.add(sec);o.count++;
+    if(day>o.last)o.last=day;
+  };
+  for(const r of db.prepare('SELECT i.day,i.sec,i.name,i.usd,i.local,i.id FROM gs_items i JOIN gs_days d ON d.day=i.day ORDER BY i.day DESC,i.id').iterate()){
+    const dir=ledgerSec(r.sec),key=ledgerNorm(r.name);
+    if(![1,-1].includes(dir)||!Number.isFinite(r.usd)||!key||key==='(без названия)'){
+      if(dir===1||dir===-1||/долг|дебитор|кредитор|долж|расч[её]т/i.test(r.sec))skipped.add(r.sec);
+      other(r.name,r.day,r.sec);
+      continue;
+    }
+    counts.set(key,(counts.get(key)||0)+1);
+    const alias=links['n:'+key],matches=index.get(key)||[];
+    const cp=alias?byId.get(alias.id):matches.length===1?matches[0]:null;
+    const id=cp?'c'+cp.id:'g:'+key;
+    if(!groups.has(id))groups.set(id,{name:cp?.name||r.name,cp:cp?.id||0,ambiguous:!cp&&matches.length>1,names:new Set(),dates:[],count:0});
+    const g=groups.get(id);g.names.add(r.name);g.count++;
+    if(g.dates.at(-1)?.day!==r.day)g.dates.push({day:r.day,plus:0,minus:0,lines:[]});
+    const d=g.dates.at(-1),amount=ledgerCents(r.usd);
+    d[dir===1?'plus':'minus']+=Math.abs(amount);
+    d.lines.push({name:r.name,sec:r.sec,local:r.local,amount,dir,linked:!!alias});
+  }
+  for(const x of db.prepare('SELECT name,day FROM gs_exp').iterate())other(x.name,x.day,'Расходы');
+  const others=[];
+  for(const [k,o] of outside)if(counts.get(k)>1)others.push({...o,sections:[...o.sections],total:counts.get(k)});
+  return {days,others,skipped:[...skipped],today:today(),rows:[...groups.values()].map(g=>({...g,names:[...g.names]}))};
+}
+function bindParty(u,b){
+  if(u.role!=='owner')throw new Bad('Только владелец',403);
+  const key='n:'+ledgerNorm(b.name),links=get('settlement_links',{}),prev=links[key]||null;
+  if(!b.name||!db.prepare('SELECT 1 FROM gs_items WHERE name=? LIMIT 1').get(b.name))throw new Bad('Обновите список',409);
+  if((prev?.id||0)!==b.previous)throw new Bad('Связь изменилась. Обновите список',409);
+  return tx(()=>{
+    const cp=b.create?saveCp(u,{name:b.create,type:'both'}).id:+b.cp;
+    if(cp){
+      if(!db.prepare('SELECT id FROM cps WHERE id=?').get(cp))throw new Bad('Карточка не найдена');
+      links[key]={id:cp};
+    }else if(b.cp===0)delete links[key];
+    else throw new Bad('Выберите карточку');
+    put('settlement_links',links);
+    db.prepare('INSERT INTO settlement_log(at,actor,field,item,before,after) VALUES(?,?,?,?,?,?)').run(Date.now(),u.id,'settlement_links',key,JSON.stringify(prev),JSON.stringify(links[key]||null));
+    return {ok:1,id:cp};
+  });
+}
+
 function settlements(u,docs=debtRows()){
   if(!isAdm(u))throw new Bad('Нет прав',403);
   const owner=u.role==='owner',msData=owner?get('settlement_ms',null):null;
@@ -1698,9 +1762,17 @@ function saveCp(u,b){
   const id=+b.id||0,name=str(b.name,120);if(!name)throw new Bad('Укажите название или имя');
   let type=['client','supplier','both'].includes(b.type)?b.type:'client';
   if(!isAdm(u)){if(id)throw new Bad('Менеджер может только добавлять контрагентов',403);type='client'}
+  const before=id?db.prepare('SELECT name FROM cps WHERE id=?').get(id):null;
+  const links=get('settlement_links',{}),nk=ledgerNorm(name),alias=links['n:'+nk];
+  if((!before||ledgerNorm(before.name)!==nk)&&(db.prepare('SELECT 1 FROM cps WHERE party_key(name)=? AND id!=? LIMIT 1').get(nk,id)||alias&&alias.id!==id))
+    throw new Bad('Такое имя уже используется. Выберите существующую карточку или уточните название.',409);
   const phone=str(b.phone,40),note=str(b.note,500),grp=isAdm(u)&&GRP.includes(b.grp)?b.grp:'';
   const old=id?db.prepare('SELECT tg,tone,bot FROM cps WHERE id=?').get(id)||{}:{};const ctg=b.tg===undefined?(old.tg||''):str(b.tg,80),ctone=b.tone===undefined?(old.tone||''):(['wholesale','retail'].includes(b.tone)?b.tone:''),cbot=b.bot===undefined?(old.bot||'on'):(b.bot=='off'?'off':'on');
-  if(id){if(!db.prepare('SELECT id FROM cps WHERE id=?').get(id))throw new Bad('Контрагент не найден',404);db.prepare('UPDATE cps SET name=?,type=?,phone=?,note=?,grp=?,tg=?,tone=?,bot=? WHERE id=?').run(name,type,phone,note,grp,ctg,ctone,cbot,id);return {id}}
+  if(id){if(!db.prepare('SELECT id FROM cps WHERE id=?').get(id))throw new Bad('Контрагент не найден',404);const oldKey=ledgerNorm(before.name);
+    if(oldKey!==nk&&!links['n:'+oldKey]&&!db.prepare('SELECT 1 FROM cps WHERE party_key(name)=? AND id!=?').get(oldKey,id)){
+      links['n:'+oldKey]={id};put('settlement_links',links);
+    }
+    db.prepare('UPDATE cps SET local_edit=1,name=?,type=?,phone=?,note=?,grp=?,tg=?,tone=?,bot=? WHERE id=?').run(name,type,phone,note,grp,ctg,ctone,cbot,id);return {id}}
   return {id:Number(db.prepare('INSERT INTO cps(name,type,phone,note,created,grp,tg,tone,bot) VALUES(?,?,?,?,?,?,?,?,?)').run(name,type,phone,note,Date.now(),grp,ctg,ctone,cbot).lastInsertRowid)};
 }
 function saveDebt(u,b){
@@ -1756,6 +1828,8 @@ function del(u,b){
     else if(t=='cp'){
       const n=db.prepare('SELECT (SELECT COUNT(*) FROM sales WHERE cp_id=?)+(SELECT COUNT(*) FROM purchases WHERE cp_id=?)+(SELECT COUNT(*) FROM debts WHERE cp_id=?) n').get(id,id,id).n;
       if(n)throw new Bad('Нельзя удалить: с этим контрагентом связано записей — '+n,409);
+      if(Object.values(get('settlement_links',{})).some(v=>v.id===id))throw new Bad('Сначала отвяжите названия в сводке',409);
+      const choices=get('settlement_choices',{});delete choices['c'+id];put('settlement_choices',choices);
       db.prepare('DELETE FROM cps WHERE id=?').run(id);
     }else throw new Bad('Неизвестный тип');
   }
@@ -1930,7 +2004,9 @@ http.createServer(async(q,s)=>{
     if(p=='/api/project-import'&&POST)return j(200,importProjectTasks(me,await json(q)));
     if(p=='/api/task'&&POST)return j(200,saveTask(me,await json(q)));
     if(p=='/api/task-status'&&POST)return j(200,taskStatus(me,await json(q)));
-    if(p=='/api/cp'&&POST)return j(200,saveCp(me,await json(q)));
+    if(p=='/api/sheet-directory')return j(200,sheetDirectory(me));
+    if(p=='/api/party-link'&&POST)return j(200,bindParty(me,await json(q)));
+    if(p=='/api/cp'&&POST){const b=await json(q);return j(200,tx(()=>saveCp(me,b)))}
     if(p=='/api/settlements'&&POST)return j(200,reconcile(me,await json(q)));
     if(p=='/api/debt'&&POST)return j(200,saveDebt(me,await json(q)));
     if(p=='/api/pay'&&POST)return j(200,pay(me,await json(q)));
@@ -2198,6 +2274,7 @@ body,.card,header,input,select,textarea,dialog,.t{transition:background-color .3
 @media(max-width:780px){.work-grid,.workspace .grid.c2{grid-template-columns:minmax(0,1fr);gap:8px}.project{padding:12px;gap:4px;display:grid;grid-template-columns:38px minmax(0,1fr);column-gap:12px}.project svg{grid-row:1/6}.project .track{margin:4px 0}.project strong{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.workspace *{animation:none!important;transition:none!important}}
 @media(min-width:781px){.work-grid.project-list{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(min-width:1140px){.work-grid.project-list{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.dir-card>summary.ledger-row{display:grid;cursor:pointer}.dir-card .r{gap:8px;flex-wrap:wrap}.dir-card button{white-space:normal;overflow-wrap:anywhere;max-width:100%}
 </style></head><body>
 <button type="button" id="lth" class="th fx" data-act="theme" aria-label="Сменить тему" hidden></button><div id="login" hidden><img id="lgl" class="lgi big" alt="Space Market"><h1 class="sr">Space Market</h1><p class="k">Вход для сотрудников</p>
 <form id="lf"><label>Логин<input id="lg" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></label><label>Пароль<input id="pw" type="password" autocomplete="current-password" required></label><button class="btn">Войти</button><div class="err" id="err"></div></form></div>
@@ -2267,7 +2344,7 @@ async function api(path,body,raw){
   return j;
 }
 const show=a=>{$('#login').hidden=a;$('#lth').hidden=!!a;$('#app').hidden=!a};
-function showLogin(){flt.classic=false;flt.project='irk';flt.projectClosed=false;if(D){fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
+function showLogin(){directory=null;dirEpoch++;flt.classic=false;flt.project='irk';flt.projectClosed=false;if(D){fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
 async function load(background=false){const version=navVersion,next=await api('/api/data');if(background){
     if(!D||version!==navVersion)return;
     if(next.syncing&&next.me.role===D.me.role){
@@ -2332,6 +2409,7 @@ function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.text
 document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   if(t.dataset.chcp!==undefined)return;
   if(t.dataset.chq!==undefined){cht.q=t.value;clearTimeout(cht.qt);cht.qt=setTimeout(loadChats,350);return}
+  if(t.dataset.flt==='dirDay'){flt.dirDay=t.value;dirLimit=50;draw();return}
   if(t.dataset.flt){const pos=t.selectionStart;flt[t.dataset.flt]=t.value;draw();const n=document.querySelector('[data-flt="'+t.dataset.flt+'"]');if(n){n.focus();n.setSelectionRange(pos,pos)}return}
   if(t.dataset.cb){const o=t.dataset.cb=='sf'?sf:pf;o.cp_q=t.value;if(o.cp_id&&cpName(o)!=t.value){o.cp_id='';const x=t.parentNode.querySelector('.cbx');if(x)x.remove()}cbList(t);return}
   if(t.dataset.fd){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;clearTimeout(S.tm);S.tm=setTimeout(()=>LF(true),350);return}
@@ -2684,7 +2762,7 @@ function ledgerLines(g){
    ${d.kind==='debt'?`<button class="x" data-act="deldebt" data-id="${d.ref}" aria-label="Удалить долг">×</button>`:''}</div></div>`).join('')
 }
 function ledgerDetail(g,i){
-  return `<div class="ledger-detail">${g.flags.length?`<p class="w">${esc(g.flags.join(' · '))}</p>`:''}
+  return `<div class="ledger-detail">${g.cp?workBtn("editcp","","Изменить карточку",'data-id="'+g.cp+'"'):""}${g.flags.length?`<p class="w">${esc(g.flags.join(' · '))}</p>`:''}
   ${Object.entries(g.sources).map(([src,s])=>`<div class="r"><div><b>${sourceName[src]}</b>
   <div class="k">${s.raw.map(x=>(x.value>0?'+':'')+esc(fm(x.value,x.cur))).join(' · ')}</div></div>
   <div>${s.missing.length?'Нет курса '+esc(s.missing.join(', ')):('Нам '+usdExact(s.plus)+' · Мы '+usdExact(s.minus))}</div></div>`).join('')}
@@ -2719,12 +2797,82 @@ function ledgerHistory(){
   return `<details class="card"><summary>Последние решения владельца</summary><div style="padding:0 14px 12px">${log.map(x=>`<div class="r"><div>${esc(x.name)}<div class="k">${esc(x.actor)} · ${new Date(x.at).toLocaleString('ru-RU')}</div></div><div>${esc(describe(x.before))} → ${esc(describe(x.after))}</div></div>`).join('')}</div></details>`;
 }
 
+let directory=null,dirEpoch=0,dirLimit=50;
+const dirButton=()=>D.me.role==='owner'?workBtn('dir-open','','Сверка по таблицам'):'';
+async function openDirectory(reset=true){
+  const epoch=++dirEpoch,version=navVersion,uid=D.me.id;
+  const data=await api('/api/sheet-directory');
+  if(epoch!==dirEpoch||version!==navVersion||D?.me.id!==uid||D.me.role!=='owner')return;
+  directory=data;dirLimit=50;
+  if(reset){flt.dirSearch='';flt.dirMode='all';flt.dirDay=data.days.find(t=>t.day<=data.today)?.day||'latest'}
+  draw();
+}
+function directoryView(){
+  const {rows,days,skipped}=directory,selected=flt.dirDay,q=(flt.dirSearch||'').trim().toLowerCase();
+  const others=directory.others.filter(x=>x.name.toLowerCase().includes(q));
+  const records=[];
+  for(const [i,g] of rows.entries()){
+    const d=selected==='latest'?g.dates[0]:g.dates.find(x=>x.day===selected);
+    if(!d||![g.name,...g.names].some(x=>x.toLowerCase().includes(q)))continue;
+    if(flt.dirMode==='repeat'&&g.count<2||flt.dirMode==='multi'&&d.lines.length<2||flt.dirMode==='mutual'&&!(d.plus&&d.minus)||flt.dirMode==='free'&&g.cp)continue;
+    records.push({i,g,d});
+  }
+  records.sort((a,b)=>b.d.lines.length-a.d.lines.length||a.g.name.localeCompare(b.g.name,'ru'));
+  const counts=records.reduce((a,x)=>[a[0]+x.d.plus,a[1]+x.d.minus],[0,0]);
+  const choices={latest:'Вся история · последняя запись каждого'};
+  for(const x of days)choices[x.day]=dmy(x.day)+(x.src==='app'?' · CRM':' · таблица');
+  return `<div class="bar">${workBtn('dir-close','','← Назад')}<h2 style="margin-right:auto">Сверка по таблицам</h2>${workBtn('dir-refresh','','Обновить')}</div>
+  <p class="k">Учитываются сохранённые разделы долгов. В каждой строке показана одна дата. Встречные суммы не списываются. Сводка не меняет документы и Google Таблицы.</p>
+  ${skipped.length?'<div class="card w">Проверьте пропущенные разделы или строки без имени и суммы · '+esc(skipped.join(', '))+'</div>':''}
+  <div class="bar"><select aria-label="Дата баланса" style="width:auto;max-width:100%" data-flt="dirDay">${optionsDesk(choices,selected)}</select>
+  <input type="search" style="flex:1;min-width:165px" placeholder="Имя или вариант названия" data-flt="dirSearch" value="${esc(flt.dirSearch||'')}"></div>
+  <div class="bar">${Object.entries({all:'Все',repeat:'Повторы за всю историю',multi:'Несколько строк за день',mutual:'В обе стороны',free:'Без карточки'}).map(([v,n])=>`<button class="btn sm ${flt.dirMode===v?'':'o'}" data-act="dir-filter" data-v="${v}">${n}</button>`).join('')}</div>
+  <details class="card"><summary>Совпадения вне разделов долгов · ${others.length}</summary>
+    <div style="padding:12px;overflow-wrap:anywhere">За все даты. Эти строки не входят в долги. Среди них могут быть товары и статьи расходов.
+    ${others.map(x=>workRow(x.name+' · '+x.sections.join(', '),'Вне долгов '+x.count+' из '+x.total+' · '+dmy(x.last))).join('')}</div></details>
+  <p>Контрагентов в выборке · ${records.length}</p>
+  ${selected==='latest'?'<p class="w">Даты могут отличаться. Общий итог отключён. Для поиска всех повторов выберите «Повторы за всю историю».</p>':
+  `<div class="card ledger-row"><b>По фильтру · ${dmy(selected)}</b><span>Нам ${usdExact(counts[0])}</span><span>Мы ${usdExact(counts[1])}</span><b>Сальдо ${usdExact(counts[0]-counts[1])}</b></div>`}
+  <div class="ledger-row ledger-h"><span>Контрагент</span><span>Нам должны</span><span>Мы должны</span><span>Сальдо</span></div>
+  ${records.slice(0,dirLimit).map(({i,g,d})=>{
+    const repeated=new Set(d.lines.map(x=>JSON.stringify([x.dir,x.amount,x.local]))).size!==d.lines.length;
+    const issue=d.lines.some(x=>x.amount*x.dir<0);
+    return `<details class="card dir-card"><summary class="ledger-row"><div><b>${esc(g.name)}</b>
+    <div class="k">${dmy(d.day)} · строк за день ${d.lines.length} · всего ${g.count} за ${g.dates.length} дн.</div>
+    ${g.ambiguous?'<div class="w">Одноимённые карточки · уточните связь</div>':''}
+    ${repeated?'<div class="w">Одинаковые суммы · проверьте повтор</div>':''}
+    ${issue?'<div class="w">Проверьте знак · направление по разделу</div>':''}</div>
+    <span class="g"><small>Нам </small>${usdExact(d.plus)}</span><span class="w"><small>Мы </small>${usdExact(d.minus)}</span><b><small>Сальдо </small>${usdExact(d.plus-d.minus)}</b></summary>
+    <div style="padding:0 14px 14px;overflow-wrap:anywhere">
+    <div class="bar">${g.cp?workBtn('dir-edit','','Изменить карточку №'+g.cp,'data-id="'+g.cp+'"'):''}
+    ${g.names.map((name,j)=>workBtn('dir-bind','','Связь · '+esc(name),'data-i="'+i+'" data-j="'+j+'"')).join('')}</div>
+    ${d.lines.map(x=>workRow(x.sec+' · '+x.name+(x.local?' · '+x.local:''),usdExact(x.amount))).join('')}
+    <details><summary>История остатков · ${g.dates.length}</summary>
+    ${g.dates.map(x=>workRow(dmy(x.day)+' · строк '+x.lines.length,usdExact(x.plus)+' − '+usdExact(x.minus)+' = '+usdExact(x.plus-x.minus))).join('')}</details>
+    </div></details>`;
+  }).join('')||'<div class="card k">Нет строк. Проверьте дату, фильтры и импорт в «Балансе».</div>'}
+  ${records.length>dirLimit?workBtn('dir-more','','Ещё 50'):''}`;
+}
+function bindDialog(g,name){
+  const previous=g.dates.flatMap(x=>x.lines).find(x=>x.name===name)?.linked?g.cp:0;
+  dlg('Связь с карточкой',`<p>Все строки «${esc(name)}» на всех датах будут относиться к выбранной карточке. Сверьте, что это один контрагент.</p>
+    <label>Карточка<select name="cp"><option value="">Выберите действие</option>
+    <option value="0">Снять ручную связь</option>
+    ${D.cps.map(c=>`<option value="${c.id}" ${previous===c.id?'selected':''}>${esc(c.name)} · №${c.id} ${esc(c.phone||'')}</option>`).join('')}
+    <option value="new">Создать и привязать</option></select></label>
+    <label>Название при создании<input name="title" maxlength="120" value="${esc(name)}"></label>`,async f=>{
+      if(!f.cp||f.cp==='new'&&!f.title.trim()){toast('Выберите карточку или укажите название','err');throw Error()}
+      await api('/api/party-link',{name,previous,...(f.cp==='new'?{create:f.title}:{cp:+f.cp})});
+      await load();await openDirectory(false);toast('Связь обновлена');
+    });
+}
+
 function ledgerView(){
   const s=D.ledger,q=(flt.ledgerSearch||'').trim().toLowerCase();
   const groups=s.rows.map((g,i)=>({g,i})).filter(({g})=>(!q||g.name.toLowerCase().includes(q)||g.sheet.some(r=>r.name.toLowerCase().includes(q)))&&
     (ledgerFilter==='all'||(ledgerFilter==='plus'&&g.plus)||(ledgerFilter==='minus'&&g.minus)||(ledgerFilter==='check'&&g.review)||(ledgerFilter==='mutual'&&g.plus&&g.minus)));
   const options={all:'Все',plus:'Нам должны',minus:'Мы должны',mutual:'В обе стороны',check:'К сверке'};
-  return `<div class="bar"><h2 style="margin-right:auto">Взаиморасчёты</h2><button class="btn sm o" data-act="ledger-export">Скачать всё · CSV</button><button class="btn sm o" data-act="ledger-refresh">Обновить сводку</button><button class="btn sm" data-act="newdebt">+ Долг вручную</button></div>
+  return `<div class="bar"><h2 style="margin-right:auto">Взаиморасчёты</h2>${dirButton()}<button class="btn sm o" data-act="ledger-export">Скачать всё · CSV</button><button class="btn sm o" data-act="ledger-refresh">Обновить сводку</button><button class="btn sm" data-act="newdebt">+ Долг вручную</button></div>
   ${ledgerCards(s)}
   <details class="card" ${s.issues.length?'open':''}><summary>Источники и курсы · ${new Date(s.at).toLocaleString('ru-RU')}</summary>
   <div style="padding:0 14px 14px"><p>Суммы по всем контрагентам до фильтров. Плюс — должны магазину, минус — магазин должен. Разница не погашает обязательства.</p>
@@ -3059,14 +3207,24 @@ const G=c=>c.type=='supplier'?'sup':(c.grp||(S[c.id]&&S[c.id].auto)||'standard')
 const cnt={};D.cps.forEach(c=>{const g=G(c);cnt[g]=(cnt[g]||0)+1});
 let list=D.cps.filter(c=>(!q||(c.name+' '+(c.phone||'')+' '+(c.note||'')).toLowerCase().includes(q))&&(gf=='all'||G(c)==gf));
 if(so=='u')list=list.slice().sort((a,b)=>((S[b.id]||{}).u||0)-((S[a.id]||{}).u||0)||a.name.localeCompare(b.name));
+const buckets=new Map();
+for(const c of list){
+  const k=c.name.normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+  if(!buckets.has(k))buckets.set(k,[]);
+  buckets.get(k).push(c);
+}
+const unique=[...buckets.values()];
 const seg=[['all','Все',D.cps.length],...Object.entries(CPG).map(([k,v])=>[k,v,cnt[k]||0]),...(A?[['sup','Поставщики',cnt.sup||0]]:[])];
-return `<div class="bar" style="justify-content:space-between"><h2>Контрагенты</h2><button class="btn" data-act="newcp">+ Добавить</button></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Контрагенты</h2>${dirButton()}<button class="btn" data-act="newcp">+ Добавить</button></div>
 <div class="seg" style="flex-wrap:wrap">${seg.map(([k,v,n])=>`<button class="${gf==k?'on':''}" data-act="cpgrp" data-v="${k}">${v} <span class="k">${n}</span></button>`).join('')}</div>
 <input placeholder="Поиск по имени, телефону или заметке" data-flt="q" value="${esc(flt.q)}">
-<div class="bar" style="justify-content:space-between;margin-top:6px"><div class="k">Найдено: ${list.length}${list.length>150?' · показаны первые 150, уточните поиск':''}</div>${A?`<div class="seg" style="margin:0"><button class="${so=='u'?'on':''}" data-act="cpso" data-v="u">По обороту</button><button class="${so=='name'?'on':''}" data-act="cpso" data-v="name">По имени</button></div>`:''}</div>
+<div class="bar" style="justify-content:space-between;margin-top:6px"><div class="k">Названий: ${unique.length} · карточек: ${list.length}${unique.length>150?' · показаны первые 150, уточните поиск':''}</div>${A?`<div class="seg" style="margin:0"><button class="${so=='u'?'on':''}" data-act="cpso" data-v="u">По обороту</button><button class="${so=='name'?'on':''}" data-act="cpso" data-v="name">По имени</button></div>`:''}</div>
 ${A&&gf!='all'&&gf!='sup'&&list.length?`<div class="k" style="margin:4px 0 8px">Группа «${CPG[gf]}». Группу можно поменять у каждого контрагента ниже. «Авто» — софт сам распределяет по обороту за 90 дней: 10 самых крупных — «Топ», следующие 20% — «Крупные», кто покупает 8+ дней в месяц — «Ежедневные», нижние 30% — «Мелкие».</div>`:''}
-${list.slice(0,150).map(c=>{const b=bal[c.id],s=S[c.id],g=G(c);
-return `<div class="card"><div class="r" style="border:0;padding:0"><div style="min-width:0"><b>${esc(c.name)}</b> <span class="tag">${CPT[c.type]}</span>${g!='sup'?` <span class="tag ${g=='top'||g=='big'?'':'f'}">${CPG[g]}${!c.grp?' · авто':''}</span>`:''}${c.tone?` <span class="k">${c.tone=='wholesale'?'🤝 опт':'🛍 розница'}</span>`:''}${c.bot=='off'?' <span class="tag f">бот не пишет</span>':''}<div class="k">${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''} ${esc(c.note||'')}</div>${A&&s?`<div class="k">За 90 дней: <b>${fu(s.u)}</b> · покупок ${s.n} · дней с покупками за месяц ${s.d}</div>`:''}</div>${A?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${c.type!='supplier'?`<select data-cpg="${c.id}" style="width:auto" aria-label="Группа"><option value="">Авто${s?' ('+CPG[s.auto]+')':''}</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select>`:''}<button class="btn o sm" data-act="editcp" data-id="${c.id}">Изменить</button> <button class="x" aria-label="Удалить" data-act="delcp" data-id="${c.id}">×</button></div>`:''}</div>${b?`<div class="k">Расчёты · ${b.selected==='none'?'Вне расчёта':b.incomplete?'Нет курса':'Нам '+usdExact(b.plus)+' · Мы '+usdExact(b.minus)+' · Разница '+usdExact(b.net)}${b.review?' · К сверке':''}</div>`:''}</div>`}).join('')||'<div class="card k">Никого не найдено</div>'}`},
+${unique.slice(0,150).map(same=>{
+const cards=same.map(c=>{const b=bal[c.id],s=S[c.id],g=G(c);
+return `<div class="card"><div class="r" style="border:0;padding:0"><div style="min-width:0"><b>${esc(c.name)}</b> <span class="tag">${CPT[c.type]}</span>${g!='sup'?` <span class="tag ${g=='top'||g=='big'?'':'f'}">${CPG[g]}${!c.grp?' · авто':''}</span>`:''}${c.tone?` <span class="k">${c.tone=='wholesale'?'🤝 опт':'🛍 розница'}</span>`:''}${c.bot=='off'?' <span class="tag f">бот не пишет</span>':''}<div class="k">${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:''} ${esc(c.note||'')}</div>${A&&s?`<div class="k">За 90 дней: <b>${fu(s.u)}</b> · покупок ${s.n} · дней с покупками за месяц ${s.d}</div>`:''}</div>${A?`<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${c.type!='supplier'?`<select data-cpg="${c.id}" style="width:auto" aria-label="Группа"><option value="">Авто${s?' ('+CPG[s.auto]+')':''}</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select>`:''}<button class="btn o sm" data-act="editcp" data-id="${c.id}">Изменить</button> <button class="x" aria-label="Удалить" data-act="delcp" data-id="${c.id}">×</button></div>`:''}</div>${b?`<div class="k">Расчёты · ${b.selected==='none'?'Вне расчёта':b.incomplete?'Нет курса':'Нам '+usdExact(b.plus)+' · Мы '+usdExact(b.minus)+' · Разница '+usdExact(b.net)}${b.review?' · К сверке':''}</div>`:''}</div>`}).join('');
+return same.length===1?cards:`<details class="card"><summary><b>${esc(same[0].name)}</b> · карточек ${same.length} · проверьте совпадение</summary><div class="in"><p class="k">Имена совпадают. Документы и остатки разных карточек сохранены отдельно.</p>${cards}</div></details>`
+}).join('')||'<div class="card k">Никого не найдено</div>'}`},
 debt(){return ledgerView()},
 stock(){const q=flt.q.toLowerCase(),a=adm(),so=flt.sso||'val',oldOnly=flt.sold;
 let L=[...D.stock].filter(x=>x.q>0).filter(x=>!q||(x.n+x.c).toLowerCase().includes(q));
@@ -3181,7 +3339,7 @@ function draw0(){
   }
   if(rebuild||changed||badgeChanged)placeInd(rebuild||changed);
   if(!sf)sf=newSale();if(!pf&&adm())pf=newBuy();
-  const mn=$('#main');mn.innerHTML=V[tab]();
+  const mn=$('#main');mn.innerHTML=directory&&D.me.role==='owner'&&['cp','debt'].includes(tab)?directoryView():V[tab]();
   if(tab==='dash'&&(changed||animateBoard)&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
     mn.querySelectorAll('.work-tile').forEach((el,i)=>el.animate?.([{opacity:.35,transform:'translateY(6px)'},{opacity:1,transform:'none'}],{duration:260,delay:Math.min(i,4)*40,fill:'backwards'}));
   animateBoard=false;
@@ -3213,7 +3371,7 @@ document.addEventListener('click',async e=>{
   if(a=='tab'){
     const next=b.dataset.v;
     if(!D||next===tab||!tabs().includes(next))return;
-    navVersion++;tab=next;flt.q='';
+    directory=null;dirEpoch++;navVersion++;tab=next;flt.q='';
     if(next==='chat'&&b.dataset.chat&&cht.draft&&cht.cur){toast('Сохранён открытый диалог с черновиком')}
     else if(next==='chat'&&b.dataset.chat){cht.f=b.dataset.chat;cht.cur=null;cht.q='';cht.rows=[];cht.loaded=false;cht.draft=''}
 
@@ -3265,6 +3423,12 @@ document.addEventListener('click',async e=>{
   else if(a=='fintoday')run(()=>loadFin(today()));
   else if(a=='fingo'){run(async()=>{const version=navVersion;await loadFin(b.dataset.d);if(version===navVersion)scrollTo(0,0)})}
   else if(a=='msc'){run(async()=>{await api('/api/fin-settings',{ms_cash:b.checked});await loadFin();toast('Сохранено')})}
+  else if(a==='dir-open'||a==='dir-refresh')run(()=>openDirectory(a==='dir-open'))
+  else if(a==='dir-close'){directory=null;dirEpoch++;draw()}
+  else if(a==='dir-filter'){flt.dirMode=b.dataset.v;if(flt.dirMode==='repeat')flt.dirDay='latest';dirLimit=50;draw()}
+  else if(a==='dir-more'){dirLimit+=50;draw()}
+  else if(a==='dir-edit')cpDialog(D.cps.find(c=>c.id===id),()=>run(()=>openDirectory(false)))
+  else if(a==='dir-bind'){const g=directory.rows[+b.dataset.i];bindDialog(g,g.names[+b.dataset.j])}
   else if(a==='ledger-export')exportLedger()
   else if(a==='ledger-filter'){ledgerFilter=b.dataset.v;ledgerMax=50;draw()}
   else if(a==='ledger-more'){ledgerMax+=50;draw()}

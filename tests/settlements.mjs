@@ -80,7 +80,7 @@ try{
   assert.throws(()=>m.pay(owner,{kind:'sale',ref:id,amount:.01}),/остатка/);
   m.pay(owner,{kind:'purchase',ref:1,amount:30});
   totals(500,2901);assert.equal(entry(cp1).review,true);
-  const cp3=cp('Тёзка');cp('Тёзка');add('Тёзка',45);
+  const cp3=cp('Тёзка');assert.throws(()=>cp(' ТЁЗКА '),{code:409});db.prepare("INSERT INTO cps(name,type) VALUES('Тёзка','both')").run();add('Тёзка',45);
   const amb=calc().rows.find(g=>g.name==='Тёзка');
   assert.equal(amb.selected,'none');
   m.reconcile(owner,{key:amb.key,version:amb.version,sheetName:amb.name,cp:cp3});
