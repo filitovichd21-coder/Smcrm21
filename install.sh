@@ -927,13 +927,111 @@ function lockOrder(doc){
   if(db.prepare('SELECT 1 FROM goods_receipts WHERE doc=?').get(String(doc)))
     throw new Bad('По заказу уже есть приёмка. Состав и статус защищены от изменения',409);
 }
+// A committed CRM receipt owns exactly one outbound job. A lost POST response
+// may be reconciled with GET, never by submitting another supply.
+db.exec(`CREATE TABLE IF NOT EXISTS supply_queue(
+ receipt INTEGER PRIMARY KEY,uid TEXT NOT NULL UNIQUE,org TEXT NOT NULL,store TEXT NOT NULL,
+ state TEXT NOT NULL,body TEXT,remote TEXT,error TEXT DEFAULT '',attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0)`);
+const supplyConfig=()=>get('supply_moscow',{on:false});
+const isMoscow=x=>uuidOK(x.id)&&!x.archived&&ledgerNorm(x.name)==='москва';
+let supplyBusy=false;
+async function supplySettings(u,b){
+  if(u.role!=='owner')throw new Bad('Только владелец',403);
+  if(b.action==='retry'){
+    if(supplyBusy)throw new Bad('Идёт проверка, повторите позже');
+    const j=db.prepare('SELECT * FROM supply_queue WHERE receipt=?').get(+b.id);
+    if(!j||j.state!=='review'||!sameRoute(j))throw new Bad('Проверьте настройки приёмки');
+    db.prepare("UPDATE supply_queue SET state='waiting',error='',due=0,attempts=0 WHERE receipt=?").run(j.receipt);
+    return {ok:1};
+  }
+  if(b.action==='off'){
+    put('supply_moscow',{on:false});return {ok:1};
+  }
+  if(!['list','enable'].includes(b.action)||!TOKEN)throw new Bad('Проверьте подключение МойСклада');
+  const stores=(await all('/entity/store?filter=archived=false')).filter(isMoscow);
+  const orgs=(await all('/entity/organization?filter=archived=false')).filter(x=>uuidOK(x.id)&&!x.archived);
+  if(!stores.length||!orgs.length)throw new Bad('Нужны активный склад «Москва» и организация в МойСкладе');
+  const pick=x=>({id:x.id,name:x.name});
+  if(b.action==='list')return {stores:stores.map(pick),orgs:orgs.map(pick)};
+  const org=orgs.find(x=>x.id===b.org),store=stores.find(x=>x.id===b.store);
+  if(!org||!store)throw new Bad('Выберите организацию и склад «Москва»');
+  if(db.prepare("SELECT 1 FROM supply_queue WHERE state!='sent' AND (org!=? OR store!=?)").get(org.id,store.id))throw new Bad('Сначала сверьте незавершённые приёмки предыдущей организации и склада');
+  put('supply_moscow',{on:true,org:org.id,name:org.name,store:store.id});return {ok:1};
+}
+function sameRoute(j){
+ const c=supplyConfig();return c.on&&j.store===c.store&&j.org===c.org;
+}
+function queueSupply(id,b){
+ const c=supplyConfig();
+ if((b.route||'')!==(c.on?c.store+'/'+c.org:''))throw new Bad('Изменились настройки МойСклада. Обновите страницу',409);
+ if(c.on)db.prepare("INSERT INTO supply_queue(receipt,uid,org,store,state) VALUES(?,?,?,?,'waiting')").run(id,crypto.randomUUID(),c.org,c.store);
+}
+function supplyData(j){
+ const r=db.prepare('SELECT * FROM goods_receipts WHERE id=?').get(j.receipt);
+ const manual=r.doc.startsWith('man-'),p=receiptOrder(r.doc,manual);
+ const cp=manual?db.prepare('SELECT name,ms_id FROM cps').all().filter(x=>p.agent&&ledgerNorm(x.name)===ledgerNorm(p.agent)):db.prepare('SELECT ms_id FROM cps WHERE id=?').all(p.cp_id);
+ if(cp.length!==1||!uuidOK(cp[0].ms_id))deliveryIssue('Проверьте привязку поставщика к МойСкладу');
+ const cur=Object.keys(FX.ids).filter(k=>FX.ids[k]===p.cur);
+ if(cur.length!==1)deliveryIssue('Проверьте валюту и обновите справочники');
+ const stock=crmStock(),positions=r&&p.records.find(x=>x.id===r.id).lines.map(l=>{
+   const matches=stock.filter(x=>x.key===l.sku),x=matches[0],i=p.items.find(t=>t.id===l.line);
+   if(matches.length!==1||!uuidOK(x.msId)||!['product','variant'].includes(x.msType)||x.msQty==null)deliveryIssue('Нет однозначной связи с МойСкладом · '+l.name);
+   if(!i||!(i.price>=0)||r2(i.price)!==i.price)deliveryIssue('Проверьте закупочную цену');
+   return {assortment:msRef(x.msType,x.msId),quantity:l.qty,price:ledgerCents(i.price)};
+ });
+ if(!positions.length)deliveryIssue('Нет позиций приёмки');
+ const body={externalCode:'smcrm-'+j.uid,description:'SM CRM · приёмка №'+r.id+' · заказ '+r.doc,applicable:true,
+   moment:new Date(r.at+10800000).toISOString().slice(0,19).replace('T',' '),organization:msRef('organization',j.org),
+   store:msRef('store',j.store),agent:msRef('counterparty',cp[0].ms_id),rate:{currency:msRef('currency',cur[0])},positions};
+ if(p.hub_id){
+   const link=db.prepare("SELECT remote FROM hub_out WHERE k=? AND kind='purchaseorder'").get('purchase:'+p.hub_id);
+   if(link?.remote)body.purchaseOrder=msRef('purchaseorder',link.remote);
+ }
+ return body;
+}
+async function flushSupplies(){
+ if(supplyBusy||!supplyConfig().on)return;
+ supplyBusy=true;
+ try{
+  const j=db.prepare("SELECT * FROM supply_queue WHERE state='waiting' AND due<=? ORDER BY receipt LIMIT 1").get(Date.now());
+  if(!j)return;
+  try{
+   if(!sameRoute(j))deliveryIssue('Склад или организация изменились');
+   const path='/entity/supply',code='smcrm-'+j.uid;
+   const result=await saleMS(path+'?filter='+encodeURIComponent('externalCode='+code)+'&limit=2');
+   if(!Array.isArray(result.rows)||result.meta?.size!==result.rows.length||result.rows.length>1)deliveryIssue('Проверьте поиск приёмки');
+   let doc=result.rows[0],body=j.body&&JSON.parse(j.body);
+   if(!doc){
+     if(body)deliveryIssue('Проверьте приёмку в МойСкладе. Повторное создание заблокировано');
+     const store=await saleMS('/entity/store/'+j.store);
+     if(!isMoscow(store)||store.id!==j.store)deliveryIssue('Склад «Москва» изменён или недоступен');
+     if(!sameRoute(j))return;
+     body=supplyData(j);
+     const claim=db.prepare("UPDATE supply_queue SET body=? WHERE receipt=? AND body IS NULL AND state='waiting'").run(JSON.stringify(body),j.receipt);
+     if(!claim.changes)return;
+     doc=await saleMS(path,'POST',body);
+   }
+   if(!body||!uuidOK(doc.id)||doc.externalCode!==code||!doc.applicable||doc.description!==body.description||
+      ['store','organization','agent'].some(k=>idOf(doc[k])!==idOf(body[k]))||idOf(doc.rate?.currency)!==idOf(body.rate.currency))
+     deliveryIssue('Сверьте склад, поставщика и проведение приёмки');
+   const details=await saleMS(path+'/'+doc.id+'/positions?limit=1000');
+   const signature=rows=>JSON.stringify(rows.map(x=>[idOf(x.assortment),x.quantity,x.price]).sort());
+   if(!Array.isArray(details.rows)||details.meta?.size!==details.rows.length||signature(details.rows)!==signature(body.positions))deliveryIssue('Сверьте состав приёмки в МойСкладе');
+   db.prepare("UPDATE supply_queue SET state='sent',remote=?,error='' WHERE receipt=?").run(doc.id,j.receipt);
+  }catch(e){
+   const review=e instanceof Bad||j.attempts>=5;
+   db.prepare('UPDATE supply_queue SET attempts=attempts+1,state=?,error=?,due=? WHERE receipt=?').run(review?'review':'waiting',e instanceof Bad?e.message:'Нет ответа от МойСклада',Date.now()+10000*2**j.attempts,j.receipt);
+  }
+ }finally{supplyBusy=false}
+}
+
 function receiptHistory(doc){
   const history=new Map();
-  const rows=db.prepare('SELECT r.doc,r.id,r.at,r.note,u.name actor,l.line,l.sku,l.name,l.qty FROM goods_receipts r JOIN goods_lines l ON l.receipt=r.id LEFT JOIN users u ON u.id=r.actor '+(doc?'WHERE r.doc=? ':'')+'ORDER BY r.id DESC,l.id').all(...(doc?[doc]:[]));
-  for(const {doc,id,at,note,actor,...line} of rows){
+  const rows=db.prepare('SELECT r.doc,r.id,r.at,r.note,u.name actor,l.line,l.sku,l.name,l.qty,q.state,q.error,q.body IS NOT NULL pending FROM goods_receipts r JOIN goods_lines l ON l.receipt=r.id LEFT JOIN users u ON u.id=r.actor LEFT JOIN supply_queue q ON q.receipt=r.id '+(doc?'WHERE r.doc=? ':'')+'ORDER BY r.id DESC,l.id').all(...(doc?[doc]:[]));
+  for(const {doc,id,at,note,actor,state,error,pending,...line} of rows){
     if(!history.has(doc))history.set(doc,[]);
     const records=history.get(doc);
-    if(records.at(-1)?.id!==id)records.push({id,at,note,actor,lines:[]});
+    if(records.at(-1)?.id!==id)records.push({id,at,note,actor,state,error,pending,lines:[]});
     records.at(-1).lines.push(line);
   }
   return history;
@@ -1011,6 +1109,7 @@ function receiveGoods(u,b){
       i.pending=invRound(i.pending-qty);
       if(manual)db.prepare('UPDATE ms_po_items SET wait=? WHERE id=? AND doc=?').run(i.pending,i.id,doc);
     }
+    queueSupply(id,b);
     const done=p.items.every(i=>i.pending===0),status=done?'Получен':'В пути';
     if(manual)db.prepare('UPDATE ms_po SET state=?,stype=?,edited=1 WHERE id=?').run(status,done?'Successful':'Regular',doc);
     else db.prepare('UPDATE purchases SET status=? WHERE id=?').run(status,+doc);
@@ -2201,7 +2300,7 @@ function dataFor(u){
   if(adm){d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
-  if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.manualOrders=manualOrders();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
+  if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.manualOrders=manualOrders();d.supplyRoute=supplyConfig();d.debts=debtRows();d.ledger=settlements(u,d.debts)}
   if(u.role=='owner'){const b=balance(new URLSearchParams());d.balsum=b.days.length?{day:b.day,total:b.total,d1:b.d1,d7:b.d7,assets:b.assets,liab:b.liab,iss:(b.issues||[]).filter(x=>x.lvl=='err').length+(b.issues||[]).filter(x=>x.lvl=='warn').length}:null;d.balanceConflicts=get('date_conflicts',{}).days||[];d.sheets=get('sheets',[]);d.sheet_status=get('sheet_status',null);d.sbusy=sbusy}
   if(u.role=='owner')d.users=db.prepare('SELECT id,login,name,role,active,duties,last,desk FROM users ORDER BY id').all().map(x=>({...x}));
   workData(d);return d;
@@ -2511,6 +2610,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST)return j(200,saveSale(me,await json(q)));
+    if(p=='/api/supply-settings'&&POST)return j(200,await supplySettings(me,await json(q)));
     if(p=='/api/receive'&&POST)return j(200,receiveGoods(me,await json(q)));
     if(p=='/api/purchase'&&POST)return j(200,savePurchase(me,await json(q)));
     if(p=='/api/purchase-status'&&POST){
@@ -2590,6 +2690,7 @@ http.createServer(async(q,s)=>{
     console.error(e);j(500,{err:'Ошибка сервера'});
   }
 }).listen(PORT,()=>console.log('Space market CRM: порт '+PORT));
+setInterval(()=>flushSupplies().catch(()=>console.error('Ошибка очереди приёмок')),5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
 sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(gpRetry,5*60000);
 SM_EOF
@@ -2947,14 +3048,46 @@ const rcSum=(p,k)=>rcQty(p.items.reduce((s,i)=>s+i[k],0));
 const rcSupplier=p=>p.cp_name||p.agent||'Без поставщика';
 const rcNo=p=>p.inv_no||p.name||String(p.id);
 const rcButton=p=>p.openForReceipt?`<button class="btn sm" data-act="receive" data-doc="${esc(p.id)}">Принять товар</button>`:'';
+function supplyBar(){
+ const c=D.supplyRoute,owner=D.me.role==='owner';
+ const jobs=receivingOrders().flatMap(p=>p.records).filter(r=>r.state&&r.state!=='sent');
+ return `<section class="card"><div class="bar" style="justify-content:space-between"><b>МойСклад · Москва</b>${owner?`<button class="btn sm o" data-act="supply-config">${c?.on?'Приостановить':'Настроить'}</button>`:''}</div>
+ <div class="k">${c?.on?'Автопроведение новых приёмок · '+esc(c.name):'Передача выключена. Товар поступает только в CRM.'}</div>
+ ${jobs.length?`<p class="w">Без подтверждения · ${jobs.length}. Сначала проверьте журнал. <button class="btn sm o" data-act="supply-refresh">Обновить статус</button></p>`:''}</section>`;
+}
+function supplyStatus(r){
+ if(!r.state)return '<span class="k">Только CRM</span>';
+ if(r.state==='sent')return '<span class="g">Проведено · Москва</span>';
+ return `<span class="w">${r.state==='review'?'Нужна сверка':'В очереди'} · Москва</span>`;
+}
+async function setupSupply(){
+ const path='/api/supply-settings';
+ if(D.supplyRoute?.on){
+  if(!confirm('Приостановить отправку в МойСклад? Уже отправленные документы сохранятся.'))return;
+  await api(path,{action:'off'});await load();return;
+ }
+ const {stores,orgs}=await api(path,{action:'list'});
+ const choices=xs=>(xs.length>1?'<option value="">Выберите</option>':'')+xs.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} · ${esc(x.id.slice(-8))}</option>`).join('');
+ dlg('МойСклад · Москва',`<label>Организация<select name="org" required>${choices(orgs)}</select></label>
+ <label>Склад<select name="store" required>${choices(stores)}</select></label>
+ <p>Каждая новая партия будет проведена в МойСкладе и увеличит остаток. Вручную дублировать приёмку не нужно. Очередь возобновится, старые приёмки без очереди останутся в CRM.</p>
+ <p id="routeError" class="w" role="alert"></p>`,async f=>{
+  try{await api(path,{...f,action:'enable'});await load();toast('Автоприёмка включена')}
+  catch(e){$('#routeError').textContent=e.message;throw e}
+ },'Включить автопроведение');
+}
+
 function receiptView(){
  const orders=receivingOrders(),q=(flt.receipt||'').toLowerCase().trim();
  const docs=orders.filter(p=>[rcSupplier(p),rcNo(p),p.id,...p.items.map(i=>i.name)].join(' ').toLowerCase().includes(q));
  const open=docs.filter(p=>p.openForReceipt).sort((a,b)=>(a.eta||'9999').localeCompare(b.eta||'9999'));
  const history=docs.flatMap(p=>p.records.map(r=>({p,r}))).sort((a,b)=>b.r.id-a.r.id);
- return `<div class="bar" style="margin-top:16px"><input style="flex:1;min-width:180px" data-flt="receipt" aria-label="Поиск заказов" placeholder="Поставщик, товар или номер заказа" value="${esc(flt.receipt||'')}">
+ return `${supplyBar()}<div class="bar" style="margin-top:16px"><input style="flex:1;min-width:180px" data-flt="receipt" aria-label="Поиск заказов" placeholder="Поставщик, товар или номер заказа" value="${esc(flt.receipt||'')}">
  <button class="btn sm o" data-act="rcview">${ui.rcHistory?'Ожидают · '+open.length:'Журнал · '+history.length}</button></div>
- ${ui.rcHistory?`<h3>Проведённые приёмки · ${history.length}</h3>${history.map(({p,r})=>`<details class="card"><summary><b>№${r.id} · ${esc(rcSupplier(p))}</b> · ${rcQty(r.lines.reduce((s,i)=>s+i.qty,0))} шт.<div class="k">Заказ №${esc(rcNo(p))} · ${new Date(r.at).toLocaleString('ru-RU')} · ${esc(r.actor)}</div></summary>${r.lines.map(l=>`<div class="r"><span>${esc(l.name)}</span><b class="g">+${l.qty}</b></div>`).join('')}<p class="k">${esc(r.note)}</p><b>По заказу на сегодня</b>${p.items.map(i=>`<div class="r"><span>${esc(i.name)}</span><span class="k">Принято ${i.arrived} из ${i.qty} · ждём ${i.pending}</span></div>`).join('')}${rcButton(p)}</details>`).join('')||'<p class="k">Пока нет приёмок по этим заказам.</p>'}`:
+ ${ui.rcHistory?`<h3>Проведённые приёмки · ${history.length}</h3>${history.map(({p,r})=>`<details class="card"><summary><b>№${r.id} · ${esc(rcSupplier(p))}</b> · ${rcQty(r.lines.reduce((s,i)=>s+i.qty,0))} шт.<div class="k">Заказ №${esc(rcNo(p))} · ${new Date(r.at).toLocaleString('ru-RU')} · ${esc(r.actor)}</div>${supplyStatus(r)}</summary>
+ ${r.error?`<p class="w">${esc(r.error)}</p>`:''}
+ ${r.state==='review'&&D.me.role==='owner'&&D.supplyRoute?.on?`<button class="btn sm o" data-act="supply-retry" data-id="${r.id}">${r.pending?'Проверить в МойСкладе':'Повторить отправку'}</button>`:''}
+ ${r.lines.map(l=>`<div class="r"><span>${esc(l.name)}</span><b class="g">+${l.qty}</b></div>`).join('')}<p class="k">${esc(r.note)}</p><b>По заказу на сегодня</b>${p.items.map(i=>`<div class="r"><span>${esc(i.name)}</span><span class="k">Принято ${i.arrived} из ${i.qty} · ждём ${i.pending}</span></div>`).join('')}${rcButton(p)}</details>`).join('')||'<p class="k">Пока нет приёмок по этим заказам.</p>'}`:
  `<h3>Ожидают поставки · ${open.length}</h3>${open.map(p=>{
  const got=rcSum(p,'arrived'),total=rcSum(p,'qty');
  return `<section class="card slide"><div class="bar" style="justify-content:space-between"><div><b>${esc(rcSupplier(p))}</b> <span class="tag">${got?'Частично':'Ожидается'}</span><div class="k">Заказ №${esc(rcNo(p))} · ${dmy(p.date||p.moment.slice(0,10))}${p.eta?' · ждём '+dmy(p.eta):''}</div></div>${rcButton(p)}</div>
@@ -2967,6 +3100,7 @@ function receiptView(){
 function openReceipt(doc){
  const p=receivingOrders().find(p=>String(p.id)===doc);
  if(!p?.openForReceipt)return toast('Обновите список заказов','err');
+ const route=D.supplyRoute?.on?D.supplyRoute.store+'/'+D.supplyRoute.org:'';
  const token=newSale().requestId,lines=p.items.filter(i=>i.pending>0),stock=D.stock;
  const norm=s=>String(s||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
  const labels=new Map(),base=x=>x.n+(x.c?' · '+x.c:'');
@@ -2975,7 +3109,7 @@ function openReceipt(doc){
  const options=stock.map(x=>`<option value="${esc(label(x))}">`).join('');
  const matches=i=>stock.filter(x=>norm(x.n)===norm(i.name)||x.c&&norm(x.c)===norm(i.name));
  let busy=false;
- dlg('Приёмка · №'+rcNo(p),`<b>${esc(rcSupplier(p))}</b><p class="k">Укажите только эту партию. Пустая строка оставит товар в пути. Проверьте, что поставка ещё не включена в остаток.</p>
+ dlg('Приёмка · №'+rcNo(p),`<b>${esc(rcSupplier(p))}</b><p class="k">${route?'МойСклад · Москва · '+esc(D.supplyRoute.name):'Только склад CRM'}. Укажите только эту партию. Пустая строка оставит товар в пути. Проверьте, что поставка ещё не включена в остаток.</p>
  <div class="bar"><button type="button" class="btn sm o" id="rcAll">Принять весь остаток</button><button type="button" class="btn sm o" id="rcZero">Очистить</button></div>
  <datalist id="rcStock">${options}</datalist>
  ${lines.map(i=>{
@@ -3003,8 +3137,8 @@ function openReceipt(doc){
  }
  if(!batch.length)throw Error('Укажите количество поступившего товара');
  const units=rcQty(batch.reduce((s,l)=>s+l.qty,0));
- if(!confirm('Зачислить '+units+' шт. по заказу №'+rcNo(p)+'? После проведения состав заказа фиксируется.'))throw Error('Приёмка ещё не проведена');
- const result=await api('/api/receive',{doc,version:p.version,token,lines:batch,note:f.note});
+ if(!confirm('Зачислить '+units+' шт. по заказу №'+rcNo(p)+(route?' в CRM и МойСклад · Москва?':' в CRM?')+' После проведения состав заказа фиксируется.'))throw Error('Приёмка ещё не проведена');
+ const result=await api('/api/receive',{doc,route,version:p.version,token,lines:batch,note:f.note});
  ui.incv='receive';ui.rcHistory=true;flt.receipt='';toast('Приёмка №'+result.id+' проведена');
  await load().catch(()=>toast('Приёмка сохранена. Обновите страницу','err'));
  }catch(e){busy=false;ok.disabled=false;error.textContent=e.message;throw e}
@@ -3956,6 +4090,9 @@ function draw0(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
   const run=async fn=>{try{await fn()}catch(_){}};
+  if(a==='supply-refresh'){run(()=>load());return}
+  if(a==='supply-config'){run(setupSupply);return}
+  if(a==='supply-retry'){run(async()=>{await api('/api/supply-settings',{action:'retry',id});await load()});return}
   if(a==='receive'){openReceipt(b.dataset.doc);return}
   if(a==='rcview'){ui.rcHistory=!ui.rcHistory;draw();return}
   if(a==='inv'){run(()=>invDialog(b.dataset.key));return}
