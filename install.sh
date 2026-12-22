@@ -120,7 +120,7 @@ async function ms(p,n=0){
 async function all(p){let off=0;const rows=[];for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit=1000&offset='+off);rows.push(...j.rows);off+=1000;if(off>=j.meta.size)break;await sleep(200)}return rows}
 let busy=false,prog='',sbusy=false;
 const KINDS=[['demand','demand'],['retaildemand','retail'],['salesreturn','return'],['retailsalesreturn','return']];
-async function pages(p,step,cb){let off=0;for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit='+step+'&offset='+off);const rows=j.rows||[];if(rows.length)cb(rows);off+=step;if(!rows.length||off>=(j.meta?.size||0))break;await sleep(120)}}
+async function pages(p,step,cb){let off=0;for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit='+step+'&offset='+off);const rows=j.rows||[];if(rows.length)await cb(rows);off+=step;if(!rows.length||off>=(j.meta?.size||0))break;await sleep(120)}}
 const mskTime=(back=0)=>new Date(Date.now()+3*36e5-back).toISOString().slice(0,19).replace('T',' ');
 const idOf=m=>String(m?.meta?.href||m?.href||'').split('?')[0].split('/').pop();
 
@@ -170,7 +170,7 @@ async function syncDocs(st){
   for(const [ent,kind] of KINDS){
     try{
       const flt=!full&&since?'&filter='+encodeURIComponent('updated>='+since):'';
-      await pages('/entity/'+ent+'?order=moment,desc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+flt,50,rows=>{storeDocs(kind,rows,run);n+=rows.length;prog='Загружено документов: '+n});
+      await pages('/entity/'+ent+'?order=moment,desc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+flt,50,async rows=>{await completePositions(ent,rows);storeDocs(kind,rows,run);n+=rows.length;prog='Загружено документов: '+n});
     }catch(e){failed.add(kind);if(ent==='demand')throw e;warn.push(ent+': '+String(e.message||e).slice(0,120))}
   }
   if(full)tx(()=>{for(const kind of new Set(KINDS.map(x=>x[1]))){
@@ -2503,14 +2503,63 @@ function salesFeed(u,q){
   return {total,rows:out};
 }
 // Один чек на связанную пару. Сходство суммы и клиента не доказывает связь.
+// Same sale set as revenue. The warehouse comparison includes linked documents
+// on their actual posting day, even when that differs from the receipt date.
+function unitReport(from,to,user){
+ if(!isAdm(user))throw new Bad('Нет прав',403);
+ const t=tradeBook(from,to,user,{units:true});
+ const physical={demand:0,retail:0,return:0,missing:0},otherDays=[];
+ for(const d of db.prepare(`SELECT d.name,d.kind,d.moment,(SELECT SUM(qty) FROM ms_items WHERE doc=d.id) qty,
+  s.id sid,s.date FROM ms_docs d LEFT JOIN sales s ON s.export_uid=(SELECT f.uid FROM sale_delivery f JOIN sales z ON z.export_uid=f.uid WHERE f.dest='ms' AND f.remote=d.id LIMIT 1)
+  WHERE d.applicable=1 AND d.moment>=? AND d.moment<?`).iterate(from,addDays(to,1))){
+  if(d.qty==null)physical.missing++;else physical[d.kind]+=d.qty;
+  if(d.sid&&(d.date<from||d.date>to))otherDays.push(d);
+ }
+ for(const k of ['demand','retail','return'])physical[k]=invRound(physical[k]);
+ const delta=t.qtyMissing||physical.missing?null:invRound(t.units-physical.demand-physical.retail+physical.return);
+ return {from,to,physical,delta,otherDays,units:t.units,missing:t.qtyMissing,rows:t.rows};
+}
+function saleCredit(from,to,user){
+ if(!isAdm(user))throw new Bad('Нет прав',403);
+ const groups=new Map();
+ for(const row of db.prepare(`SELECT X.id,X.cp_id,c.name,X.cur,X.date,X.total,${PAID('sale')} paid
+  FROM sales X LEFT JOIN cps c ON c.id=X.cp_id WHERE X.date BETWEEN ? AND ? ORDER BY X.date DESC,X.id DESC`).iterate(from,to)){
+  const due=ledgerCents(row.total)-ledgerCents(row.paid);
+  if(due<=0)continue;
+  const k=(row.name?'c'+row.cp_id:'s'+row.id)+'#'+row.cur;
+  if(!groups.has(k))groups.set(k,{id:row.cp_id,name:row.name,cur:row.cur,due:0,checks:[]});
+  const g=groups.get(k);g.due+=due;g.checks.push({id:row.id,date:row.date,total:row.total,paid:r2(row.paid),due:due/100});
+ }
+ return [...groups.values()].map(g=>({...g,due:g.due/100}));
+}
+async function completePositions(ent,rows){
+ for(const d of rows){
+  const n=d.positions?.meta?.size;
+  if(Array.isArray(d.positions?.rows)&&d.positions.rows.length===n&&!d.positions.meta.nextHref)continue;
+  if(!uuidOK(d.id))throw new Error('Неизвестный документ');
+  const positions=[];
+  for(;;){
+   const page=await ms('/entity/'+ent+'/'+d.id+'/positions?expand=assortment&limit=100&offset='+positions.length);
+   if(!Number.isInteger(page.meta?.size)||!Array.isArray(page.rows))throw new Error('Нет списка позиций');
+   positions.push(...page.rows);
+   if(positions.length===page.meta.size)break;
+   if(!page.rows.length||positions.length>page.meta.size)throw new Error('Проверьте позиции документа');
+  }
+  if(!positions.length&&d.applicable!==false||Number.isInteger(n)&&positions.length!==n||new Set(positions.map(p=>p.id)).size!==positions.length)
+    throw new Error('Не все позиции документа загружены');
+  d.positions={rows:positions,meta:{size:positions.length}};
+ }
+}
 function tradeBook(from,to,user,detail=null){
  const full=isAdm(user),args=full?[from,to]:[from,to,user.id];
- const receipts=db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.rate,c.name client,${PAID('sale')} paid,
+ const receipts=db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.rate,c.name client,
+ (SELECT SUM(qty) FROM sale_items WHERE sale_id=X.id) qty,
+ (SELECT SUM(qty) FROM ms_items WHERE doc=d.id) remoteQty,${PAID('sale')} paid,
  EXISTS(SELECT 1 FROM sale_hold h WHERE h.uid=f.uid) held,f.state,f.remote,f.error,d.applicable,d.moment,d.cur dc,d.sum ds,d.usd du,d.name dn,
  (SELECT count(*) FROM sale_delivery v JOIN sales z ON z.export_uid=v.uid WHERE v.dest='ms' AND v.remote=f.remote AND v.remote<>'') links
  FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN sale_delivery f ON f.uid=X.export_uid AND f.dest='ms'
  LEFT JOIN ms_docs d ON d.id=f.remote WHERE X.date BETWEEN ? AND ? ${full?'':'AND X.user_id=?'} ORDER BY X.date DESC,X.id DESC`).all(...args);
- const docs=db.prepare(`SELECT id,name,substr(moment,1,10) date,kind,agent client,cur,sum total,usd FROM ms_docs d
+ const docs=db.prepare(`SELECT id,name,substr(moment,1,10) date,kind,agent client,cur,sum total,usd,(SELECT SUM(qty) FROM ms_items WHERE doc=d.id) qty FROM ms_docs d
  WHERE applicable=1 AND moment>=? AND moment<? AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=d.id)
  ${full?'':'AND lower(owner)=lower(?)'} ORDER BY moment DESC,id`).all(from,addDays(to,1),...(full?[]:[user.name]));
  const items=new Map();
@@ -2526,13 +2575,15 @@ function tradeBook(from,to,user,detail=null){
  }
  const byDay=new Map(),rows=[],similar=new Set(),cents=x=>Math.round(x*100);
  const key=x=>JSON.stringify([x.date,x.cur,cents(x.total),ledgerNorm(x.client||'')]);
- const start=()=>({app_n:0,ms_n:0,ret_n:0,app_usd:0,ms_usd:0,ret_usd:0,missing:0,issues:0,linked:0,fxCount:0,fxDelta:0,
+ const start=()=>({app_n:0,ms_n:0,ret_n:0,app_usd:0,ms_usd:0,ret_usd:0,missing:0,issues:0,linked:0,units:0,soldQty:0,returnQty:0,qtyMissing:0,creditN:0,fxCount:0,fxDelta:0,
   paid:0,due:0,excess:0,covered:0,cost:0,basis:0});
  const all=start();
  function add(x,src,value,paid,cost,why){
   if(!byDay.has(x.date))byDay.set(x.date,start());
   const due=paid==null?null:Math.max(0,value-paid);
   for(const a of [all,byDay.get(x.date)]){
+   if(x.qty==null)a.qtyMissing++;else a[src==='ret'?'returnQty':'soldQty']+=x.qty;
+   if(src==='app'&&cents(x.total)>cents(x.paid))a.creditN++;
    a[src+'_n']++;if(value==null)a.missing++;else a[src+'_usd']+=value;
    if(why.length)a.issues++;
    if(x.remote)a.linked++;
@@ -2540,7 +2591,7 @@ function tradeBook(from,to,user,detail=null){
    if(paid!=null){a.paid+=paid;a.due+=due;a.excess+=Math.max(0,paid-value)}
    if(cost!=null){a.covered++;a.cost+=cost;a.basis+=value}
   }
-  if(detail&&(!detail.issues||why.length))rows.push({date:x.date,src,number:x.name||x.id,client:x.client,cur:x.cur,total:x.total,
+  if(detail&&(!detail.issues||why.length)&&(!detail.units||src==='app'&&(!x.remote||why.length||x.remoteQty==null)))rows.push({date:x.date,src,qty:x.qty,remoteQty:full&&x.applicable?x.remoteQty:null,number:x.name||x.id,client:x.client,cur:x.cur,total:x.total,
    usd:value==null?null:value/100,paid:paid==null?null:paid/100,due:due==null?null:due/100,why,
    ...(full?{cost:cost==null?null:cost/100,linked:x.dn||x.remote,linkedUsd:x.du,rate:x.rate,fx:x.fx?x.fx/100:null,repair:user.role==="owner"&&x.state==="review"&&!x.remote&&!!x.held}:{})});
  }
@@ -2554,6 +2605,7 @@ function tradeBook(from,to,user,detail=null){
    if(x.links>1)why.push('Несколько чеков связаны с одной отгрузкой');
    if(!x.applicable)why.push('Нет проведённой отгрузки в загрузке');
    else{
+    if(x.qty!=null&&x.remoteQty!=null&&invRound(x.qty)!==invRound(x.remoteQty))why.push('Разное количество товара');
     if(x.date!==x.moment.slice(0,10))why.push('Разные даты');
     if(x.cur!==x.dc||cents(x.total)!==cents(x.ds))why.push('Разные суммы или валюты');
     else if(value!=null&&x.du!=null&&value!==cents(x.du))x.fx=value-cents(x.du);
@@ -2571,6 +2623,7 @@ function tradeBook(from,to,user,detail=null){
   add(x,x.kind==='return'?'ret':'ms',x.usd==null?null:cents(x.usd),null,null,why);
  }
  function finish(a){
+  a.soldQty=invRound(a.soldQty);a.returnQty=invRound(a.returnQty);a.units=invRound(a.soldQty-a.returnQty);
   a.n=a.app_n+a.ms_n;a.usd=a.app_usd+a.ms_usd-a.ret_usd;a.gross=a.usd+a.ret_usd;
   a.profit=a.basis-a.cost;a.margin=a.basis?r2(100*a.profit/a.basis):null;
   a.complete=a.n>0&&a.covered===a.n&&!a.ret_n&&!a.missing;
@@ -2582,7 +2635,7 @@ function tradeBook(from,to,user,detail=null){
  const out={from,to,...finish(all),days};
  if(detail){
   rows.sort((a,b)=>b.date.localeCompare(a.date));
-  out.rows=rows.slice(detail.offset,detail.offset+50);out.total=rows.length;
+  out.rows=detail.units?rows:rows.slice(detail.offset,detail.offset+50);out.total=rows.length;
  }
  return out;
 }
@@ -3367,7 +3420,7 @@ function receiptBases(ids,adm){
  return out;
 }
 
-function saveSale(u,b,wrap=tx){
+function saveSale(u,b,wrap=tx,requireBuyer=false){
   const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
   if(!id&&b.requestId&&!/^[a-f0-9]{32}$/.test(b.requestId))throw new Bad('Обновите форму продажи');
   const token=!id&&/^[a-f0-9]{32}$/.test(b.requestId||'')?b.requestId:null;
@@ -3384,6 +3437,11 @@ function saveSale(u,b,wrap=tx){
   if(!(rate>0&&Number.isFinite(rate)))throw new Bad('Проверьте курс');
   if(b.items?.length>80)throw new Bad('Максимум 80 позиций в чеке');
   const it=saleNames(items(b.items)),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
+  if(requireBuyer&&!cp){
+    const paid=id?db.prepare("SELECT coalesce(sum(amount),0) n FROM payments WHERE kind='sale' AND ref=?").get(id).n:
+      b.paid===''||b.paid==null?total:num(b.paid);
+    if(ledgerCents(paid)<ledgerCents(total))throw new Bad('Для продажи в долг выберите клиента');
+  }
   if(id)checkSettledEdit('sale',id,total,cur,cp);
   const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
   return wrap(()=>{
@@ -3889,7 +3947,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST){
-      const result=saveSale(me,await json(q));
+      const result=saveSale(me,await json(q),tx,true);
       dispatchSales();
       const row=db.prepare('SELECT export_uid FROM sales WHERE id=?').get(result.id);
       return j(200,{...result,shipment:shipmentStatus(row?.export_uid)});
@@ -3906,6 +3964,10 @@ http.createServer(async(q,s)=>{
     if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
     if(p=='/api/sale-review'&&POST)return j(200,await fixSale(me,await json(q)));
     if(p=='/api/shipment-report')return j(200,shipmentReport(me,url.searchParams));
+    if(p==='/api/units'||p==='/api/sale-credit'){
+      const {from,to}=period(url.searchParams);
+      return j(200,(p==='/api/units'?unitReport:saleCredit)(from,to,me));
+    }
     if(p=='/api/trade'){
       const q=url.searchParams,{from,to}=period(q);
       return j(200,tradeBook(from,to,me,{offset:Math.max(0,parseInt(q.get('offset'),10)||0),issues:q.get('issues')==='1'}));
@@ -4516,7 +4578,7 @@ ${adm()?`<div id="profit-sf">${profitPanel(f,true)}</div>`:''}
 <div class="tot"><span>Итого</span><b id="tot-sf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-sf">${eqText(f)}</div>
 <div class="fg">${f.id?'':`<label>Оплачено сейчас<input inputmode="decimal" id="paid-sf" data-form="sf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="sf" data-f="note" value="${esc(f.note)}"></label></div>
 ${f.id?'':`<details ${f.part?'open':''}><summary>Разделить оплату</summary><div class="fg"><label>Второй способ<select data-form="sf" data-f="second">${opt(METHODS,f.second||'Карта')}</select></label><label>Из оплаченного вторым способом<input inputmode="decimal" data-form="sf" data-f="part" value="${esc(f.part)}"></label></div></details>`}
-${f.id?'':'<div class="k" style="margin-bottom:10px">Если оплачено меньше суммы, остаток запишется как долг клиента.</div>'}
+${f.id?'':`<div class="bar"><button type="button" class="btn sm o" data-act="creditzero">В долг</button><button type="button" class="btn sm o" data-act="creditfull">Оплачено полностью</button><span id="sale-due" class="k">${creditHint(f)}</span></div>`}
 <div class="bar"><button class="btn" data-act="savesale">${f.id?'Сохранить изменения':'Провести продажу'}</button>${f.id?'<button class="btn o" data-act="cancelsale">Отмена</button>':''}</div>
 <div class="k">Отправка в МойСклад зависит от настроек обмена. Статус виден в чеке.</div></div>`}
 const receivingOrders=()=>[...D.purchases,...(D.manualOrders||[])];
@@ -4678,7 +4740,8 @@ function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.text
   if(f==='sf'&&$('#os-available'))$('#os-available').innerHTML=osAvailability();
   if(f==='sf'&&$('#profit-sf'))$('#profit-sf').innerHTML=profitPanel(o,true);
   const rr=$('#rr-'+f);if(rr){rr.hidden=o.cur=='USD';rr.firstChild.textContent='Курс для этого документа, '+(SYM[o.cur]||o.cur)+' за 1 $ '}
-  if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}}
+  if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}
+  if(f==='sf'&&$('#sale-due'))$('#sale-due').textContent=creditHint(o)}
 document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   if(t.dataset.chcp!==undefined)return;
   if(t.dataset.chq!==undefined){cht.q=t.value;clearTimeout(cht.qt);cht.qt=setTimeout(loadChats,350);return}
@@ -5446,7 +5509,7 @@ ${a.trade.days.length>1?`<div class="card"><h3>Общая выручка по д
 <div class="card"><div class="k">Продаж</div><div class="v">${a.cnt}</div>${dl(a.cnt,a.prev_cnt)}</div>
 <div class="card"><div class="k">Средний чек</div><div class="v">${fu(a.avg)}</div></div>
 <div class="card"><div class="k">Возвраты</div><div class="v">${fu(a.ret)}</div><div class="k">${a.rc} шт.</div></div></div>
-<div class="grid c3"><div class="card"><div class="k">Продано единиц товара</div><div class="v">${a.qty}</div></div>
+<div class="grid c3"><div class="card"><div class="k">МойСклад · отгрузки и розница за вычетом возвратов</div><div class="v">${pieces(a.qty)}</div></div>
 <div class="card"><div class="k">Прибыль по отчёту товаров МойСклада</div><div class="v">${tradeUSD(pf?.profit)}</div>
 <div class="k">${pf?.profit!=null?'База '+tradeUSD(pf.revenue)+' − себестоимость '+tradeUSD(pf.cost)+' · маржа '+pf.margin+'%':'Отчёт недоступен'}</div>
 ${pf?.profit!=null&&Math.abs(pf.revenue-a.rev)>.005?'<div class="w">База отчёта отличается от документов на '+tradeUSD(pf.revenue-a.rev)+'</div>':''}
@@ -5806,6 +5869,11 @@ document.addEventListener('click',async e=>{
   else if(a=='newcp')cpDialog(null,nid=>{if(f){o.cp_id=String(nid);draw()}});
   else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
+  else if(a==='creditzero'||a==='creditfull'){
+    sf.paidTouched=a==='creditzero';sf.paid=sf.paidTouched?'0':String(totalOf(sf));sf.part='';
+    $('#paid-sf').value=sf.paid;const part=document.querySelector('[data-form="sf"][data-f="part"]');if(part)part.value='';
+    updTot('sf');osRemember();
+  }
   else if(a=='savesale')run(async()=>{const {basis,...saleFields}=sf;const p={...saleFields,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
     if(osSaving)return;
     if(!sf.id&&sf.part){
@@ -6079,6 +6147,33 @@ function osFilter(){
  $('#os-products').innerHTML=osRows.map((x,i)=>(x.name+' '+x.code).toLowerCase().includes(q)?`<tr><td>${osButton('unit',x.name,i)}</td><td>${x.abc}</td><td>${x.q}</td><td>${x.qty??'—'}</td><td class="${x.cover!=null&&x.cover<=7?'w':''}">${x.cover??'—'}</td><td>${x.age??'—'}</td><td>${x.order??'—'}</td></tr>`:'').join('');
 }
 const tradeUSD=v=>v==null?'—':usdExact(Math.round(v*100));
+const pieces=n=>n==null?'нет данных':n.toLocaleString('ru-RU',{maximumFractionDigits:6})+' шт.';
+async function unitView(a,v){
+ const [from,to]=v.split('|'),epoch=osEpoch;
+ const t=await api('/api/'+a+'?'+new URLSearchParams({from,to}));
+ if(epoch!==osEpoch||!D)return;
+ const range=dmy(from)+(from===to?'':' – '+dmy(to));
+ if(a==='sale-credit')return osOpen('Долги по чекам · '+range,
+ '<p class="k">Остаток сейчас по продажам выбранного периода. Оплаты учтены за все даты. Общий баланс с закупками и другими долгами — в «Расчётах».</p>'+
+ (t.map(g=>`<details class="card"><summary><b>${esc(g.name||'Без клиента')} ${g.id?'№'+g.id:''} · ${fm(g.due,g.cur)}</b> · чеков ${g.checks.length}</summary>
+ ${g.checks.map(x=>'<p>№'+x.id+' · '+dmy(x.date)+' · '+fm(x.total,g.cur)+' · оплачено '+fm(x.paid,g.cur)+' · долг '+fm(x.due,g.cur)+'</p>').join('')}</details>`).join('')||'<p>Неоплаченных чеков нет.</p>'));
+ const p=t.physical;
+ osOpen('Сверка количества · '+range,`<section class="card">
+ <b>МойСклад · проведённые отгрузки ${pieces(p.demand)}</b>
+ <p>Розница +${pieces(p.retail)} · возвраты −${pieces(p.return)}</p>
+ <p>МойСклад после возвратов · ${pieces(rcQty(p.demand+p.retail-p.return))}</p>
+ <p>Общий отчёт после возвратов · ${pieces(t.units)}</p>
+ <b>Разница с МойСкладом · ${pieces(t.delta)}</b>
+ ${p.missing||t.missing?'<p class="w">Загружены не все позиции. Итоги неполные.</p>':''}</section>
+ <p class="k">По последней загрузке. Ниже показаны чеки без подтверждённой пары, расхождения и документы с разными датами. Оплата на количество не влияет.</p>`+
+ (t.rows.map(x=>`<section class="card"><b>Чек №${x.number} · ${esc(x.client||'Без клиента')} · ${dmy(x.date)}</b><p>CRM ${pieces(x.qty)} · ${x.linked?'МойСклад №'+esc(x.linked)+' · '+pieces(x.remoteQty):'нет связи с отгрузкой'}</p>
+ <div class="k">${esc(x.why.join(' · '))}</div>${x.repair?osButton('repair','Сверить клиента и отгрузку',String(x.number)):''}</section>`).join('')+
+ t.otherDays.map(x=>'<p>МойСклад №'+esc(x.name)+' · '+pieces(x.qty)+' · чек №'+x.sid+' за '+dmy(x.date)+'</p>').join('')||'<p>Расхождений по связанным чекам не найдено.</p>'));
+}
+function creditHint(s){
+ const due=s.paid===''?0:Math.round((totalOf(s)-N(s.paid))*100)/100;
+ return due>0?'Долг '+fm(due,s.cur)+(s.cp_id?' · в продаже учтено всё количество':' · выберите клиента'):'Оставьте поле оплаты пустым для полной оплаты или укажите 0 для продажи в долг.';
+}
 function tradePanel(t,compact=false){
  if(!t)return '';
  const date=t.from===t.to?dmy(t.from):dmy(t.from)+' – '+dmy(t.to);
@@ -6088,6 +6183,9 @@ function tradePanel(t,compact=false){
  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))">${card(t.missing?'Известная сумма после возвратов':'Выручка после возвратов',t.usd,t.n+' продаж · возвратов '+t.ret_n+' на '+tradeUSD(t.ret_usd))}
  ${compact?'':card('Оплачено по чекам CRM',t.paid,'Все оплаты этих чеков на сейчас')+card('Осталось оплатить по CRM',t.due,'Включая частично оплаченные чеки')}
  ${!t.covered?'':card(t.complete?'Валовая прибыль':'Прибыль по части чеков',t.profit,t.covered+' из '+t.n+' · база '+tradeUSD(t.basis)+' · себестоимость '+tradeUSD(t.cost)+(t.margin==null?'':' · маржа '+t.margin+'%'))}</div>
+ <div class="bar"><b>${t.qtyMissing?'Известно':'Продано'} · ${pieces(t.soldQty)}</b><span class="k">Возвраты ${pieces(t.returnQty)} · после возвратов ${pieces(t.units)}</span>
+ ${adm()&&!compact?osButton('units','Сверить количество',ref)+osButton('sale-credit','Чеки с долгом · '+t.creditN,ref):''}</div>
+ ${t.qtyMissing?'<div class="w">Нет позиций по '+t.qtyMissing+' документам. Количество неполное.</div>':''}
  <div class="k">Оборот до возвратов ${tradeUSD(t.gross)} · CRM ${t.app_n} (${tradeUSD(t.app_usd)}) · МойСклад отдельно ${t.ms_n} (${tradeUSD(t.ms_usd)}) · связанных отгрузок ${t.linked}. Использован курс чека или сохранённая сумма документа.</div>
  ${!compact&&t.ms_n?'<div class="k">Оплаты и долги по отдельным документам МойСклада неизвестны. В оплатах CRM они не учтены.</div>':''}
  ${t.complete===false&&t.n?'<div class="k">Общая прибыль недоступна. Для расчёта нужны себестоимость и курс всех продаж и возвратов.</div>':''}
@@ -6105,7 +6203,7 @@ async function tradeDetails(v){
  osOpen(i==='1'?'Требуют сверки':'Расшифровка продаж',
  tradePanel(t)+`<div class="k">${t.total?'Документы '+(offset+1)+'–'+(offset+t.rows.length)+' из '+t.total:'Нет документов'}</div>`+
  t.rows.map(x=>`<section class="card" style="overflow-wrap:anywhere"><div class="bar" style="justify-content:space-between"><b>${x.src==='app'?'Чек CRM':x.src==='ret'?'Возврат':'МойСклад'} №${esc(String(x.number))} · ${dmy(x.date)}</b><b>${tradeUSD(x.usd==null?null:x.src==='ret'?-x.usd:x.usd)}</b></div>
- <div>${esc(x.client||'Без клиента')} · ${fm(x.total,x.cur)} ${x.rate&&x.cur!=='USD'?'· курс '+x.rate:''}</div>
+ <div>${esc(x.client||'Без клиента')} · ${pieces(x.qty)} · ${fm(x.total,x.cur)} ${x.rate&&x.cur!=='USD'?'· курс '+x.rate:''}</div>
  ${x.src==='app'?'<div class="k">Оплачено '+tradeUSD(x.paid)+' · долг '+tradeUSD(x.due)+'</div>':''}
  ${x.cost!=null?'<div class="k">Себестоимость '+tradeUSD(x.cost)+' · прибыль '+tradeUSD(x.usd-x.cost)+'</div>':''}
  ${x.linked?'<div class="k">Отгрузка '+esc(String(x.linked))+' · '+tradeUSD(x.linkedUsd)+' · учтён только чек</div>':''}
@@ -6137,6 +6235,7 @@ async function repairView(v,b){
  }finally{b.disabled=false}
 }
 async function osAction(a,v,b){
+ if(a==='units'||a==='sale-credit')return unitView(a,v);
  if(a==='repair')return repairView(v,b);
  if(a==='trade')return tradeDetails(v);
  if(a==='close')return osDialog.close();
