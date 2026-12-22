@@ -120,7 +120,7 @@ async function ms(p,n=0){
 async function all(p){let off=0;const rows=[];for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit=1000&offset='+off);rows.push(...j.rows);off+=1000;if(off>=j.meta.size)break;await sleep(200)}return rows}
 let busy=false,prog='',sbusy=false;
 const KINDS=[['demand','demand'],['retaildemand','retail'],['salesreturn','return'],['retailsalesreturn','return']];
-async function pages(p,step,cb){let off=0;for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit='+step+'&offset='+off);const rows=j.rows||[];if(rows.length)cb(rows);off+=step;if(!rows.length||off>=(j.meta?.size||0))break;await sleep(120)}}
+async function pages(p,step,cb){let off=0;for(;;){const j=await ms(p+(p.includes('?')?'&':'?')+'limit='+step+'&offset='+off);const rows=j.rows||[];if(rows.length)await cb(rows);off+=step;if(!rows.length||off>=(j.meta?.size||0))break;await sleep(120)}}
 const mskTime=(back=0)=>new Date(Date.now()+3*36e5-back).toISOString().slice(0,19).replace('T',' ');
 const idOf=m=>String(m?.meta?.href||m?.href||'').split('?')[0].split('/').pop();
 
@@ -159,7 +159,7 @@ function storeDocs(kind,rows,run){
     const f=prior&&prior.cur===iso&&prior.moment===r.moment&&prior.quote===(+r.rate?.value||0)?prior.factor:live;
     if(f>0)db.prepare('INSERT OR REPLACE INTO os_fx VALUES(?,?,?,?,?)').run(r.id,iso,r.moment||'',+r.rate?.value||0,f);
     db.prepare('DELETE FROM ms_items WHERE doc=?').run(r.id);
-    db.prepare('INSERT OR REPLACE INTO ms_docs(id,kind,name,moment,sum,cur,usd,agent,owner,store,applicable,run,cash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,kind,r.name||'',r.moment||'',sum,iso,f==null?null:r2(sum*f),r.agent?.name||'',r.owner?.name||'',r.store?.name||'',r.applicable===false?0:1,run,kind=='retail'&&typeof r.cashSum=='number'?r2(r.cashSum/100):null);
+    db.prepare('INSERT OR REPLACE INTO ms_docs(id,kind,name,moment,sum,cur,usd,agent,owner,store,applicable,run,cash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,kind,r.name||'',(/(Z|[+-]\d\d:\d\d)$/.test(r.moment)&&msMinute(r.moment)?msMinute(r.moment).replace('T',' ')+':00':r.moment||''),sum,iso,f==null?null:r2(sum*f),r.agent?.name||'',r.owner?.name||'',r.store?.name||'',r.applicable===false?0:1,run,kind=='retail'&&typeof r.cashSum=='number'?r2(r.cashSum/100):null);
     for(const p of r.positions?.rows||[]){const a=p.assortment||{},q=p.quantity||0,pr=(p.price||0)/100,line=q*pr*(1-(p.discount||0)/100);
       db.prepare('INSERT INTO ms_items(doc,name,code,qty,price,sum,usd) VALUES(?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,r2(line),f==null?null:r2(line*f))}
   }});
@@ -170,7 +170,7 @@ async function syncDocs(st){
   for(const [ent,kind] of KINDS){
     try{
       const flt=!full&&since?'&filter='+encodeURIComponent('updated>='+since):'';
-      await pages('/entity/'+ent+'?order=moment,desc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+flt,50,rows=>{storeDocs(kind,rows,run);n+=rows.length;prog='Загружено документов: '+n});
+      await pages('/entity/'+ent+'?order=moment,desc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+flt,50,async rows=>{await completePositions(ent,rows);storeDocs(kind,rows,run);n+=rows.length;prog='Загружено документов: '+n});
     }catch(e){failed.add(kind);if(ent==='demand')throw e;warn.push(ent+': '+String(e.message||e).slice(0,120))}
   }
   if(full)tx(()=>{for(const kind of new Set(KINDS.map(x=>x[1]))){
@@ -184,13 +184,27 @@ async function syncDocs(st){
 }
 async function syncCps(st){
   let added=0;
-  await pages('/entity/counterparty?order=name',1000,rows=>tx(()=>{for(const r of rows){
+  const rows=[],counts=new Map(),locals=new Map();
+  for(;;){
+   const page=await ms('/entity/counterparty?order=name&limit=1000&offset='+rows.length);
+   if(!Array.isArray(page.rows)||!Number.isInteger(page.meta?.size)||page.rows.some(r=>!uuidOK(r.id)))throw Error('Неполный справочник');
+   rows.push(...page.rows);
+   if(rows.length===page.meta.size)break;
+   if(!page.rows.length||rows.length>page.meta.size)throw Error('Повторите загрузку справочника');
+  }
+  if(new Set(rows.map(r=>r.id)).size!==rows.length)throw Error('Повторите загрузку справочника');
+  const key=r=>ledgerNorm(r.name)+'|'+phoneKey(r.phone);
+  for(const r of rows)counts.set(key(r),(counts.get(key(r))||0)+1);
+  for(const r of db.prepare('SELECT * FROM cps').all())locals.set(key(r),locals.has(key(r))?null:r);
+  tx(()=>{for(const r of rows){
+    if(r.archived)continue;
     const name=str(r.name,120);if(!name)continue;
     const tags=(r.tags||[]).join(' ').toLowerCase(),type=/поставщик|supplier/.test(tags)?'supplier':'client',phone=str(r.phone,40);
-    const ex=db.prepare('SELECT id,ms_id FROM cps WHERE ms_id=?').get(r.id)||db.prepare('SELECT id,ms_id FROM cps WHERE ms_id IS NULL AND lower(name)=lower(?)').get(name);
+    const ex=db.prepare('SELECT id,ms_id FROM cps WHERE ms_id=?').get(r.id)||
+      (counts.get(key(r))===1&&[10,11,12,13,14,15].includes(phoneKey(r.phone).length)&&locals.get(key(r))&&!agentFor(locals.get(key(r)).id)&&locals.get(key(r)));
     if(ex)db.prepare("UPDATE cps SET ms_id=?,name=?,phone=CASE WHEN ?!='' THEN ? ELSE phone END WHERE id=?").run(r.id,ex.ms_id?name:db.prepare('SELECT name FROM cps WHERE id=?').get(ex.id).name,phone,phone,ex.id);
     else{db.prepare('INSERT INTO cps(name,type,phone,note,created,ms_id) VALUES(?,?,?,?,?,?)').run(name,type,phone,str(r.description,500),Date.now(),r.id);added++}
-  }}));
+  }});
   st.cps=db.prepare('SELECT COUNT(*) n FROM cps WHERE ms_id IS NOT NULL').get().n;st.cps_new=added;
 }
 const hid=m=>String(m?.href||'').split('?')[0].split('/').pop()||'';
@@ -749,6 +763,9 @@ async function hubReadMoney(){
 }
 // Record a draft seen during normal MoySklad polling. Do not overwrite local sales during a fetch.
 function observeDraft(r){
+  db.prepare(`UPDATE sale_delivery SET state='review',error='Связанная вручную отгрузка изменена. Проверьте документ'
+   WHERE remote=? AND dest='ms' AND state='sent' AND (stamp<? OR ?=0)
+   AND EXISTS(SELECT 1 FROM sale_hold WHERE uid=sale_delivery.uid)`).run(r.id,r.updated||'',r.applicable===false?0:1);
   if(!uuidOK(r.syncId))return;
   if(postedSale(r.syncId)){
     db.prepare("UPDATE sale_delivery SET state='review',error='Отгрузка изменена в МойСкладе. Сверьте документ' WHERE dest='ms' AND uid=? AND remote=? AND state='sent' AND (stamp<? OR ?=0)").run(r.syncId,r.id,r.updated||'',r.applicable===false?0:1);
@@ -1608,7 +1625,130 @@ async function saleMS(path,method='GET',body){
   }
   return r.json();
 }
-async function sendDemand(job,s,c){
+// MoySklad returns Moscow wall time at minute precision.
+function msMinute(value){
+ const m=/^(\d{4}-\d\d-\d\d)[ T]([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)?$/.exec(value);
+ if(!m)return '';
+ const date=new Date(m[1]+'T00:00Z');
+ if(!Number.isFinite(+date)||date.toISOString().slice(0,10)!==m[1])return '';
+ const t=Date.parse(m[1]+'T'+m[2]+':'+m[3]+(m[4]||'+03:00'));
+ return Number.isFinite(t)?new Date(t+10800000).toISOString().slice(0,16):'';
+}
+const sameMinute=(a,b)=>!!msMinute(a)&&msMinute(a)===msMinute(b);
+db.exec(`CREATE TABLE IF NOT EXISTS cp_route(cp INTEGER PRIMARY KEY,agent TEXT,flight TEXT);
+ CREATE TRIGGER IF NOT EXISTS route_drop AFTER DELETE ON cps BEGIN DELETE FROM cp_route WHERE cp=old.id; END;
+ CREATE TRIGGER IF NOT EXISTS route_edit AFTER UPDATE OF name,phone ON cps WHEN new.name IS NOT old.name OR new.phone IS NOT old.phone
+ BEGIN DELETE FROM cp_route WHERE cp=old.id AND flight IS NULL; END;
+ CREATE TABLE IF NOT EXISTS sale_hold(uid TEXT PRIMARY KEY);
+ INSERT OR IGNORE INTO sale_hold SELECT uid FROM sale_delivery WHERE dest='ms' AND state='review' AND error='У клиента нет связи с МойСкладом' AND remote='';`);
+const agentFor=id=>db.prepare('SELECT coalesce(c.ms_id,r.agent) agent FROM cps c LEFT JOIN cp_route r ON c.id=r.cp WHERE c.id=?').get(id)?.agent;
+const phoneKey=s=>String(s||'').replace(/\D/g,'').replace(/^8(?=\d{10}$)/,'7');
+async function completeList(path){
+ const v=await saleMS(path+'&limit=1000');
+ if(!Array.isArray(v.rows)||v.meta?.size!==v.rows.length||v.meta.nextHref||v.rows.some(x=>!uuidOK(x.id)))deliveryIssue('Список неполный. Проверьте в МойСкладе');
+ return v.rows;
+}
+let fixing=false;
+async function fixSale(u,b){
+ ownerOnly(u);
+ if(fixing||runningDest.has('ms'))deliveryIssue('Идёт обмен. Повторите позже');
+ fixing=true;runningDest.add('ms');
+ try{
+  const sid=Number(b.sid),c=saleConfig();
+  const read=()=>db.prepare(`SELECT f.* FROM sale_delivery f JOIN sales s ON s.export_uid=f.uid AND s.id=f.sid
+   JOIN posted_sales p ON p.uid=f.uid WHERE f.dest='ms' AND f.sid=? AND f.state='review' AND f.remote='' AND NOT f.pending AND EXISTS(SELECT 1 FROM sale_hold WHERE uid=f.uid)
+   AND p.attempted IS NULL AND p.confirmed IS NULL`).get(sid);
+  const job=read();
+  if(!job||!c.ms||!c.post)deliveryIssue('Проверьте режим проведения и статус чека. Повторная отправка заблокирована');
+  const s=JSON.parse(job.payload),cpRead=()=>db.prepare('SELECT id,name,phone,ms_id FROM cps WHERE id=?').get(s.cp);
+  const cp=cpRead(),agent=agentFor(s.cp);
+  if(!cp||s.removed||s.id!==sid)deliveryIssue('Проверьте клиента и чек');
+  const guard=()=>{
+   if(encoded(read())!==encoded(job)||encoded(cpRead())!==encoded(cp)||agentFor(s.cp)!==agent||encoded(c)!==encoded(saleConfig()))deliveryIssue('Данные изменились. Откройте сверку заново');
+  };
+  const view={sid,name:cp.name,phone:cp.phone,date:s.date,cur:s.cur,total:s.total,city:s.city,items:s.items};
+  const approve=data=>{
+   guard();
+   view.key=crypto.createHash('sha256').update(encoded([job,cp,agent,c,data])).digest('hex');
+   if(!b.action)return false;
+   if(b.key!==view.key)deliveryIssue('Предпросмотр устарел. Повторите проверку');
+   return true;
+  };
+  if(!agent){
+   const q=str(b.q,120)||cp.name;
+   const rows=await completeList('/entity/counterparty?search='+encodeURIComponent(q));
+   const flight=db.prepare('SELECT flight FROM cp_route WHERE cp=?').get(cp.id)?.flight;
+   view.query=q;view.clients=rows.filter(x=>!x.archived).map(x=>({id:x.id,name:str(x.name,120),phone:str(x.phone,40)}));
+   view.create=!rows.length&&!flight&&q===cp.name;
+   if(!approve([q,view.clients,view.create]))return view;
+   let id=view.clients.find(x=>x.id===b.action)?.id;
+   if(view.create&&b.action==='client'){
+    const externalCode='crm-'+crypto.randomUUID();
+    db.prepare('INSERT INTO cp_route(cp,flight) VALUES(?,?)').run(cp.id,externalCode);
+    const r=await saleMS('/entity/counterparty','POST',{name:cp.name,phone:cp.phone||'',externalCode});
+    guard();
+    if(!uuidOK(r.id)||r.externalCode!==externalCode||r.archived||r.name!==cp.name)deliveryIssue('Создание не подтверждено. Найдите клиента вручную');
+    id=r.id;
+   }
+   if(!id)deliveryIssue('Выберите клиента из списка');
+   tx(()=>{
+    if(!db.prepare('SELECT 1 FROM cps WHERE ms_id=?').get(id)){
+     db.prepare('UPDATE cps SET ms_id=? WHERE id=?').run(id,cp.id);
+     db.prepare('DELETE FROM cp_route WHERE cp=?').run(cp.id);
+    }else db.prepare('INSERT OR REPLACE INTO cp_route(cp,agent) VALUES(?,?)').run(cp.id,id);
+    db.prepare('INSERT OR IGNORE INTO sale_hold VALUES(?)').run(job.uid);
+    db.prepare("UPDATE sale_delivery SET error='Проверьте отгрузку после выбора клиента' WHERE uid=? AND dest='ms'").run(job.uid);
+   });
+   return {bound:true};
+  }
+  const {target,doc}=await sendDemand(job,s,c,true);
+  if(doc)deliveryIssue('Найден документ с идентификатором CRM. Проверьте его вручную');
+  const amount=Math.round(s.total*100),filter=encodeURIComponent('moment>='+s.date+' 00:00:00;moment<'+addDays(s.date,1)+' 00:00:00');
+  view.agent=agent;
+  view.docs=[];
+  for(const kind of ['demand','retaildemand']){
+   for(const d of await completeList('/entity/'+kind+'?filter='+filter)){
+    if(d.externalCode===target.externalCode||d.syncId===job.uid)deliveryIssue('Документ CRM уже существует');
+    if(!msMinute(d.moment)||msMinute(d.moment).slice(0,10)!==s.date)deliveryIssue('Проверьте дату документа');
+    if(!Number.isFinite(d.sum))deliveryIssue('Не получена сумма документа');
+    if(d.sum!==amount&&idOf(d.agent)!==agent)continue;
+    if(uuidOK(d.syncId)&&db.prepare("SELECT 1 FROM sale_delivery WHERE uid=? AND dest='ms' AND remote<>?").get(d.syncId,d.id))deliveryIssue('Есть несверенная отгрузка CRM');
+    if(db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND remote=?").get(d.id))continue;
+    const candidate={id:d.id,name:str(d.name,80),kind,moment:d.moment,updated:d.updated,amount:d.sum/100,cur:FX.ids[idOf(d.rate?.currency)]||'?',ok:false};
+    if(kind==='demand'&&d.updated&&d.sum===amount&&idOf(d.agent)===agent&&!String(d.externalCode||'').startsWith('smcrm-')&&!String(d.description||'').startsWith('SM CRM №')&&msMinute(d.moment).slice(0,10)===s.date){
+     const lines=await remoteLines('/entity/demand/'+d.id);
+     candidate.ok=!shipmentDifferences(d,{...target,moment:d.moment,description:d.description},lines,amount).length;
+    }
+    view.docs.push(candidate);
+   }
+  }
+  if(!approve([view.docs,target]))return view;
+  const chosen=view.docs.find(x=>x.ok&&x.id===b.action);
+  if(chosen){
+   if(db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND remote=?").get(chosen.id))deliveryIssue('Отгрузка уже связана');
+   tx(()=>{
+    db.prepare("UPDATE sale_delivery SET remote=?,stamp=?,state='sent',error='',touched=? WHERE uid=? AND dest='ms'").run(chosen.id,chosen.updated,Date.now(),job.uid);
+    db.prepare('UPDATE posted_sales SET number=? WHERE uid=?').run(chosen.name,job.uid);
+   });
+   requestReport();return {linked:true};
+  }
+  if(view.docs.length||b.action!=='ship')deliveryIssue('Проверьте возможные совпадения');
+  db.prepare("UPDATE sale_delivery SET state='waiting' WHERE uid=? AND dest='ms'").run(job.uid);
+  try{
+   const r=await postShipment(job,c,'/entity/demand',null,target,postedSale(job.uid),amount);
+   if(!r.remote)deliveryIssue('Обновите отчёт');
+   db.prepare("UPDATE sale_delivery SET state='sent',pending=0,error='',remote=?,stamp=?,touched=? WHERE uid=? AND revision=? AND dest='ms'").run(r.remote,r.stamp,Date.now(),job.uid,job.revision);
+   db.prepare('DELETE FROM sale_hold WHERE uid=?').run(job.uid);
+   return {sent:true};
+  }catch(e){
+   db.prepare("UPDATE sale_delivery SET state='review',error='Проверьте результат проведения' WHERE uid=? AND dest='ms' AND revision=?").run(job.uid,job.revision);
+   throw e;
+  }
+ }finally{fixing=false;runningDest.delete('ms')}
+}
+
+async function sendDemand(job,s,c,preview=false){
+  if(!preview&&db.prepare('SELECT 1 FROM sale_hold WHERE uid=?').get(job.uid))deliveryIssue('Проверьте клиента и отгрузку в отчёте продаж');
   const posted=postedSale(job.uid);
   const path='/entity/demand',code='smcrm-'+job.uid;
   const existing=await saleMS(path+'?filter='+encodeURIComponent('syncId='+job.uid)+'&limit=2');
@@ -1628,7 +1768,8 @@ async function sendDemand(job,s,c){
   if(posted&&(posted.org!==c.org||posted.store&&posted.store!==store||!s.cp&&posted.walkIn&&posted.walkIn!==c.walkIn))deliveryIssue('Изменились организация, склад или розничный покупатель. Сверьте настройки');
   if(posted&&db.prepare('SELECT 1 FROM inv_missed WHERE sid=?').get(s.id))deliveryIssue('Не все товары списаны в CRM. Проверьте карточки');
   if(!uuidOK(store))deliveryIssue('Выберите склад для города продажи');
-  const agent=s.cp?db.prepare('SELECT ms_id FROM cps WHERE id=?').get(s.cp)?.ms_id:c.walkIn;
+  const agent=s.cp?agentFor(s.cp):c.walkIn;
+  if(posted&&s.cp&&!uuidOK(agent)&&!job.remote)db.prepare('INSERT OR IGNORE INTO sale_hold VALUES(?)').run(job.uid);
   if(!uuidOK(agent))deliveryIssue(s.cp?'У клиента нет связи с МойСкладом':'Не выбран покупатель для анонимной продажи');
   const currencies=Object.keys(FX.ids).filter(id=>FX.ids[id]===s.cur);
   if(currencies.length!==1)deliveryIssue('Не определена валюта документа. Обновите справочники');
@@ -1654,6 +1795,7 @@ async function sendDemand(job,s,c){
       expected.delete(rows[0].msId);
     }
     if(expected.size)deliveryIssue('Проверьте списание в CRM');
+    if(preview)return {doc,target:{...data,syncId:job.uid,externalCode:code}};
     return postShipment(job,c,path,doc,{...data,syncId:job.uid,externalCode:code},posted,Math.round(s.total*100));
   }
   if(!doc)Object.assign(data,{syncId:job.uid,externalCode:code});
@@ -1667,7 +1809,7 @@ async function sendDemand(job,s,c){
 // Persist the proposed body before writing. A timeout can trigger a readback,
 // never another blind create. A changed external version requires owner review.
 async function postShipment(job,c,path,doc,target,link,total){
- const demandOK=(d,b,rows)=>d.syncId===job.uid&&d.moment?.slice(0,19)===b.moment&&matchesDoc(d,b,rows);
+ const demandOK=(d,b,rows)=>d.syncId===job.uid&&sameMinute(d.moment,b.moment)&&matchesDoc(d,b,rows);
  const current=()=>encoded(saleConfig())===encoded(c)&&db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND uid=? AND revision=? AND state='waiting'").get(job.uid,job.revision);
  const verify=async d=>{
    if(!uuidOK(d?.id)||job.remote&&job.remote!==d.id||!d.updated||d.sum!==total||!demandOK(d,target,await remoteLines(path+'/'+d.id)))deliveryIssue('Сверьте проведение, сумму и позиции отгрузки');
@@ -1725,7 +1867,7 @@ function shipmentDifferences(d,b,rows,total){
  const diff=[];
  if(d.applicable!==true)diff.push('проведение');
  if(d.sum!==total)diff.push('сумма');
- if(d.moment?.slice(0,19)!==b.moment)diff.push('дата или время');
+ if(!sameMinute(d.moment,b.moment))diff.push('дата или время');
  if(d.description!==b.description)diff.push('версия или комментарий');
  for(const [k,label] of Object.entries({organization:'организация',agent:'покупатель',store:'склад',supply:'приёмка',purchaseOrder:'заказ'}))
    if(idOf(d[k])!==idOf(b[k]))diff.push(label);
@@ -1733,6 +1875,7 @@ function shipmentDifferences(d,b,rows,total){
  if(shipmentLines(rows)!==shipmentLines(b.positions))diff.push('товары, количество, цена или скидка');
  return diff;
 }
+const auditStart=Date.now();
 let auditBusy=false;
 async function auditShipments(){
  if(auditBusy||!TOKEN||!saleConfig().ms)return;
@@ -1742,8 +1885,8 @@ async function auditShipments(){
    JOIN posted_sales p ON p.uid=f.uid JOIN sales s ON s.id=f.sid AND s.export_uid=f.uid
    LEFT JOIN demand_audit a ON a.uid=f.uid
    WHERE f.dest='ms' AND f.state IN ('review','sent') AND (p.attempted IS NOT NULL OR p.confirmed IS NOT NULL)
-   AND (a.due IS NULL OR a.due<=? OR f.touched>a.checked)
-   ORDER BY (f.remote='') DESC, a.checked, f.touched LIMIT 1`).get(Date.now());
+   AND (a.due IS NULL OR a.due<=? OR f.touched>a.checked OR (a.checked<? AND a.detail='Проверить — дата или время'))
+   ORDER BY (f.remote='') DESC, a.checked, f.touched LIMIT 1`).get(Date.now(),auditStart);
   if(!job)return;
   const uid=job.uid,body=JSON.parse(job.attempted||job.confirmed),s=JSON.parse(job.payload);
   const save=(result,detail,d=null)=>{
@@ -1760,6 +1903,9 @@ async function auditShipments(){
      // Existing combined reports exclude the linked ID even while the amounts are under review.
      db.prepare("UPDATE sale_delivery SET remote=? WHERE uid=? AND dest='ms'").run(d.id,uid);
      db.prepare('UPDATE posted_sales SET number=? WHERE uid=?').run(str(d.name,80),uid);
+     if(result==='ok'&&job.confirmed&&!job.attempted&&job.state==='review'&&job.error==='Проверить — дата или время'){
+      db.prepare("UPDATE sale_delivery SET state='sent',error='',touched=? WHERE uid=? AND dest='ms'").run(now,uid);
+     }
      if(result==='ok'&&job.attempted){
       db.prepare('UPDATE posted_sales SET confirmed=attempted,attempted=NULL WHERE uid=?').run(uid);
       db.prepare("UPDATE sale_delivery SET state='sent',error='',pending=0,stamp=?,touched=? WHERE uid=? AND dest='ms'").run(d.updated,now,uid);
@@ -1789,7 +1935,7 @@ async function auditShipments(){
    const diff=shipmentDifferences(d,body,rows,Math.round(s.total*100));
    if(!d.updated||!job.attempted&&d.updated!==job.stamp)diff.push('версия МойСклада');
    if(body.description!=='SM CRM №'+job.sid+' · '+uid+' · v'+job.revision)diff.push('чек изменён');
-   if(job.state==='review'&&!job.attempted)diff.push('требуется решение владельца');
+   if(job.state==='review'&&!job.attempted&&job.error!=='Проверить — дата или время')diff.push('требуется решение владельца');
    if(diff.length)return save('conflict','Проверить — '+diff.join(', '),d);
    save('ok','Сумма и позиции совпали',d);
   }catch{save('error','Не удалось прочитать отгрузку. Повтор через 5 минут')}
@@ -1850,6 +1996,7 @@ async function deliverySettings(me,b){
     if(next.post&&!next.walkIn)throw new Bad('Выберите розничного покупателя для продаж без клиента');
     put('sale_delivery_config',next);
   }else if(b?.action==='retry'){
+    if(b.dest==='ms'&&uuidOK(b.uid)&&db.prepare('SELECT 1 FROM sale_hold WHERE uid=?').get(b.uid))deliveryIssue('Откройте сверку в отчёте продаж');
     if(!['ms','gs'].includes(b.dest)||!uuidOK(b.uid))throw new Bad('Проверьте запись');
     db.prepare("UPDATE sale_delivery SET state='waiting',attempts=0,due=0,error='' WHERE uid=? AND dest=? AND state!='sent'").run(b.uid,b.dest);
   }
@@ -2356,14 +2503,63 @@ function salesFeed(u,q){
   return {total,rows:out};
 }
 // Один чек на связанную пару. Сходство суммы и клиента не доказывает связь.
+// Same sale set as revenue. The warehouse comparison includes linked documents
+// on their actual posting day, even when that differs from the receipt date.
+function unitReport(from,to,user){
+ if(!isAdm(user))throw new Bad('Нет прав',403);
+ const t=tradeBook(from,to,user,{units:true});
+ const physical={demand:0,retail:0,return:0,missing:0},otherDays=[];
+ for(const d of db.prepare(`SELECT d.name,d.kind,d.moment,(SELECT SUM(qty) FROM ms_items WHERE doc=d.id) qty,
+  s.id sid,s.date FROM ms_docs d LEFT JOIN sales s ON s.export_uid=(SELECT f.uid FROM sale_delivery f JOIN sales z ON z.export_uid=f.uid WHERE f.dest='ms' AND f.remote=d.id LIMIT 1)
+  WHERE d.applicable=1 AND d.moment>=? AND d.moment<?`).iterate(from,addDays(to,1))){
+  if(d.qty==null)physical.missing++;else physical[d.kind]+=d.qty;
+  if(d.sid&&(d.date<from||d.date>to))otherDays.push(d);
+ }
+ for(const k of ['demand','retail','return'])physical[k]=invRound(physical[k]);
+ const delta=t.qtyMissing||physical.missing?null:invRound(t.units-physical.demand-physical.retail+physical.return);
+ return {from,to,physical,delta,otherDays,units:t.units,missing:t.qtyMissing,rows:t.rows};
+}
+function saleCredit(from,to,user){
+ if(!isAdm(user))throw new Bad('Нет прав',403);
+ const groups=new Map();
+ for(const row of db.prepare(`SELECT X.id,X.cp_id,c.name,X.cur,X.date,X.total,${PAID('sale')} paid
+  FROM sales X LEFT JOIN cps c ON c.id=X.cp_id WHERE X.date BETWEEN ? AND ? ORDER BY X.date DESC,X.id DESC`).iterate(from,to)){
+  const due=ledgerCents(row.total)-ledgerCents(row.paid);
+  if(due<=0)continue;
+  const k=(row.name?'c'+row.cp_id:'s'+row.id)+'#'+row.cur;
+  if(!groups.has(k))groups.set(k,{id:row.cp_id,name:row.name,cur:row.cur,due:0,checks:[]});
+  const g=groups.get(k);g.due+=due;g.checks.push({id:row.id,date:row.date,total:row.total,paid:r2(row.paid),due:due/100});
+ }
+ return [...groups.values()].map(g=>({...g,due:g.due/100}));
+}
+async function completePositions(ent,rows){
+ for(const d of rows){
+  const n=d.positions?.meta?.size;
+  if(Array.isArray(d.positions?.rows)&&d.positions.rows.length===n&&!d.positions.meta.nextHref)continue;
+  if(!uuidOK(d.id))throw new Error('Неизвестный документ');
+  const positions=[];
+  for(;;){
+   const page=await ms('/entity/'+ent+'/'+d.id+'/positions?expand=assortment&limit=100&offset='+positions.length);
+   if(!Number.isInteger(page.meta?.size)||!Array.isArray(page.rows))throw new Error('Нет списка позиций');
+   positions.push(...page.rows);
+   if(positions.length===page.meta.size)break;
+   if(!page.rows.length||positions.length>page.meta.size)throw new Error('Проверьте позиции документа');
+  }
+  if(!positions.length&&d.applicable!==false||Number.isInteger(n)&&positions.length!==n||new Set(positions.map(p=>p.id)).size!==positions.length)
+    throw new Error('Не все позиции документа загружены');
+  d.positions={rows:positions,meta:{size:positions.length}};
+ }
+}
 function tradeBook(from,to,user,detail=null){
  const full=isAdm(user),args=full?[from,to]:[from,to,user.id];
- const receipts=db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.rate,c.name client,${PAID('sale')} paid,
- f.state,f.remote,f.error,d.applicable,d.moment,d.cur dc,d.sum ds,d.usd du,d.name dn,
+ const receipts=db.prepare(`SELECT X.id,X.date,X.cur,X.total,X.rate,c.name client,
+ (SELECT SUM(qty) FROM sale_items WHERE sale_id=X.id) qty,
+ (SELECT SUM(qty) FROM ms_items WHERE doc=d.id) remoteQty,${PAID('sale')} paid,
+ EXISTS(SELECT 1 FROM sale_hold h WHERE h.uid=f.uid) held,f.state,f.remote,f.error,d.applicable,d.moment,d.cur dc,d.sum ds,d.usd du,d.name dn,
  (SELECT count(*) FROM sale_delivery v JOIN sales z ON z.export_uid=v.uid WHERE v.dest='ms' AND v.remote=f.remote AND v.remote<>'') links
  FROM sales X LEFT JOIN cps c ON c.id=X.cp_id LEFT JOIN sale_delivery f ON f.uid=X.export_uid AND f.dest='ms'
  LEFT JOIN ms_docs d ON d.id=f.remote WHERE X.date BETWEEN ? AND ? ${full?'':'AND X.user_id=?'} ORDER BY X.date DESC,X.id DESC`).all(...args);
- const docs=db.prepare(`SELECT id,name,substr(moment,1,10) date,kind,agent client,cur,sum total,usd FROM ms_docs d
+ const docs=db.prepare(`SELECT id,name,substr(moment,1,10) date,kind,agent client,cur,sum total,usd,(SELECT SUM(qty) FROM ms_items WHERE doc=d.id) qty FROM ms_docs d
  WHERE applicable=1 AND moment>=? AND moment<? AND NOT EXISTS(SELECT 1 FROM sale_delivery f JOIN sales x ON x.export_uid=f.uid WHERE f.dest='ms' AND f.remote=d.id)
  ${full?'':'AND lower(owner)=lower(?)'} ORDER BY moment DESC,id`).all(from,addDays(to,1),...(full?[]:[user.name]));
  const items=new Map();
@@ -2379,22 +2575,25 @@ function tradeBook(from,to,user,detail=null){
  }
  const byDay=new Map(),rows=[],similar=new Set(),cents=x=>Math.round(x*100);
  const key=x=>JSON.stringify([x.date,x.cur,cents(x.total),ledgerNorm(x.client||'')]);
- const start=()=>({app_n:0,ms_n:0,ret_n:0,app_usd:0,ms_usd:0,ret_usd:0,missing:0,issues:0,linked:0,
+ const start=()=>({app_n:0,ms_n:0,ret_n:0,app_usd:0,ms_usd:0,ret_usd:0,missing:0,issues:0,linked:0,units:0,soldQty:0,returnQty:0,qtyMissing:0,creditN:0,fxCount:0,fxDelta:0,
   paid:0,due:0,excess:0,covered:0,cost:0,basis:0});
  const all=start();
  function add(x,src,value,paid,cost,why){
   if(!byDay.has(x.date))byDay.set(x.date,start());
   const due=paid==null?null:Math.max(0,value-paid);
   for(const a of [all,byDay.get(x.date)]){
+   if(x.qty==null)a.qtyMissing++;else a[src==='ret'?'returnQty':'soldQty']+=x.qty;
+   if(src==='app'&&cents(x.total)>cents(x.paid))a.creditN++;
    a[src+'_n']++;if(value==null)a.missing++;else a[src+'_usd']+=value;
    if(why.length)a.issues++;
    if(x.remote)a.linked++;
+   if(x.fx){a.fxCount++;a.fxDelta+=x.fx}
    if(paid!=null){a.paid+=paid;a.due+=due;a.excess+=Math.max(0,paid-value)}
    if(cost!=null){a.covered++;a.cost+=cost;a.basis+=value}
   }
-  if(detail&&(!detail.issues||why.length))rows.push({date:x.date,src,number:x.name||x.id,client:x.client,cur:x.cur,total:x.total,
+  if(detail&&(!detail.issues||why.length)&&(!detail.units||src==='app'&&(!x.remote||why.length||x.remoteQty==null)))rows.push({date:x.date,src,qty:x.qty,remoteQty:full&&x.applicable?x.remoteQty:null,number:x.name||x.id,client:x.client,cur:x.cur,total:x.total,
    usd:value==null?null:value/100,paid:paid==null?null:paid/100,due:due==null?null:due/100,why,
-   ...(full?{cost:cost==null?null:cost/100,linked:x.dn||x.remote,linkedUsd:x.du,rate:x.rate}:{})});
+   ...(full?{cost:cost==null?null:cost/100,linked:x.dn||x.remote,linkedUsd:x.du,rate:x.rate,fx:x.fx?x.fx/100:null,repair:user.role==="owner"&&x.state==="review"&&!x.remote&&!!x.held}:{})});
  }
  for(const x of receipts){
   const rate=x.cur==='USD'?1:x.rate,why=[];
@@ -2406,9 +2605,10 @@ function tradeBook(from,to,user,detail=null){
    if(x.links>1)why.push('Несколько чеков связаны с одной отгрузкой');
    if(!x.applicable)why.push('Нет проведённой отгрузки в загрузке');
    else{
+    if(x.qty!=null&&x.remoteQty!=null&&invRound(x.qty)!==invRound(x.remoteQty))why.push('Разное количество товара');
     if(x.date!==x.moment.slice(0,10))why.push('Разные даты');
     if(x.cur!==x.dc||cents(x.total)!==cents(x.ds))why.push('Разные суммы или валюты');
-    else if(value!=null&&x.du!=null&&value!==cents(x.du))why.push('Разные курсы USD');
+    else if(value!=null&&x.du!=null&&value!==cents(x.du))x.fx=value-cents(x.du);
    }
   }else{
    if(x.state==='sent')why.push('Нет номера связанного документа');
@@ -2423,10 +2623,11 @@ function tradeBook(from,to,user,detail=null){
   add(x,x.kind==='return'?'ret':'ms',x.usd==null?null:cents(x.usd),null,null,why);
  }
  function finish(a){
+  a.soldQty=invRound(a.soldQty);a.returnQty=invRound(a.returnQty);a.units=invRound(a.soldQty-a.returnQty);
   a.n=a.app_n+a.ms_n;a.usd=a.app_usd+a.ms_usd-a.ret_usd;a.gross=a.usd+a.ret_usd;
   a.profit=a.basis-a.cost;a.margin=a.basis?r2(100*a.profit/a.basis):null;
   a.complete=a.n>0&&a.covered===a.n&&!a.ret_n&&!a.missing;
-  for(const k of ['app_usd','ms_usd','ret_usd','paid','due','excess','basis','cost','profit','usd','gross'])a[k]/=100;
+  for(const k of ['fxDelta','app_usd','ms_usd','ret_usd','paid','due','excess','basis','cost','profit','usd','gross'])a[k]/=100;
   if(!full)for(const k of ['covered','basis','cost','profit','margin','complete'])delete a[k];
   return a;
  }
@@ -2434,7 +2635,7 @@ function tradeBook(from,to,user,detail=null){
  const out={from,to,...finish(all),days};
  if(detail){
   rows.sort((a,b)=>b.date.localeCompare(a.date));
-  out.rows=rows.slice(detail.offset,detail.offset+50);out.total=rows.length;
+  out.rows=detail.units?rows:rows.slice(detail.offset,detail.offset+50);out.total=rows.length;
  }
  return out;
 }
@@ -3219,7 +3420,7 @@ function receiptBases(ids,adm){
  return out;
 }
 
-function saveSale(u,b,wrap=tx){
+function saveSale(u,b,wrap=tx,requireBuyer=false){
   const id=+b.id||0;if(id&&!isAdm(u))throw new Bad('Нет прав на изменение продажи',403);
   if(!id&&b.requestId&&!/^[a-f0-9]{32}$/.test(b.requestId))throw new Bad('Обновите форму продажи');
   const token=!id&&/^[a-f0-9]{32}$/.test(b.requestId||'')?b.requestId:null;
@@ -3236,6 +3437,11 @@ function saveSale(u,b,wrap=tx){
   if(!(rate>0&&Number.isFinite(rate)))throw new Bad('Проверьте курс');
   if(b.items?.length>80)throw new Bad('Максимум 80 позиций в чеке');
   const it=saleNames(items(b.items)),total=r2(it.reduce((a,i)=>a+i.qty*i.price,0)),cp=cpCheck(b.cp_id);
+  if(requireBuyer&&!cp){
+    const paid=id?db.prepare("SELECT coalesce(sum(amount),0) n FROM payments WHERE kind='sale' AND ref=?").get(id).n:
+      b.paid===''||b.paid==null?total:num(b.paid);
+    if(ledgerCents(paid)<ledgerCents(total))throw new Bad('Для продажи в долг выберите клиента');
+  }
   if(id)checkSettledEdit('sale',id,total,cur,cp);
   const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
   return wrap(()=>{
@@ -3741,7 +3947,7 @@ http.createServer(async(q,s)=>{
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST){
-      const result=saveSale(me,await json(q));
+      const result=saveSale(me,await json(q),tx,true);
       dispatchSales();
       const row=db.prepare('SELECT export_uid FROM sales WHERE id=?').get(result.id);
       return j(200,{...result,shipment:shipmentStatus(row?.export_uid)});
@@ -3756,7 +3962,12 @@ http.createServer(async(q,s)=>{
       db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b.status,+b.id);return j(200,{ok:1});
     }
     if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
+    if(p=='/api/sale-review'&&POST)return j(200,await fixSale(me,await json(q)));
     if(p=='/api/shipment-report')return j(200,shipmentReport(me,url.searchParams));
+    if(p==='/api/units'||p==='/api/sale-credit'){
+      const {from,to}=period(url.searchParams);
+      return j(200,(p==='/api/units'?unitReport:saleCredit)(from,to,me));
+    }
     if(p=='/api/trade'){
       const q=url.searchParams,{from,to}=period(q);
       return j(200,tradeBook(from,to,me,{offset:Math.max(0,parseInt(q.get('offset'),10)||0),issues:q.get('issues')==='1'}));
@@ -4367,7 +4578,7 @@ ${adm()?`<div id="profit-sf">${profitPanel(f,true)}</div>`:''}
 <div class="tot"><span>Итого</span><b id="tot-sf">${fm(totalOf(f),f.cur)}</b></div><div class="eq" id="eq-sf">${eqText(f)}</div>
 <div class="fg">${f.id?'':`<label>Оплачено сейчас<input inputmode="decimal" id="paid-sf" data-form="sf" data-f="paid" value="${esc(f.paid)}"></label>`}<label class="${f.id?'full':''}">Комментарий<input data-form="sf" data-f="note" value="${esc(f.note)}"></label></div>
 ${f.id?'':`<details ${f.part?'open':''}><summary>Разделить оплату</summary><div class="fg"><label>Второй способ<select data-form="sf" data-f="second">${opt(METHODS,f.second||'Карта')}</select></label><label>Из оплаченного вторым способом<input inputmode="decimal" data-form="sf" data-f="part" value="${esc(f.part)}"></label></div></details>`}
-${f.id?'':'<div class="k" style="margin-bottom:10px">Если оплачено меньше суммы, остаток запишется как долг клиента.</div>'}
+${f.id?'':`<div class="bar"><button type="button" class="btn sm o" data-act="creditzero">В долг</button><button type="button" class="btn sm o" data-act="creditfull">Оплачено полностью</button><span id="sale-due" class="k">${creditHint(f)}</span></div>`}
 <div class="bar"><button class="btn" data-act="savesale">${f.id?'Сохранить изменения':'Провести продажу'}</button>${f.id?'<button class="btn o" data-act="cancelsale">Отмена</button>':''}</div>
 <div class="k">Отправка в МойСклад зависит от настроек обмена. Статус виден в чеке.</div></div>`}
 const receivingOrders=()=>[...D.purchases,...(D.manualOrders||[])];
@@ -4529,7 +4740,8 @@ function updTot(f){const o=f=='sf'?sf:pf,t=totalOf(o),e=$('#tot-'+f);if(e)e.text
   if(f==='sf'&&$('#os-available'))$('#os-available').innerHTML=osAvailability();
   if(f==='sf'&&$('#profit-sf'))$('#profit-sf').innerHTML=profitPanel(o,true);
   const rr=$('#rr-'+f);if(rr){rr.hidden=o.cur=='USD';rr.firstChild.textContent='Курс для этого документа, '+(SYM[o.cur]||o.cur)+' за 1 $ '}
-  if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}}
+  if(f=='sf'&&!o.id&&!o.paidTouched){o.paid=t?String(t):'';const p=$('#paid-sf');if(p)p.value=o.paid}
+  if(f==='sf'&&$('#sale-due'))$('#sale-due').textContent=creditHint(o)}
 document.addEventListener('input',e=>{const t=e.target,f=t.dataset.form;
   if(t.dataset.chcp!==undefined)return;
   if(t.dataset.chq!==undefined){cht.q=t.value;clearTimeout(cht.qt);cht.qt=setTimeout(loadChats,350);return}
@@ -5297,7 +5509,7 @@ ${a.trade.days.length>1?`<div class="card"><h3>Общая выручка по д
 <div class="card"><div class="k">Продаж</div><div class="v">${a.cnt}</div>${dl(a.cnt,a.prev_cnt)}</div>
 <div class="card"><div class="k">Средний чек</div><div class="v">${fu(a.avg)}</div></div>
 <div class="card"><div class="k">Возвраты</div><div class="v">${fu(a.ret)}</div><div class="k">${a.rc} шт.</div></div></div>
-<div class="grid c3"><div class="card"><div class="k">Продано единиц товара</div><div class="v">${a.qty}</div></div>
+<div class="grid c3"><div class="card"><div class="k">МойСклад · отгрузки и розница за вычетом возвратов</div><div class="v">${pieces(a.qty)}</div></div>
 <div class="card"><div class="k">Прибыль по отчёту товаров МойСклада</div><div class="v">${tradeUSD(pf?.profit)}</div>
 <div class="k">${pf?.profit!=null?'База '+tradeUSD(pf.revenue)+' − себестоимость '+tradeUSD(pf.cost)+' · маржа '+pf.margin+'%':'Отчёт недоступен'}</div>
 ${pf?.profit!=null&&Math.abs(pf.revenue-a.rev)>.005?'<div class="w">База отчёта отличается от документов на '+tradeUSD(pf.revenue-a.rev)+'</div>':''}
@@ -5657,6 +5869,11 @@ document.addEventListener('click',async e=>{
   else if(a=='newcp')cpDialog(null,nid=>{if(f){o.cp_id=String(nid);draw()}});
   else if(a=='editcp')cpDialog(D.cps.find(c=>c.id==id));
   else if(a=='delcp'){if(confirm('Удалить контрагента?'))run(async()=>{await api('/api/delete',{t:'cp',id});toast('Удалено');await load()})}
+  else if(a==='creditzero'||a==='creditfull'){
+    sf.paidTouched=a==='creditzero';sf.paid=sf.paidTouched?'0':String(totalOf(sf));sf.part='';
+    $('#paid-sf').value=sf.paid;const part=document.querySelector('[data-form="sf"][data-f="part"]');if(part)part.value='';
+    updTot('sf');osRemember();
+  }
   else if(a=='savesale')run(async()=>{const {basis,...saleFields}=sf;const p={...saleFields,cp_id:+sf.cp_id||null,items:sf.items.filter(i=>i.name.trim()).map(i=>({name:i.name,qty:N(i.qty),price:N(i.price)})),paid:sf.paid===''?'':N(sf.paid),rate:N(sf.rate)||0};
     if(osSaving)return;
     if(!sf.id&&sf.part){
@@ -5930,6 +6147,33 @@ function osFilter(){
  $('#os-products').innerHTML=osRows.map((x,i)=>(x.name+' '+x.code).toLowerCase().includes(q)?`<tr><td>${osButton('unit',x.name,i)}</td><td>${x.abc}</td><td>${x.q}</td><td>${x.qty??'—'}</td><td class="${x.cover!=null&&x.cover<=7?'w':''}">${x.cover??'—'}</td><td>${x.age??'—'}</td><td>${x.order??'—'}</td></tr>`:'').join('');
 }
 const tradeUSD=v=>v==null?'—':usdExact(Math.round(v*100));
+const pieces=n=>n==null?'нет данных':n.toLocaleString('ru-RU',{maximumFractionDigits:6})+' шт.';
+async function unitView(a,v){
+ const [from,to]=v.split('|'),epoch=osEpoch;
+ const t=await api('/api/'+a+'?'+new URLSearchParams({from,to}));
+ if(epoch!==osEpoch||!D)return;
+ const range=dmy(from)+(from===to?'':' – '+dmy(to));
+ if(a==='sale-credit')return osOpen('Долги по чекам · '+range,
+ '<p class="k">Остаток сейчас по продажам выбранного периода. Оплаты учтены за все даты. Общий баланс с закупками и другими долгами — в «Расчётах».</p>'+
+ (t.map(g=>`<details class="card"><summary><b>${esc(g.name||'Без клиента')} ${g.id?'№'+g.id:''} · ${fm(g.due,g.cur)}</b> · чеков ${g.checks.length}</summary>
+ ${g.checks.map(x=>'<p>№'+x.id+' · '+dmy(x.date)+' · '+fm(x.total,g.cur)+' · оплачено '+fm(x.paid,g.cur)+' · долг '+fm(x.due,g.cur)+'</p>').join('')}</details>`).join('')||'<p>Неоплаченных чеков нет.</p>'));
+ const p=t.physical;
+ osOpen('Сверка количества · '+range,`<section class="card">
+ <b>МойСклад · проведённые отгрузки ${pieces(p.demand)}</b>
+ <p>Розница +${pieces(p.retail)} · возвраты −${pieces(p.return)}</p>
+ <p>МойСклад после возвратов · ${pieces(rcQty(p.demand+p.retail-p.return))}</p>
+ <p>Общий отчёт после возвратов · ${pieces(t.units)}</p>
+ <b>Разница с МойСкладом · ${pieces(t.delta)}</b>
+ ${p.missing||t.missing?'<p class="w">Загружены не все позиции. Итоги неполные.</p>':''}</section>
+ <p class="k">По последней загрузке. Ниже показаны чеки без подтверждённой пары, расхождения и документы с разными датами. Оплата на количество не влияет.</p>`+
+ (t.rows.map(x=>`<section class="card"><b>Чек №${x.number} · ${esc(x.client||'Без клиента')} · ${dmy(x.date)}</b><p>CRM ${pieces(x.qty)} · ${x.linked?'МойСклад №'+esc(x.linked)+' · '+pieces(x.remoteQty):'нет связи с отгрузкой'}</p>
+ <div class="k">${esc(x.why.join(' · '))}</div>${x.repair?osButton('repair','Сверить клиента и отгрузку',String(x.number)):''}</section>`).join('')+
+ t.otherDays.map(x=>'<p>МойСклад №'+esc(x.name)+' · '+pieces(x.qty)+' · чек №'+x.sid+' за '+dmy(x.date)+'</p>').join('')||'<p>Расхождений по связанным чекам не найдено.</p>'));
+}
+function creditHint(s){
+ const due=s.paid===''?0:Math.round((totalOf(s)-N(s.paid))*100)/100;
+ return due>0?'Долг '+fm(due,s.cur)+(s.cp_id?' · в продаже учтено всё количество':' · выберите клиента'):'Оставьте поле оплаты пустым для полной оплаты или укажите 0 для продажи в долг.';
+}
 function tradePanel(t,compact=false){
  if(!t)return '';
  const date=t.from===t.to?dmy(t.from):dmy(t.from)+' – '+dmy(t.to);
@@ -5939,11 +6183,15 @@ function tradePanel(t,compact=false){
  <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))">${card(t.missing?'Известная сумма после возвратов':'Выручка после возвратов',t.usd,t.n+' продаж · возвратов '+t.ret_n+' на '+tradeUSD(t.ret_usd))}
  ${compact?'':card('Оплачено по чекам CRM',t.paid,'Все оплаты этих чеков на сейчас')+card('Осталось оплатить по CRM',t.due,'Включая частично оплаченные чеки')}
  ${!t.covered?'':card(t.complete?'Валовая прибыль':'Прибыль по части чеков',t.profit,t.covered+' из '+t.n+' · база '+tradeUSD(t.basis)+' · себестоимость '+tradeUSD(t.cost)+(t.margin==null?'':' · маржа '+t.margin+'%'))}</div>
+ <div class="bar"><b>${t.qtyMissing?'Известно':'Продано'} · ${pieces(t.soldQty)}</b><span class="k">Возвраты ${pieces(t.returnQty)} · после возвратов ${pieces(t.units)}</span>
+ ${adm()&&!compact?osButton('units','Сверить количество',ref)+osButton('sale-credit','Чеки с долгом · '+t.creditN,ref):''}</div>
+ ${t.qtyMissing?'<div class="w">Нет позиций по '+t.qtyMissing+' документам. Количество неполное.</div>':''}
  <div class="k">Оборот до возвратов ${tradeUSD(t.gross)} · CRM ${t.app_n} (${tradeUSD(t.app_usd)}) · МойСклад отдельно ${t.ms_n} (${tradeUSD(t.ms_usd)}) · связанных отгрузок ${t.linked}. Использован курс чека или сохранённая сумма документа.</div>
  ${!compact&&t.ms_n?'<div class="k">Оплаты и долги по отдельным документам МойСклада неизвестны. В оплатах CRM они не учтены.</div>':''}
  ${t.complete===false&&t.n?'<div class="k">Общая прибыль недоступна. Для расчёта нужны себестоимость и курс всех продаж и возвратов.</div>':''}
  ${t.excess?'<div class="w">Переплаты по чекам '+tradeUSD(t.excess)+'</div>':''}
  ${t.missing?'<div class="w">Без курса · '+t.missing+'. Суммы этих документов не включены.</div>':''}
+ ${t.fxCount?'<div class="k">Разница пересчёта по '+t.fxCount+' чекам (CRM − МойСклад) · '+tradeUSD(t.fxDelta)+'. Справочно, в выручку повторно не включена.</div>':''}
  ${t.issues?'<div class="bar"><b class="w">Итог предварительный</b>'+osButton('trade','Требуют сверки · '+t.issues,ref+'1')+'</div>':''}</section>`;
 }
 let tradeSeq=0;
@@ -5955,15 +6203,40 @@ async function tradeDetails(v){
  osOpen(i==='1'?'Требуют сверки':'Расшифровка продаж',
  tradePanel(t)+`<div class="k">${t.total?'Документы '+(offset+1)+'–'+(offset+t.rows.length)+' из '+t.total:'Нет документов'}</div>`+
  t.rows.map(x=>`<section class="card" style="overflow-wrap:anywhere"><div class="bar" style="justify-content:space-between"><b>${x.src==='app'?'Чек CRM':x.src==='ret'?'Возврат':'МойСклад'} №${esc(String(x.number))} · ${dmy(x.date)}</b><b>${tradeUSD(x.usd==null?null:x.src==='ret'?-x.usd:x.usd)}</b></div>
- <div>${esc(x.client||'Без клиента')} · ${fm(x.total,x.cur)} ${x.rate&&x.cur!=='USD'?'· курс '+x.rate:''}</div>
+ <div>${esc(x.client||'Без клиента')} · ${pieces(x.qty)} · ${fm(x.total,x.cur)} ${x.rate&&x.cur!=='USD'?'· курс '+x.rate:''}</div>
  ${x.src==='app'?'<div class="k">Оплачено '+tradeUSD(x.paid)+' · долг '+tradeUSD(x.due)+'</div>':''}
  ${x.cost!=null?'<div class="k">Себестоимость '+tradeUSD(x.cost)+' · прибыль '+tradeUSD(x.usd-x.cost)+'</div>':''}
  ${x.linked?'<div class="k">Отгрузка '+esc(String(x.linked))+' · '+tradeUSD(x.linkedUsd)+' · учтён только чек</div>':''}
+ ${x.fx?'<div class="k">Разница пересчёта · '+tradeUSD(x.fx)+'</div>':''}
+ ${x.repair?osButton('repair','Сверить клиента и отгрузку',String(x.number)):''}
  ${x.why.map(m=>'<div class="w">'+esc(m)+'</div>').join('')}</section>`).join('')+
  '<div class="bar">'+(offset?nav(offset-50,'Назад'):'')+(offset+50<t.total?nav(offset+50,'Далее'):'')+'</div>');
 }
 
+async function repairView(v,b){
+ const [sid,action,key]=v.split('|'),q=osDialog.querySelector('#repairQ')?.value||'';
+ if(action&&!confirm(b.textContent+'? '+(action==='ship'?'МойСклад спишет товары. Убедитесь, что отгрузка ещё не оформлена.':'Товары не списываются.')))return;
+ b.disabled=true;
+ try{
+  const call=body=>api('/api/sale-review',{sid,...body});
+  let t=await call({action,key,q:action?b.dataset.query:q});
+  if(t.sent||t.linked){osDialog.close();toast(t.sent?'Отгрузка проведена':'Отгрузка связана');return load()}
+  if(t.bound){toast('Клиент привязан');t=await call({})}
+  if(!b.isConnected||!osDialog.open)return;
+  const button=(id,label)=>osButton('repair',label,sid+'|'+id+'|'+t.key).replace('<button ',()=>'<button data-query="'+esc(t.query||'')+'" ');
+  const header='<p>'+esc(t.name)+' · '+esc(t.phone||'')+' · '+dmy(t.date)+' · '+esc(t.city)+' · '+fm(t.total,t.cur)+'</p><p class="k">'+t.items.map(i=>esc(i.name)+' × '+i.qty).join(', ')+'</p>';
+  osOpen('Сверка чека №'+sid,header+(t.clients?
+   '<p>Выберите покупателя для отгрузок. История расчётов останется раздельной.</p><div class="bar"><input id="repairQ" maxlength="120" value="'+esc(t.query)+'">'+osButton('repair','Найти',sid)+'</div>'+
+   t.clients.map(x=>'<p>'+button(x.id,'Связать · '+x.name+' · '+(x.phone||'нет телефона')+' · '+x.id.slice(-8))+'</p>').join('')+
+   (t.create?button('client','Создать клиента в МойСкладе'):t.clients.length?'':'Проверьте имя, телефон или результат предыдущей попытки'):
+   '<p>Покупатель МойСклада · '+esc(t.agent.slice(-8))+'</p><p>Проверены отгрузки и розница за день по Москве. Сравните документы перед подтверждением.</p>'+
+   (t.docs.length?t.docs.map(d=>'<section class="card">'+(d.kind==='demand'?'Отгрузка':'Розница')+' №'+esc(d.name)+' · '+esc(d.moment||'')+' · '+d.amount+' '+esc(d.cur)+'<p>'+(d.ok?button(d.id,'Связать №'+d.name+' без списания'):'Проверьте в МойСкладе. Создание заблокировано.')+'</p></section>').join(''):
+   '<p>Кандидатов за день нет. Проверьте соседние даты и другие карточки клиента.</p>'+button('ship','Создать и провести отгрузку в МойСкладе'))));
+ }finally{b.disabled=false}
+}
 async function osAction(a,v,b){
+ if(a==='units'||a==='sale-credit')return unitView(a,v);
+ if(a==='repair')return repairView(v,b);
  if(a==='trade')return tradeDetails(v);
  if(a==='close')return osDialog.close();
  if(a==='pick'){const choice=osResults[v];osDialog.close();return choice?.go()}
