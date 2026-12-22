@@ -48,7 +48,7 @@ try{
    d.sum=d.positions.reduce((s,p)=>s+p.price*p.quantity,0);
    if(wrong)d.positions[0].quantity=99;
    if(lost){lost=false;throw Error('lost')}
-   d.moment=d.moment.slice(0,16)+(d.moment.endsWith(':00')?':01':':00');return Response.json(d);
+   d.moment=d.moment.slice(0,14)+String((Number(d.moment.slice(14,16))+1)%60).padStart(2,'0')+':00';return Response.json(d);
   };
   const drain=async()=>{db.exec('UPDATE sale_delivery SET due=0');await m.flushSales('ms')};
   const status=id=>m.salesFeed(owner,new URLSearchParams()).rows.find(x=>x.id===id).shipment;
@@ -64,13 +64,13 @@ try{
  const second=m.saveSale(owner,sale);await drain();
  const b=docs[1];record(b);
  const target=d=>JSON.parse(db.prepare('SELECT attempted FROM posted_sales WHERE uid=?').get(d.syncId).attempted);
- // A seconds mismatch must be deterministic even when run at the start of a minute.
+ // A minute mismatch must be deterministic even when run at the start of a minute.
  for(const d of [a,b]){
   const body=target(d);
   body.moment=body.moment.slice(0,16)+':02';
   db.prepare('UPDATE posted_sales SET attempted=? WHERE uid=?').run(JSON.stringify(body),d.syncId);
  }
- b.moment=target(b).moment;
+ b.moment=target(b).moment.slice(0,16)+':00';
  const same={...a,id:randomUUID(),syncId:randomUUID(),name:'3'};record(same);
  const reads=global.fetch;
  let writes=0;
