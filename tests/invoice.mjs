@@ -1,0 +1,40 @@
+// node tests/invoice.mjs — только временная SQLite, без внешних сервисов.
+import vm from "node:vm";
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+const tmp=mkdtempSync(join(tmpdir(),'delivery-'));
+const sh=readFileSync('install.sh','utf8');
+const block=name=>sh.split("cat > "+name+" <<'SM_EOF'\n")[1].split('\nSM_EOF')[0];
+mkdirSync(join(tmp,'public'));
+writeFileSync(join(tmp,'public/index.html'),block('public/index.html'));
+writeFileSync(join(tmp,'qa.mjs'),block('server.js').split('http.createServer(')[0]+'\nexport {db,put,tradeBook,analytics,todayRep,finAll,dataFor,saveSale,today,addDays,parseInvoice,savePurchase};');
+process.env={MOYSKLAD_TOKEN:'',DATA_DIR:tmp,SESSION_SECRET:randomUUID(),ADMIN_PASSWORD:randomUUID()};
+let db;
+try{
+  const m=await import(pathToFileURL(join(tmp,'qa.mjs')));
+  db=m.db;
+ const owner=db.prepare("SELECT id,role,name FROM users WHERE role='owner'").get(),manager={id:98,role:'manager',name:'Test'};
+ const day=m.today(),date=day;
+ const read=text=>m.parseInvoice(text).items.map(({qty,price,review})=>[qty,price,review]);
+ assert.deepEqual(read("Description Unit Price Qty Amount\nDemo  1000  20  20000"),[[20,1000,true]]);
+ assert.deepEqual(read('Product  Unit Price  Qty  Total\nDemo  $1,000.00  20  $20,000.00'),[[20,1000,false]]);
+ assert.deepEqual(read('Description  Qty  Unit price  Amount\nDemo  1000  20  20,000'),[[1000,20,false]]);
+ assert.deepEqual(read('Товар  Цена  Кол-во  Сумма\nТест  1 000,00  20 шт.  20 000'),[[20,1000,false]]);
+ assert.deepEqual(read('品名  单价  数量  金额\n样品  1,000  20  20000'),[[20,1000,false]]);
+ assert.deepEqual(read('Product  Quantity  Price\nDemo  2  149.99\nProduct  Price  QTY\nDemo  149.99  2'),[[2,149.99,false],[2,149.99,false]]);
+ assert.deepEqual(read('Demo  1000  20  20000'),[[1000,20,true]]);
+ assert.deepEqual(read('Demo  US$1000  20 pcs  20000'),[[20,1000,true]]);
+ assert.deepEqual(read('Product  Unit Price  Qty  Amount\nDemo  1000  20  100'),[]);
+ assert.deepEqual(read('Product  Price  Qty  Amount\nDemo  1000  20  20000\nGrand Total  20  20000'),[[20,1000,false]]);
+ assert.throws(()=>m.savePurchase({role:'manager'},{}),/прав/);
+ const r=m.parseInvoice('Product  Unit Price  Qty  Amount\nDemo  1000  20  20000');
+ const p=m.savePurchase(owner,{cur:'USD',date:day,items:r.items,status:'Заказан',paid:0});
+ assert.equal(db.prepare('SELECT total FROM purchases').get().total,20000);
+ const stored=db.prepare('SELECT qty,price FROM purchase_items').get();
+ assert.deepEqual([stored.qty,stored.price],[20,1000]);
+ console.log('PASS PDF columns, units, ambiguous input, totals, saved quantity and price');
+}finally{db?.close();rmSync(tmp,{recursive:true,force:true})}

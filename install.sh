@@ -2686,7 +2686,7 @@ function poBulk(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const ids
 function poRevert(u,b){if(!isAdm(u))throw new Bad('Нет прав',403);const id=str(b.id,64);const r=db.prepare('SELECT id FROM ms_po WHERE id=?').get(id);if(!r)throw new Bad('Заказ не найден',404);
   lockOrder(id);tx(()=>{if(id.startsWith('man-')){db.prepare('DELETE FROM ms_po_items WHERE doc=?').run(id);db.prepare('DELETE FROM ms_po WHERE id=?').run(id)}else{db.prepare('UPDATE ms_po SET edited=0 WHERE id=?').run(id);put('po_full',0)}});return {ok:1}}
 /* ---------- разбор PDF-инвойса ---------- */
-const pnum=t=>{t=String(t).replace(/[$€₽¥]|USD|RUB|AED|EUR|CNY|руб\.?|шт\.?|pcs/gi,'').replace(/[\s\u00a0']/g,'');if(!/^-?[\d.,]+$/.test(t)||!/\d/.test(t))return NaN;
+const pnum=t=>{t=String(t).replace(/US\$|[$€₽¥]|USD|RUB|AED|EUR|CNY|RMB|руб\.?|шт\.?|pcs?\.?|pieces|units/gi,'').replace(/[\s\u00a0']/g,'');if(!/^-?[\d.,]+$/.test(t)||!/\d/.test(t))return NaN;
   const c=t.lastIndexOf(','),d=t.lastIndexOf('.');
   if(c>-1&&d>-1)t=c>d?t.replace(/\./g,'').replace(',','.'):t.replace(/,/g,'');
   else if(c>-1)t=/^-?\d{1,3}(,\d{3})+$/.test(t)?t.replace(/,/g,''):t.replace(',','.');
@@ -2694,21 +2694,57 @@ const pnum=t=>{t=String(t).replace(/[$€₽¥]|USD|RUB|AED|EUR|CNY|руб\.?|ш
   const v=+t;return Number.isFinite(v)?v:NaN};
 function parseInvoice(text){
   const lines=text.split(/\r?\n/),items=[],skip=/(итого|всего|total|subtotal|sub-total|vat|ндс|tax|amount due|balance|freight|shipping|discount|скидк|к оплате|сумма прописью|grand)/i;
-  for(const raw of lines){const line=raw.replace(/\t/g,'  ');if(!line.trim()||skip.test(line))continue;
-    const cells=line.trim().split(/\s{2,}/);if(cells.length<3)continue;
+  const qtyLabel=/\b(?:qty|q['’]?ty|quantity|quantities|pcs|units)\b|кол(?:ичеств[оа]|[-.\s]*во)|шт\.?|数量/i;
+  const priceLabel=/\b(?:unit\s*price|price|rate|unit\s*cost|u\/p)\b|цена|стоимость\s+за|单价/i;
+  const amountLabel=/\b(?:amount|total|subtotal|ext(?:ended)?\.?\s*price)\b|сумма|итого|стоимость\s+всего|金额|合计/i;
+  let header=null;
+  for(const raw of lines){
+    if(raw.includes('\f'))header=null;
+    const line=raw.replace(/\t/g,'  ').replace(/\u00a0/g,' ').trim();
+    if(!line)continue;
+    const cells=line.split(/\s{2,}/);
+    const qh=cells.findIndex(c=>qtyLabel.test(c)&&!/\d/.test(c));
+    const ph=cells.findIndex(c=>priceLabel.test(c)&&!amountLabel.test(c));
+    if(qh>=0&&ph>=0&&qh!==ph){
+      header={q:qh,p:ph,a:cells.findIndex(c=>amountLabel.test(c)),n:cells.length};
+      continue;
+    }
+    if(!/\d/.test(line)&&qtyLabel.test(line)&&priceLabel.test(line)){
+      const q=line.search(qtyLabel),p=line.search(priceLabel);
+      header={q,p,n:0,a:line.search(amountLabel)};
+      continue;
+    }
+    if(skip.test(line)||cells.length<3)continue;
     const nums=[];cells.forEach((c,i)=>{const v=pnum(c);if(Number.isFinite(v))nums.push({i,v})});
     if(nums.length<2)continue;
-    const txt=cells.map((c,i)=>({c,i})).filter(x=>/[A-Za-zА-Яа-яЁё]{2,}/.test(x.c)&&!Number.isFinite(pnum(x.c)));
+    const txt=cells.map((c,i)=>({c,i})).filter(x=>/[A-Za-zА-Яа-яЁё\u3400-\u9fff]{2,}/.test(x.c)&&!Number.isFinite(pnum(x.c)));
     if(!txt.length)continue;
     let best=null;
-    for(let a=nums.length-1;a>=2&&!best;a--)for(let p=a-1;p>=1&&!best;p--)for(let q=p-1;q>=0&&!best;q--){const Q=nums[q].v,P=nums[p].v,A=nums[a].v;
-      if(Q>0&&Q<=1e6&&Math.abs(Q-Math.round(Q))<1e-9&&P>0&&A>0&&Math.abs(Q*P-A)<=Math.max(0.05,A*0.015))best={qty:Q,price:P,at:nums[q].i}}
-    if(!best){const [x,y]=nums.slice(-2);if(x.v>0&&x.v<=1e5&&Math.abs(x.v-Math.round(x.v))<1e-9&&y.v>0&&nums.length==2)best={qty:x.v,price:y.v,at:x.i}}
+    const match=(x,y,a,byHeader=false)=>{
+      const marked=c=>/(?:шт\.?|pcs?\.?|pieces|units)\s*$/i.test(c);
+      const money=c=>/[$€₽¥]|\b(?:USD|RUB|EUR|CNY|AED)\b|руб/i.test(c);
+      const left=marked(cells[x.i])||money(cells[y.i]),right=marked(cells[y.i])||money(cells[x.i]);
+      const reverse=left!==right?right:header?header.p<header.q:!Number.isInteger(x.v)&&Number.isInteger(y.v);
+      const q=reverse?y:x,p=reverse?x:y;
+      if(!(q.v>0&&q.v<=1e6&&p.v>0&&invRound(q.v)===q.v&&r2(p.v)===p.v))return;
+      if(a&&(!(a.v>0)||Math.abs(q.v*p.v-a.v)>Math.max(.05,a.v*.015)))return;
+      best={qty:q.v,price:p.v,at:Math.min(x.i,y.i),review:!byHeader||left&&right||header&&reverse!==(header.p<header.q)};
+    };
+    if(header&&header.n===cells.length){
+      const [x,y]=[header.q,header.p].sort((a,b)=>a-b).map(i=>nums.find(n=>n.i===i));
+      const a=nums.find(n=>n.i===header.a);
+      if(x&&y&&(header.a<0||a))match(x,y,a,true);
+    }
+    // Multiplication checks the line total, but cannot determine the column order.
+    const tail=nums.slice(-8);
+    for(let a=tail.length-1;a>=2&&!best;a--)for(let p=a-1;p>=1&&!best;p--)for(let q=p-1;q>=0&&!best;q--)match(tail[q],tail[p],tail[a]);
+    if(!best&&nums.length===2&&!(header&&header.a>=0))match(...nums);
     if(!best)continue;
+
     const nm=txt.filter(x=>x.i<best.at).sort((a,b)=>b.c.length-a.c.length)[0]||txt.sort((a,b)=>b.c.length-a.c.length)[0];
     const name=nm.c.replace(/^\d{1,3}[.)]\s*/,'').trim().slice(0,200);if(name.length<2)continue;
     const code=(cells.find((c,i)=>i!=nm.i&&i<best.at&&/^[A-Z0-9][A-Z0-9\-\/]{3,}$/i.test(c)&&/\d/.test(c)&&!Number.isFinite(pnum(c)))||'').slice(0,60);
-    items.push({name,code,qty:best.qty,price:r2(best.price)});
+    items.push({name,code,qty:best.qty,price:r2(best.price),review:!!best.review});
   }
   const T=text,cnt=re=>(T.match(re)||[]).length;
   const cs=[['USD',cnt(/\bUSD\b|\$|US\s?Dollar/gi)],['RUB',cnt(/\bRUB\b|руб|₽/gi)],['AED',cnt(/\bAED\b|dirham/gi)],['EUR',cnt(/\bEUR\b|€/gi)],['CNY',cnt(/\bCNY\b|\bRMB\b|¥|yuan/gi)]].sort((a,b)=>b[1]-a[1]);
@@ -4727,7 +4763,7 @@ return `<div class="card slide"><div class="r" style="border:0;padding:0 0 6px">
 <div class="full">${cbox('pf',f,'Поставщик (поиск по имени)','supplier')}</div></div>
 <div class="bar" style="margin-top:-4px"><button type="button" class="btn o sm" data-act="newcp" data-form="pf">+ Новый поставщик</button></div>
 <div class="fg"><label>Валюта инвойса<select data-form="pf" data-f="cur">${curOpt(f.cur)}</select></label><label>Статус<select data-form="pf" data-f="status">${opt(STAT.filter(s=>s!=='Получен'||s===f.status),f.status)}</select></label><label class="full">Ожидаемая дата прибытия<input type="date" data-form="pf" data-f="eta" value="${f.eta}"></label></div>
-<label>Файл инвойса (PDF, фото, Excel) <span class="k">— из PDF позиции и цены заполнятся сами</span><input type="file" id="pfile" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.xls,.xlsx,.csv,.doc,.docx,.txt"></label>
+<label>Файл инвойса (PDF, фото, Excel) <span class="k">— перед импортом проверьте количество и цену</span><input type="file" id="pfile" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.xls,.xlsx,.csv,.doc,.docx,.txt"></label>
 <div class="k" id="fname" style="margin:4px 0 12px">${f.file_id?'Прикреплён: '+esc(f.file_name):'Файл не выбран'}</div>
 ${rateRow('pf',f)}
 <datalist id="buyStock">${D.stock.map(x=>`<option value="${esc(x.n)}" label="${esc(x.c)} · остаток ${x.q}">`).join('')}</datalist>
@@ -4768,12 +4804,16 @@ document.addEventListener('change',async e=>{const t=e.target;
   if(t.dataset.fd&&(t.tagName=='SELECT'||t.type=='date')){const[st,k]=t.dataset.fd.split(':'),[S,LF]=FSM()[st];S[k]=t.value;LF(true);return}
   if(t.id=='bddate'&&bd&&t.value&&t.value!=bd.day){bdOpen(t.value);return}
   if(t.dataset.bd=='sec'){const nn=t.value.trim()||'Прочее';bd.items.forEach(i=>{if(i.sec==t.dataset.sec)i.sec=nn});draw();bdSum();return}
-  if(t.id=='pfile'&&t.files[0]){const file=t.files[0];$('#fname').textContent='Загружаю…';
-    try{const r=await api('/api/upload?name='+encodeURIComponent(file.name),file,true);pf.file_id=r.id;pf.file_name=r.name;$('#fname').textContent='Прикреплён: '+r.name;
+  if(t.id=='pfile'&&t.files[0]){const file=t.files[0],form=pf;$('#fname').textContent='Загружаю…';
+    try{const r=await api('/api/upload?name='+encodeURIComponent(file.name),file,true);if(form!==pf||t.files[0]!==file)return;pf.file_id=r.id;pf.file_name=r.name;$('#fname').textContent='Прикреплён: '+r.name;
       if(/\.pdf$/i.test(file.name)){$('#fname').textContent='Прикреплён: '+r.name+' · читаю позиции…';try{const x=await api('/api/invoice-parse',{id:r.id});
-        if(x.items.length){const has=pf.items.some(i=>i.name||N(i.price));if(!has||confirm('Заменить позиции в форме на '+x.items.length+' из инвойса?')){pf.items=x.items.map(i=>({name:i.name+(i.code&&!i.name.includes(i.code)?' '+i.code:''),qty:String(i.qty),price:String(i.price)}));if(x.cur&&x.cur!='USDT')pf.cur=x.cur;if(x.inv_no&&!pf.inv_no)pf.inv_no=x.inv_no;if(x.date&&!pf.id)pf.date=x.date;draw();toast('Из инвойса взято позиций: '+x.items.length+'. Проверьте цены и количество')}}
-        else{toast('Позиции в PDF не найдены, внесите их вручную');$('#fname').textContent='Прикреплён: '+r.name}}catch(_){$('#fname').textContent='Прикреплён: '+r.name}}
-    }catch(_){$('#fname').textContent='Файл не загружен';t.value=''}}
+        if(form!==pf||pf.file_id!==r.id||t.files[0]!==file)return;
+        if($('#fname'))$('#fname').textContent='Прикреплён: '+r.name;
+        if(x.items.length>80)toast('В инвойсе больше 80 строк. Разделите файл перед импортом','err');
+        else if(x.items.length)invoicePreview(x,form,r.id);
+        else toast('Позиции в PDF не найдены, внесите их вручную');
+      }catch(_){if($('#fname'))$('#fname').textContent='Прикреплён: '+r.name}}
+    }catch(_){if($('#fname'))$('#fname').textContent='Файл не загружен';t.value=''}}
   if(t.id=='bxl'&&t.files[0]){const f=t.files[0];try{toast('Загружаю файл…');const r=await api('/api/sheet-upload?name='+encodeURIComponent(f.name),f,true);toast('Загружено дней: '+r.days);await load();await loadBal()}catch(_){}t.value='';return}
   if(t.dataset.cpg){try{await api('/api/cp-group',{id:+t.dataset.cpg,grp:t.value});const x=D.cps.find(c=>c.id==+t.dataset.cpg);if(x)x.grp=t.value;toast('Группа изменена');draw()}catch(_){}return}
   if(t.dataset.act=='tfilter'){flt.emp=t.value;draw();return}
@@ -4785,6 +4825,38 @@ function dlg(title,body,onOk,okText='Сохранить'){
   d.showModal();$('#dcancel').onclick=()=>d.close();
   $('#dform').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));const submit=e.target.querySelector('.btns button:last-child');if(submit.disabled)return;submit.disabled=true;try{await onOk(f);d.close()}catch(_){}finally{submit.disabled=false}};
 }
+function invoicePreview(x,form,fileId){
+ const rows=x.items.map(i=>({...i})),cur=x.cur||form.cur;
+ const warning=rows.some(i=>i.review);
+ const valid=i=>i.qty>0&&i.qty<=1e6&&rcQty(i.qty)===i.qty&&i.price>0&&Math.round(i.price*100)/100===i.price;
+ const swap=i=>{[i.qty,i.price]=[i.price,i.qty]};
+ dlg('Проверка инвойса',`<p class="k">Сверьте количество и цену за единицу с PDF. При перестановке колонок сумма не меняется.</p>
+ ${form.items.some(i=>i.name||N(i.price))?'<p class="w">Импорт заменит текущие позиции в форме.</p>':''}
+ <button type="button" class="btn o sm" id="invSwap">Поменять количество и цену во всех строках</button>
+ <div id="invRows" style="max-height:42vh;overflow:auto"></div><b id="invSum"></b>
+ ${warning?'<label class="w"><input type="checkbox" required id="invCheck" style="width:auto"> Проверил количество и цену в отмеченных строках</label>':''}`,
+ async()=>{
+   if(form!==pf||pf.file_id!==fileId){toast('Форма изменилась. Выберите файл заново','err');return}
+   if(!rows.every(valid))throw Error('Проверьте цены');
+   pf.items=rows.map(i=>({name:i.name+(i.code&&!i.name.includes(i.code)?' '+i.code:''),qty:String(i.qty),price:String(i.price)}));
+   if(x.cur)pf.cur=x.cur;if(x.inv_no&&!pf.inv_no)pf.inv_no=x.inv_no;if(x.date&&!pf.id)pf.date=x.date;
+   draw();osRemember();toast('Позиции добавлены в форму');
+ },'Перенести в форму');
+ const render=()=>{
+   if($('#invCheck'))$('#invCheck').checked=false;
+   $('#invRows').innerHTML=rows.map((i,n)=>`<div style="padding:12px 0;overflow-wrap:anywhere"><b>${n+1}. ${esc(i.name)} ${esc(i.code||'')}</b>
+   ${i.review?'<div class="w">Проверьте порядок колонок</div>':''}
+   <div>Количество <b>${pieces(i.qty)}</b> × цена <b>${fm(i.price,cur)}</b> = ${fm(i.qty*i.price,cur)}</div>
+   <button type="button" class="btn o sm" data-swap="${n}">Поменять местами</button>
+   ${valid(i)?'':'<span class="w"> Проверьте точность цены или количества</span>'}</div>`).join('');
+   $('#invSum').textContent='Всего '+pieces(rcQty(rows.reduce((s,i)=>s+i.qty,0)))+' · '+fm(rows.reduce((s,i)=>s+i.qty*i.price,0),cur);
+   $('#dform .btns button:last-child').disabled=!rows.every(valid);
+ };
+ $('#invRows').onclick=e=>{const n=e.target.dataset.swap;if(n!=null){swap(rows[n]);render()}};
+ $('#invSwap').onclick=()=>{rows.forEach(swap);render()};
+ render();
+}
+
 function cpDialog(c,after){c=c||{type:'client'};
   dlg(c.id?'Изменить контрагента':'Новый контрагент',`<label>Название или имя<input name="name" required value="${esc(c.name||'')}"></label>${adm()?`<label>Тип<select name="type">${Object.entries(CPT).map(([k,v])=>`<option value="${k}" ${k==c.type?'selected':''}>${v}</option>`).join('')}</select></label>`:''}${adm()?`<label>Группа<select name="grp"><option value="">Авто (по обороту)</option>${Object.entries(CPG).map(([k,v])=>`<option value="${k}" ${c.grp==k?'selected':''}>${v}</option>`).join('')}</select></label>`:''}<label>Телефон<input name="phone" inputmode="tel" value="${esc(c.phone||'')}"></label>${adm()?`<div class="card" style="margin:8px 0"><b>Telegram-бот</b><label>Telegram клиента (@username)<input name="tg" value="${esc(c.tg||'')}" placeholder="@username"></label><div class="fg"><label>Стиль общения бота<select name="tone"><option value="" ${!c.tone?'selected':''}>По умолчанию</option><option value="wholesale" ${c.tone=='wholesale'?'selected':''}>🤝 Опт — на «ты», по-братски</option><option value="retail" ${c.tone=='retail'?'selected':''}>🛍 Розница — официально, на «Вы»</option></select></label><label>Бот отвечает<select name="bot"><option value="on" ${c.bot!='off'?'selected':''}>Да</option><option value="off" ${c.bot=='off'?'selected':''}>Нет, отвечаем только сами</option></select></label></div></div>`:''}<label>Заметка<input name="note" value="${esc(c.note||'')}"></label>`,
   async f=>{const r=await api('/api/cp',{...f,id:c.id||0,type:f.type||'client'});toast('Сохранено');await load();if(after)after(r.id)})}
