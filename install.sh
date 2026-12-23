@@ -438,6 +438,168 @@ function parseDay(rows){
   }
   return {items,exp,total,shift,...extras};
 }
+// Avito manual register. Values are integer kopecks. No entries in sales, cash or stock.
+db.exec(`CREATE TABLE IF NOT EXISTS av_orders(
+ id INTEGER PRIMARY KEY, profile TEXT NOT NULL, num TEXT NOT NULL, rev INTEGER NOT NULL,
+ data TEXT NOT NULL, changed INTEGER, UNIQUE(profile,num));
+ CREATE TABLE IF NOT EXISTS av_events(
+ id INTEGER PRIMARY KEY, oid INTEGER, actor INTEGER, at INTEGER, data TEXT);
+ CREATE TABLE IF NOT EXISTS av_balances(
+ id INTEGER PRIMARY KEY,profile TEXT,at INTEGER,actor INTEGER,available INTEGER,blocked INTEGER,ads INTEGER);
+ CREATE INDEX IF NOT EXISTS av_hist ON av_events(oid,id);
+ CREATE INDEX IF NOT EXISTS av_sums ON av_balances(profile,id);`);
+const avStates=['Новый','К отправке','В пути','В пункте выдачи','Ожидает выплаты','К получению','Выплачено','Возврат в пути','Возвращён','Отменён','Спор'];
+const avText=(v,n=120,required=true)=>{
+  const s=String(v??'').trim().replace(/\s+/g,' ');
+  if((required&&!s)||s.length>n)throw new Bad('Заполните обязательные поля и проверьте длину текста');
+  return s;
+};
+function avMoney(v,optional=false){
+  if(optional&&!String(v??'').trim())return null;
+  const s=String(v??'').replace(/[\s₽]/g,'').replace(',','.');
+  if(!/^\d{1,10}(\.\d{1,2})?$/.test(s))throw new Bad('Проверьте сумму в рублях. Допустимо до двух знаков после запятой.');
+  return Math.round(Number(s)*100);
+}
+function avDate(v,optional=false){
+  if(optional&&!v)return '';
+  let d=String(v||'').trim().replace(/^(\d\d)\.(\d\d)\.(\d{4})$/,'$3-$2-$1');
+  if(!DATE.test(d)||!Number.isFinite(Date.parse(d))||new Date(d).toISOString().slice(0,10)!==d)throw new Bad('Проверьте дату');
+  return d;
+}
+const avProfile=v=>ledgerNorm(avText(v,64));
+const avRow=r=>({...JSON.parse(r.data),id:r.id,rev:r.rev,changed:r.changed});
+function avValidate(o){
+  const profile=avProfile(o.profile),num=avText(o.num,80).toUpperCase();
+  const state=avStates.find(x=>ledgerNorm(x)===ledgerNorm(o.state));
+  if(!state)throw new Bad('Неизвестный статус. Выберите статус из списка');
+  const qty=Number(o.qty==null||o.qty===""?1:o.qty);
+  if(!Number.isInteger(qty)||qty<1||qty>100000)throw new Bad('Проверьте количество');
+  const gross=avMoney(o.gross),fee=avMoney(o.fee||0),cost=avMoney(o.cost,true),extra=avMoney(o.extra||0),paid=avMoney(o.paid,true);
+  if(gross<=0||fee>gross)throw new Bad('Проверьте цену и комиссию');
+  if(state==='Выплачено'&&paid===null)throw new Bad('Введите фактическую выплату');
+  if(state!=='Выплачено'&&paid!==null)throw new Bad('Фактическую выплату укажите только для статуса «Выплачено»');
+  const sale=String(o.sale||'').trim();
+  if(sale&&!db.prepare("SELECT 1 FROM sales WHERE id=? AND cur='RUB' AND round(total*100)=?").get(+sale,gross))throw new Bad('Нужна существующая продажа CRM с той же суммой в рублях');
+  return {profile,num,date:avDate(o.date),name:avText(o.name,250),qty,gross,fee,cost,extra,paid,state,track:avText(o.track,120,false),due:avDate(o.due,true),sale:sale?Number(sale):null};
+}
+function avSave(me,o){
+  const a=avValidate(o),at=Date.now(),data=encoded(a);
+  const old=db.prepare('SELECT * FROM av_orders WHERE profile=? AND num=?').get(a.profile,a.num);
+  if(old&&old.data===data)return false;
+  if((old?.rev||0)!==Number(o.rev||0)||(old?.id||0)!==Number(o.id||0))throw new Bad('Заказ уже существует или изменился. Обновите список и откройте его заново',409);
+  if(a.sale&&db.prepare("SELECT 1 FROM av_orders WHERE json_extract(data,'$.sale')=? AND id<>?").get(a.sale,old?.id||0))throw new Bad('Продажа CRM уже связана с заказом');
+  const id=old?.id||Number(db.prepare('INSERT INTO av_orders(profile,num,rev,data,changed) VALUES(?,?,1,?,?)').run(a.profile,a.num,data,at).lastInsertRowid);
+  if(old)db.prepare('UPDATE av_orders SET rev=rev+1,data=?,changed=? WHERE id=?').run(data,at,id);
+  db.prepare('INSERT INTO av_events(oid,actor,at,data) VALUES(?,?,?,?)').run(id,me.id,at,data);
+  return true;
+}
+function avito(me,b){
+  if(!isAdm(me))throw new Bad('Недостаточно прав',403);
+  if(b.action==='history')return {history:db.prepare('SELECT e.at,e.data,u.name actor FROM av_events e LEFT JOIN users u ON u.id=e.actor WHERE oid=? ORDER BY e.id DESC').all(+b.id).map(e=>({...JSON.parse(e.data),actor:e.actor,at:e.at}))};
+  let saved=0;
+  if(b.action==='save')saved=+tx(()=>avSave(me,b.order));
+  if(b.action==='balance'){
+    const profile=avProfile(b.profile),available=avMoney(b.available),blocked=avMoney(b.blocked,true),ads=avMoney(b.ads,true);
+    db.prepare('INSERT INTO av_balances(profile,at,actor,available,blocked,ads) VALUES(?,?,?,?,?,?)').run(profile,Date.now(),me.id,available,blocked,ads);
+  }
+  if(['statusPreview','statuses'].includes(b.action)){
+    if(!Array.isArray(b.rows)||!b.rows.length||b.rows.length>500)throw new Bad('Нужно от 1 до 500 обновлений');
+    const profile=avProfile(b.profile),seen=new Set();
+    const rows=b.rows.map(input=>{
+      const num=avText(input.num,80).toUpperCase();
+      if(seen.has(num))throw new Bad('Повтор номера '+num);
+      seen.add(num);
+      const found=db.prepare('SELECT * FROM av_orders WHERE profile=? AND num=?').get(profile,num);
+      if(!found)throw new Bad('Заказ '+num+' не найден в этом профиле');
+      const old=avRow(found),state=avStates.find(x=>ledgerNorm(x)===ledgerNorm(input.state));
+      if(!state)throw new Bad('Проверьте статус заказа '+num);
+      if(old.state==='Выплачено'&&state!==old.state)throw new Bad('Выплаченный заказ '+num+' измените вручную');
+      if(b.action==='statuses'&&(input.rev!==old.rev||input.id!==old.id))throw new Bad('Обновите предварительный просмотр',409);
+      const order={...old,state,paid:input.paid===''||input.paid==null?(old.paid==null?'':old.paid/100):input.paid,track:input.track||old.track,due:input.due||old.due};
+      for(const k of ['cost','gross','fee','extra'])order[k]=old[k]==null?'':old[k]/100;
+      avValidate(order);
+      return {order,was:old.state};
+    });
+    if(b.action==='statusPreview')return {changes:rows};
+    tx(()=>{for(const x of rows)saved+=+avSave(me,x.order)});
+  }
+  if(b.action==='import'||b.action==='preview'){
+    if(!Array.isArray(b.rows)||!b.rows.length||b.rows.length>500)throw new Bad('Выберите от 1 до 500 заказов');
+    const seen=new Set(),rows=b.rows.map((input,i)=>{
+      try{
+        const o={...input,profile:b.profile},num=avText(o.num,80).toUpperCase();
+        if(seen.has(num))throw new Bad('Повтор номера в файле');
+        seen.add(num);
+        const old=db.prepare('SELECT * FROM av_orders WHERE profile=? AND num=?').get(avProfile(b.profile),num);
+        if(old)throw new Bad('Уже есть в CRM. Обновите через карточку заказа');
+        return avValidate(o);
+      }catch(e){throw new Bad('Строка '+(i+2)+' · '+e.message)}
+    });
+    if(b.action==='preview')return {rows};
+    tx(()=>{for(const input of b.rows)saved+=+avSave(me,{...input,id:0,rev:0,profile:b.profile})});
+  }
+  const orders=db.prepare('SELECT * FROM av_orders ORDER BY changed DESC,id DESC').all().map(avRow);
+  const balances=db.prepare('SELECT * FROM av_balances ORDER BY id DESC').all();
+  return {configured:me.role==='owner'&&avConfigured(),orders,balances,saved,states:avStates,rate:effRate('RUB')||0};
+}
+function avFile(buf){
+  if(buf.length<4||buf.readUInt16LE(0)!==0x4b50)throw new Bad('Нужен файл XLSX');
+  try{
+    const tabs=readXlsx(buf).filter(x=>x.rows.size);
+    if(tabs.length!==1||tabs[0].rows.size>501)throw Error();
+    return {cells:[...tabs[0].rows.values()].map(row=>Array.from({length:12},(_,i)=>{
+      const v=row[i]??'';
+      if(typeof v==='number'&&(i===1||i===10)&&v>25569&&v<90000)return new Date((Math.floor(v)-25569)*86400000).toISOString().slice(0,10);
+      return String(v);
+    }))};
+  }catch{throw new Bad('Проверьте XLSX. Нужен один заполненный лист и не более 500 заказов')}
+}
+
+function avConfigured(){
+ return !!(E.AVITO_CLIENT_ID?.trim()&&E.AVITO_CLIENT_SECRET?.trim()&&/^[1-9]\d*$/.test(E.AVITO_USER_ID||''));
+}
+// Only a verified owner can request a snapshot. Never send raw API responses to the browser.
+let avPending=null,avLast=null;
+async function avRead(me){
+ ownerOnly(me);
+ if(!avConfigured())throw new Bad('На сервере не настроен доступ к Авито');
+ if(avLast&&avLast.id===E.AVITO_USER_ID&&Date.now()-avLast.at<30000)return avLast;
+ if(avPending)return avPending;
+ try{avPending=avSnapshot();return await avPending}
+ finally{avPending=null}
+}
+async function avSnapshot(){
+ const id=E.AVITO_USER_ID;
+ async function call(path,token){
+   try{
+     const opts=token?{headers:{Authorization:'Bearer '+token}}:{
+       method:'POST',body:new URLSearchParams({grant_type:'client_credentials',client_id:E.AVITO_CLIENT_ID.trim(),client_secret:E.AVITO_CLIENT_SECRET.trim()})};
+     const r=await fetch('https://api.avito.ru'+path,{...opts,redirect:'error',signal:AbortSignal.timeout(8000)});
+     if(!r.ok)throw Error();
+     return await r.json();
+   }catch{throw new Bad('Авито не ответил или ограничил доступ. Проверьте права API и повторите позже.')}
+ }
+ const token=(await call('/token'))?.access_token;
+ if(typeof token!=='string'||!token)throw new Bad('Авито не выдал токен');
+ const user=await call('/core/v1/accounts/self',token);
+ if(String(user?.id)!==id)throw new Bad('Профиль Авито не совпадает с настройками магазина');
+ const [wallet,list]=await Promise.allSettled([
+   call('/core/v1/accounts/'+id+'/balance/',token),
+   call('/order-management/1/orders?limit=20',token)
+ ]);
+ const rub=x=>typeof x==='number'&&Number.isSafeInteger(Math.round(x*100))?Math.round(x*100):null;
+ const real=rub(wallet.value?.real),bonus=rub(wallet.value?.bonus);
+ const label=x=>typeof x==='string'||Number.isSafeInteger(x)?String(x).slice(0,160):'';
+ const data=list.value;
+ const orders=Array.isArray(data?.orders)?data.orders.slice(0,20).map(o=>({
+   num:label(o?.id??o?.orderId),state:label(o?.status),
+   items:Array.isArray(o?.items)?o.items.slice(0,50).map(i=>({name:label(i?.title??i?.name),qty:label(i?.quantity??i?.count)})):[]
+ })):null;
+ if(!orders&&real===null&&bonus===null)throw new Bad('Нет доступа к заказам и кошельку или изменился формат ответа Авито');
+ return avLast={id,at:Date.now(),real,bonus,orders,more:!!data?.hasMore};
+}
+
+
 function duplicateDays(workbook){
   const seen=new Set(),dups=new Set();
   for(const s of workbook){
@@ -3980,6 +4142,15 @@ http.createServer(async(q,s)=>{
     if(p=='/api/ms-docs'){if(!isAdm(me))throw new Bad('Нет прав',403);return j(200,docsList(url.searchParams))}
     if(p=='/api/ms-export'){if(!isAdm(me))throw new Bad('Нет прав',403);s.writeHead(200,{'content-type':'text/csv;charset=utf-8','content-disposition':'attachment; filename="moysklad-sales.csv"','cache-control':'no-store',...SEC});return s.end(exportCsv(url.searchParams))}
     if(p=='/api/inventory'&&POST)return j(200,inventory(me,await json(q)));
+    if(p=='/api/avito'){
+      if(!isAdm(me))throw new Bad('Недостаточно прав',403);
+      if(POST&&url.searchParams.get('read')==='1')return j(200,await avRead(me));
+      if(POST&&url.searchParams.get('file')==='1'){
+        const buf=await readBody(q,5e6);
+        return j(200,avFile(buf));
+      }
+      return j(200,avito(me,POST?await json(q):{}));
+    }
     if(p=='/api/exchange')return j(200,await exchange(me,POST?await json(q):{}));
     if(p=='/api/sale-delivery')return j(200,await deliverySettings(me,POST?await json(q):null));
     if(p=='/api/sale'&&POST){
@@ -4419,7 +4590,7 @@ const curOpt=v=>['USD','RUB','AED','EUR','CNY'].map(c=>`<option value="${c}" ${c
 const sumBy=rows=>{const m={};rows.forEach(r=>m[r.cur]=(m[r.cur]||0)+r.left);return m};
 const fmMap=m=>Object.entries(m).filter(([,v])=>v>.009).map(([c,v])=>fm(v,c)).join(' · ')||'—';
 let D=null,tab='',sf=null,pf=null,flt={debt:'owe_us',q:''};
-const tabs=()=>({owner:['dash','chat','bal','fin','an','stock','inc','task','sale','cp','debt','team','cab'],admin:['dash','chat','fin','an','stock','inc','task','sale','cp','debt','cab'],manager:['dash','chat','task','sale','stock','inc','cp','cab']}[D.me.role]);
+const tabs=()=>({owner:['dash','chat','bal','fin','an','stock','inc','task','sale','avito','cp','debt','team','cab'],admin:['dash','chat','fin','an','stock','inc','task','sale','avito','cp','debt','cab'],manager:['dash','chat','task','sale','stock','inc','cp','cab']}[D.me.role]);
 
 /* ---------- ИИ-ассистент по данным ---------- */
 let AS={open:false,msgs:[],busy:false};
@@ -4485,7 +4656,7 @@ async function loadChats(){cht.busy=true;try{const r=await api('/api/chats?q='+e
 function chDraw(){if(tab!=='chat')return;const t=$('#chtxt'),v=t?t.value:null;if(v!=null)cht.draft=v;draw();const m=$('#chm');if(m&&cht.scroll){m.scrollTop=m.scrollHeight;cht.scroll=0}}
 function chtPoll(){if(cht.tm)return;cht.tm=setInterval(()=>{if(tab!='chat'){clearInterval(cht.tm);cht.tm=null;return}const a=document.activeElement;if(a&&a.id&&/^ai/.test(a.id))return;if(!document.hidden&&!cht.busy)loadChats()},5000)}
 
-const NAV={dash:'Дашборд',chat:'Диалоги',bal:'Баланс',fin:'Финансы',an:'Аналитика',inc:'Поставки',task:'Заметки',sale:'Продажи',buy:'Закупки',cp:'Контрагенты',debt:'Расчёты',stock:'Склад',team:'Команда',cab:'Кабинет'};
+const NAV={avito:'Авито',dash:'Дашборд',chat:'Диалоги',bal:'Баланс',fin:'Финансы',an:'Аналитика',inc:'Поставки',task:'Заметки',sale:'Продажи',buy:'Закупки',cp:'Контрагенты',debt:'Расчёты',stock:'Склад',team:'Команда',cab:'Кабинет'};
 const adm=()=>D.me.role!='manager';
 
 let tt;function toast(m,err){const t=$('#toast');t.textContent=m;t.className='on'+(err?' err':'');clearTimeout(tt);tt=setTimeout(()=>t.className='',3200)}
@@ -4497,7 +4668,7 @@ async function api(path,body,raw){
   return j;
 }
 const show=a=>{$('#login').hidden=a;$('#lth').hidden=!!a;$('#app').hidden=!a};
-function showLogin(){osReset();flt.classic=false;flt.project='irk';flt.projectClosed=false;if(D){AS={open:false,msgs:[],busy:false};$('#asp')?.remove();$('#asb')?.remove();fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
+function showLogin(){avReset();osReset();flt.classic=false;flt.project='irk';flt.projectClosed=false;if(D){AS={open:false,msgs:[],busy:false};$('#asp')?.remove();$('#asb')?.remove();fin.data=bl.data=an.data=an.docs=an.pp=bd=null;an.rows=[];fin.busy=bl.busy=an.busy=false}navVersion++;finRequest++;balRequest++;anRequest++;D=null;show(0)}
 async function load(background=false){const version=navVersion,next=await api('/api/data');if(background){
     if(osDialog.open||$('#dlg').open||document.activeElement?.matches('input,textarea,select')||document.querySelector('#main details[open]'))return;
     if(!D||version!==navVersion)return;
@@ -5148,6 +5319,144 @@ async function invDialog(key){
  $('#invMode').onchange=e=>$('#invCaption').textContent=e.target.value==='receive'?'Сколько поступило':'Сколько сейчас в наличии';
 }
 
+let avData=null,avAccount='',avFilter='',avQ='',avRequest=0,avError=false;
+function avReset(){avLive=null;avData=null;avAccount=avFilter=avQ='';avRequest++;avError=false}
+async function avLoad(body){
+ const ver=++avRequest;
+ try{
+   const d=await api('/api/avito',body);
+   if(ver!==avRequest||!D||!adm())return;
+   avData=d;avError=false;
+   if(body)toast(body.action==='import'?'Добавлено заказов · '+d.saved:'Сохранено');
+ }catch(e){avError=true;if(body)throw e}
+ finally{if(tab==='avito'&&ver===avRequest&&D)draw()}
+}
+const avRub=n=>n==null?'—':(n/100).toLocaleString('ru-RU',{maximumFractionDigits:2})+' ₽';
+const avNum=n=>n==null?'':n/100;
+const avWhen=t=>new Date(t).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});
+const avOpt=(list,val)=>list.map(x=>`<option value="${esc(x)}" ${x===val?'selected':''}>${esc(x)}</option>`).join('');
+const avProfiles=()=>[...new Set([...avData.orders,...avData.balances].map(o=>o.profile))].sort();
+function avPage(){
+ const header=`<div class="bar"><h2>Авито</h2><button class="btn sm o" data-act="av-refresh">Обновить из CRM</button></div>
+ <div class="k">Ручной реестр и данные API учитываются отдельно. Данные не прибавляются к общей выручке и кассе.</div>`;
+ if(!avData||avError)return header+(avError?'Ошибка загрузки. Попробуйте обновить.':'Загружаю…');
+ const d=avData,profiles=avProfiles(),all=d.orders.filter(o=>!avAccount||o.profile===avAccount),balances=d.balances.filter(o=>!avAccount||o.profile===avAccount);
+ const sum=(list,f)=>list.reduce((a,x)=>a+f(x),0),net=o=>o.gross-o.fee;
+ const sel=(...st)=>all.filter(o=>st.includes(o.state)),road=sel('В пути','В пункте выдачи'),back=sel('Возврат в пути'),later=sel('Ожидает выплаты'),ready=sel('К получению'),paid=sel('Выплачено');
+ const latest=profiles.filter(p=>!avAccount||p===avAccount).map(p=>balances.find(x=>x.profile===p));
+ const available=latest.length&&latest.every(Boolean)?sum(latest,o=>o.available):null;
+ const tile=(title,amount,hint)=>`<div class="card" style="margin:0;min-width:0"><div class="k">${title}</div><div style="font-weight:700;font-size:21px;overflow-wrap:anywhere;margin:5px 0">${avRub(amount)}</div><div class="k">${hint}</div></div>`;
+ const cost=list=>list.every(x=>x.cost!=null)?sum(list,x=>x.cost):null;
+ const line=o=>`<div class="card" style="overflow-wrap:anywhere"><div class="bar"><b>${esc(o.name)} × ${o.qty}</b> <span class="k">${esc(o.profile)} · №${esc(o.num)} · ${esc(o.date)}</span></div>
+ <div class="bar"><strong>${esc(o.state)}</strong> ${o.due&&!['Выплачено','Возвращён','Отменён'].includes(o.state)?`<span style="color:${o.due<today()?'#d55b36':'inherit'}">${o.due<today()?'Просрочено':'Контроль'} · ${esc(o.due)}</span>`:''} ${o.track?'Трек '+esc(o.track):''} ${o.sale?'CRM №'+o.sale:''}</div>
+ <p>Заказ ${avRub(o.gross)} · Комиссия ${avRub(o.fee)} · Себестоимость ${avRub(o.cost)} · Расходы ${avRub(o.extra)}</p>
+ <div class="bar">${o.paid!=null?`Выплата ${avRub(o.paid)} · Расхождение ${avRub(o.paid-net(o))} · Результат ${avRub(o.cost==null?null:o.paid-o.cost-o.extra)}`:!['Возвращён','Возврат в пути','Отменён','Спор'].includes(o.state)?'После комиссии '+avRub(net(o)):''}
+ <button class="btn sm o" data-act="av-edit" data-id="${o.id}">Изменить</button><button class="btn sm o" data-act="av-history" data-id="${o.id}">История</button></div></div>`;
+ const rows=all.filter(o=>(!avFilter||o.state===avFilter)&&[o.num,o.name,o.track].join(' ').toLowerCase().includes(avQ.toLowerCase().trim()));
+ return header+avPanel()+`<div class="bar" style="margin:15px 0">
+ <select id="avProfile" aria-label="Профиль"><option value="">Все профили</option>${avOpt(profiles,avAccount)}</select>
+ <button class="btn" data-act="av-add">+ Заказ</button><button class="btn o" data-act="av-balance">Сверить баланс</button><button class="btn o" data-act="av-import">Импорт</button><button class="btn o" data-act="av-status">Обновить статусы</button></div>
+ <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:10px">
+ ${tile('Доступно по сверке',available,available==null?'Нужна сверка каждого профиля':(d.rate?'≈ '+fu(available/100/d.rate)+' · ':'')+'по последней записи')}
+ ${tile('К покупателю · '+sum(road,x=>x.qty)+' шт.',cost(road),'Себестоимость · заказов '+road.length)}
+ ${tile('Возвраты в пути · '+sum(back,x=>x.qty)+' шт.',cost(back),'Себестоимость · заказов '+back.length)}
+ ${tile('Ожидает выплаты',sum(later,net),'После комиссии · '+later.length+' зак.')}
+ ${tile('К получению',sum(ready,net),'По заказам · не суммировать с балансом')}
+ ${tile('Выплачено за всё время',sum(paid,o=>o.paid),'Расхождение с расчётом '+avRub(sum(paid,o=>o.paid-net(o))))}
+ </div>
+ <details class="card" ${!balances.length?'open':''}><summary>Сверки баланса · ${balances.length?avWhen(balances[0].at):'нет записей'}</summary>
+ ${balances.map(o=>`<p><b>${esc(o.profile)}</b> · ${avWhen(o.at)} · доступно ${avRub(o.available)} · удержано ${avRub(o.blocked)} · продвижение ${avRub(o.ads)}</p>`).join('')||'Введите суммы из кабинета. Пропущенные значения обозначены прочерком.'}</details>
+ <div class="bar"><h3>Заказы · ${rows.length}</h3><select id="avState" aria-label="Статус"><option value="">Все статусы</option>${avOpt(d.states,avFilter)}</select>
+ <input id="avSearch" placeholder="Номер, товар или трек" value="${esc(avQ)}"><button class="btn o sm" data-act="av-find">Найти</button></div>
+ ${rows.map(line).join('')||'<div class="card">Нет заказов по выбранным условиям. Добавьте заказ или загрузите таблицу.</div>'}`;
+}
+document.addEventListener('change',e=>{
+ if(tab!=='avito')return;
+ if(e.target.id==='avProfile'||e.target.id==='avState'){
+   avAccount=$('#avProfile').value;avFilter=$('#avState').value;avQ=$('#avSearch').value;draw();
+ }
+});
+document.addEventListener('keydown',e=>{if(e.target.id==='avSearch'&&e.key==='Enter'){e.preventDefault();avQ=e.target.value;draw()}});
+function avProfileField(v,lock=false){return `<label>Профиль Авито<input required maxlength="64" name="profile" list="avProfiles" value="${esc(v||avAccount||(avProfiles().length===1?avProfiles()[0]:''))}" ${lock?'readonly':''} placeholder="Название профиля"></label><datalist id="avProfiles">${avOpt(avProfiles(),'')}</datalist>`}
+function avPrice(k,t,n,req=false){return `<label>${t}, ₽<input name="${k}" inputmode="decimal" value="${avNum(n)}" ${req?'required':''}></label>`}
+async function avAction(a,b,id){
+ if(a==='av-read'){const version=navVersion;b.disabled=true;try{const x=await api('/api/avito?read=1',{});if(version===navVersion&&D?.me.role==='owner'){avLive=x;draw()}}finally{b.disabled=false}return}
+ if(a==='av-refresh')return avLoad();
+ if(a==='av-find'){avQ=$('#avSearch').value;draw();return}
+ if(a==='av-import'||a==='av-status')return avImport(a==='av-status');
+ if(a==='av-history'){
+   const d=await api('/api/avito',{action:'history',id});
+   dlg('История заказа',d.history.map(o=>`<p><b>${esc(o.state)}</b> · ${avWhen(o.at)} · ${esc(o.actor)}<br>${esc(o.name)} × ${o.qty} · заказ ${avRub(o.gross)} · выплата ${avRub(o.paid)}</p>`).join(''),async()=>{},'Закрыть');return;
+ }
+ if(a==='av-balance'){
+   dlg('Сверка по кабинету Авито',avProfileField()+avPrice('available','Доступно к выводу',null,true)+avPrice('blocked','Удержано')+avPrice('ads','Баланс продвижения')+'<p class="k">Укажите только показанные суммы. Это снимок на момент ввода, без зачисления в кассу.</p>',f=>avLoad({...f,action:'balance'}));return;
+ }
+ const o=avData.orders.find(x=>x.id===id)||{};
+ dlg(o.id?'Заказ №'+o.num:'Новый заказ Авито',`<div class="fg">${avProfileField(o.profile,!!o.id)}
+ <label>Номер заказа<input required name="num" value="${esc(o.num)}" ${o.id?'readonly':''}></label>
+ <label>Дата<input type="date" required name="date" value="${esc(o.date||today())}"></label><label>Статус<select name="state">${avOpt(avData.states,o.state)}</select></label></div>
+ <label>Товар или состав заказа<input name="name" required maxlength="250" value="${esc(o.name)}"></label>
+ <div class="fg"><label>Всего штук<input type="number" name="qty" min="1" required value="${o.qty||1}"></label>
+ ${avPrice('gross','Весь заказ',o.gross,true)}${avPrice('cost','Себестоимость заказа',o.cost)}${avPrice('fee','Комиссия',o.fee||0)}${avPrice('extra','Прочие расходы',o.extra||0)}${avPrice('paid','Фактически выплачено',o.paid)}
+ <label>Трек<input name="track" value="${esc(o.track)}"></label><label>Дата контроля<input type="date" name="due" value="${esc(o.due)}"></label><label>№ продажи CRM, если есть<input type="number" min="1" name="sale" value="${o.sale||''}"></label></div><div id="avMsg" role="alert"></div>`,
+ async f=>{try{await avLoad({action:'save',order:{...f,id:o.id,rev:o.rev}})}catch(e){$('#avMsg').textContent=e.message;throw e}});
+}
+function avCsv(text){
+ const t=text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n').trim(),h=t.split('\n')[0];
+ const sep=h.includes('\t')?'\t':h.includes(';')?';':',';
+ let q=false,row=[],v='',out=[];
+ for(let i=0;i<=t.length;i++){
+   const c=t[i]||'\n';
+   if(c==='"'){if(q&&t[i+1]==='"'){v+='"';i++}else q=!q}
+   else if(!q&&(c===sep||c==='\n')){row.push(v.trim());v='';if(c==='\n'){if(row.some(Boolean))out.push(row);row=[]}}
+   else v+=c;
+ }
+ if(q)throw Error('Незакрытые кавычки в CSV');return out;
+}
+function avImport(update){
+ const fields=update?['num','state','paid','track','due']:['num','date','name','qty','gross','fee','cost','state','paid','track','due','extra'],headers=update?['Номер','Статус','Выплата','Трек','Контроль']:['Номер','Дата','Товар','Количество','Сумма','Комиссия','Себестоимость','Статус','Выплата','Трек','Контроль','Расходы'];
+ const sample=headers.join(';');
+ let ready=null;
+ dlg(update?'Обновить статусы Авито':'Импорт заказов Авито',avProfileField()+`<p class="k">Один заказ на строку. Суммы за весь заказ в рублях. Дата в формате ДД.ММ.ГГГГ. Сохраняйте номера заказов как текст. Нужен формат CRM, совпадение с отчётами Авито не гарантировано.</p>
+ <button class="btn o sm" type="button" id="avTemplate">Скачать шаблон CSV</button>
+ <details><summary>Столбцы и статусы</summary><p style="overflow-wrap:anywhere">${sample}</p><p>${avData.states.join(' · ')}</p></details>
+ <label>CSV или XLSX<input type="file" id="avFile" accept=".csv,.xlsx,.tsv"></label>
+ <label>Или вставьте строки вместе с заголовками<textarea id="avPaste" rows="4" placeholder="${sample}"></textarea></label>
+ <div id="avPreview" role="status" style="max-height:240px;overflow:auto"></div>`,async f=>{
+   const preview=$('#avPreview');
+   try{
+     if(ready){await avLoad({action:update?'statuses':'import',profile:f.profile,rows:ready});return}
+     const file=$('#avFile').files[0],paste=$('#avPaste').value;
+     if(file&&paste.trim())throw Error('Выберите один источник');
+     if(file?.size>5e6)throw Error('Файл больше 5 МБ');
+     const cells=file&&/\.xlsx$/i.test(file.name)?(await api('/api/avito?file=1',file,true)).cells:avCsv(file?await file.text():paste);
+     if(!cells.length||headers.some((v,i)=>cells[0][i]?.trim().toLowerCase()!==v.toLowerCase()))throw Error('Проверьте заголовки и порядок столбцов по шаблону');
+     const rows=cells.slice(1).map(r=>Object.fromEntries(fields.map((k,i)=>[k,r[i]||''])));
+     const d=await api('/api/avito',{action:update?'statusPreview':'preview',profile:f.profile,rows});
+     if(update)d.rows=d.changes.map(({order,was})=>({...order,gross:Math.round(order.gross*100),state:was+' → '+order.state+(order.paid!==''?' · выплата '+order.paid+' ₽':'')}));
+     preview.innerHTML=`<b>Профиль ${esc(f.profile)} · ${d.rows.length} заказов</b>`+d.rows.map(x=>`<p>№${esc(x.num)} · ${esc(x.name)} · ${avRub(x.gross)} · ${esc(x.state)}</p>`).join('');
+     ready=update?d.changes.map(x=>x.order):rows;$('#dform [name=profile]').readOnly=true;$('#avFile').disabled=true;$('#avPaste').readOnly=true;$('#dform .btns button:last-child').textContent='Подтвердить импорт';
+   }catch(e){preview.textContent=e.message}
+   throw Error('preview');
+ },'Проверить');
+ $('#avTemplate').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\uFEFF'+sample+'\r\n'],{type:'text/csv;charset=utf-8'}));a.download=update?'avito-status.csv':'avito-orders.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+}
+
+let avLive=null;
+function avPanel(){
+ if(D.me.role!=='owner')return '';
+ if(!avData.configured)return '<p class="card">Авито API не подключён. Для чтения заказов и кошелька нужны AVITO_CLIENT_ID, AVITO_CLIENT_SECRET и AVITO_USER_ID в настройках сервера. Без них доступен ручной учёт и импорт.</p>';
+ const x=avLive;
+ const status={on_confirmation:'Ждёт подтверждения',ready_to_ship:'К отправке',in_transit:'В пути',canceled:'Отменён',delivered:'Доставлен',on_return:'Возврат',in_dispute:'Спор',closed:'Закрыт'};
+ return `<section class="card"><div class="bar"><b>Профиль Авито · только чтение</b><button class="btn sm" data-act="av-read">Получить из Авито</button></div>
+ ${!x?'<p>Доступ настроен на сервере. Нажмите для проверки.</p>':`<p>Профиль №${esc(x.id)} · снимок на ${avWhen(x.at)}</p>
+ <p>Кошелёк · ${avRub(x.real)} · бонусы ${avRub(x.bonus)}. Это не сумма к выводу за доставку.</p>
+ ${x.orders===null?'Заказы недоступны':`<b>Заказы · первая страница, до 20</b>
+ ${x.orders.map(o=>`<p>№${esc(o.num||'—')} · ${esc(Object.hasOwn(status,o.state)?status[o.state]:o.state||'—')}<br>${o.items.map(i=>esc(i.name||'Товар')+' × '+esc(i.qty||'—')).join('<br>')}</p>`).join('')||'<p>Нет заказов на странице</p>'}
+ ${x.more?'Показана только часть заказов.':''}`}`}</section>`;
+}
+
+
 function deliveryButton(){return D.me.role==='owner'?'<button class="btn o sm" data-act="delivery">Обмен продажами</button> <button class="btn sm o" data-act="exchange">Синхронизация</button>':''}
 function deliveryDialog(data,offset=0){
  const c=data.config,cat=data.cat,path='/api/sale-delivery',dest={gs:'Google Sheets',ms:'МойСклад'},status={waiting:'В очереди',review:'Нужна сверка',sent:'Готово'};
@@ -5689,8 +5998,9 @@ ${A&&ui.incv==='receive'?receiptView():ui.incv=='done'?`<div class="k">Зака�
 ${A&&po.some(p=>!String(p.id).startsWith('man-'))?`<div class="card posbar"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" data-poall ${psel.size&&psel.size==po.filter(p=>!String(p.id).startsWith('man-')).length?'checked':''}> Выбрать все</label><button class="btn o sm" data-act="poold" data-v="30">Старше 30 дней</button><button class="btn o sm" data-act="poold" data-v="60">Старше 60 дней</button><span class="k">Выбрано: <b>${psel.size}</b>${psel.size?' · на '+fu(po.filter(p=>psel.has(p.id)).reduce((a,p)=>a+(p.left||0),0)):''}</span><button class="btn sm" data-act="pobulk" data-v="received" ${psel.size?'':'disabled'}>Закрыть без зачисления</button>${psel.size?'<button class="btn o sm" data-act="poclr">Снять выбор</button>':''}</div>`:''}
 ${trP.map(buy1).join('')}${po.map(poCard).join('')}${!po.length&&!trP.length?'<div class="card k">Сейчас ничего не едет.</div>':''}
 `}`},
+avito(){return avPage()},
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${adm()?'<button class="btn o sm" data-act="tab" data-v="avito">Авито</button>':''}${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
 ${tradePanel(tdy||D.trade)}<div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div>
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -5856,6 +6166,7 @@ document.addEventListener('click',async e=>{
   if(a==='rcview'){ui.rcHistory=!ui.rcHistory;draw();return}
   if(a==='inv'){run(()=>invDialog(b.dataset.key));return}
   if(a==='inv-zero'){flt.zero=!flt.zero;draw();return}
+  if(a.startsWith('av-')){run(()=>avAction(a,b,id));return}
   if(a==='project-import'){projectImport();return}
   if(a==='work-chat-order'&&cht.cur){
     const ch=cht.cur;
@@ -5876,7 +6187,7 @@ document.addEventListener('click',async e=>{
   if(a=='tab'){
     const next=b.dataset.v;
     if(!D||next===tab||!tabs().includes(next))return;
-    navVersion++;tab=next;flt.q='';
+    navVersion++;tab=next;flt.q='';if(next==='avito')avLoad();
     if(next==='chat'&&b.dataset.chat&&cht.draft&&cht.cur){toast('Сохранён открытый диалог с черновиком')}
     else if(next==='chat'&&b.dataset.chat){cht.f=b.dataset.chat;cht.cur=null;cht.q='';cht.rows=[];cht.loaded=false;cht.draft=''}
 
