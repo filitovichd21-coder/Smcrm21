@@ -1,0 +1,58 @@
+// node tests/avito.mjs — Node 24. Isolated SQLite, mocked source, no production credentials.
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+const tmp=mkdtempSync(join(tmpdir(),'delivery-'));
+const sh=readFileSync('install.sh','utf8');
+const block=name=>sh.split("cat > "+name+" <<'SM_EOF'\n")[1].split('\nSM_EOF')[0];
+mkdirSync(join(tmp,'public'));
+writeFileSync(join(tmp,'public/index.html'),block('public/index.html'));
+writeFileSync(join(tmp,'qa.mjs'),block('server.js').split('http.createServer(')[0]+'\nexport {db,get,put,compactDay,parseDay,readXlsx,cashDay,shiftOpen,shiftClose,avCollect,avReport,avMark,GS_SCRIPT,today};');
+process.env={MOYSKLAD_TOKEN:'mock',DATA_DIR:tmp,SESSION_SECRET:randomUUID(),ADMIN_PASSWORD:randomUUID()};
+let db;
+try{
+ const m=await import(pathToFileURL(join(tmp,'qa.mjs')));
+ db=m.db;
+ const owner={id:1,role:'owner'},day=m.today();
+ const row=(sec,name,usd,local='')=>({sec,name,usd,local});
+ const g=m.compactDay([row('Контрагенты','Example',10),row('Owe Us',' example  ',-7),row('Goods','Stock',9),row('Branch','Stock',3)]);
+ assert.equal(g.length,3);assert.equal(g[0].net,3);
+ assert.equal(m.cashDay(day,[]).expected.RUB,null);
+ m.shiftOpen(owner,{day,place:'Москва',o:{RUB:100,USD:10}});
+ db.exec("INSERT INTO sales(id,city,cur,total) VALUES(1,'Москва','RUB',2000)");
+ const pay=db.prepare("INSERT INTO payments(kind,ref,date,amount,method) VALUES('sale',1,?,?,?)");
+ pay.run(day,300,'Наличные');pay.run(day,700,'Карта');
+ db.prepare("INSERT INTO cash_moves(day,place,cur,kind,amount) VALUES(?,'Москва','RUB','out',50)").run(day);
+ m.shiftClose(owner,{day,place:'Москва',c:{RUB:350,USD:10}});
+ const c=m.cashDay(day,[row('Money','Cash(Office)',4,'350')]);
+ assert.equal(c.expected.RUB,350);assert.equal(c.diff,0);assert.equal(c.expected.USD,10);
+ const log=[],tab={getLastRow:()=>log.length,getMaxRows:()=>100,setFrozenRows(){},setColumnWidths(){},setColumnWidth(){},getRange(i,j,n,w){return {setValues(a){log.splice(i-1,a.length,...a);return this},setBackground(){return this},setFontColor(){},getValues(){return log.slice(i-1,i-1+n)}}}};
+ const sheet={getId:()=>'test',getSheetByName:()=>log.length?tab:null,insertSheet:()=>tab};
+ const write=Function('SpreadsheetApp',m.GS_SCRIPT('mock')+';return writeCashLog')({flush(){}});
+ const send=()=>write(sheet,{target:'test',cashLog:[{...c,version:'v'+'a'.repeat(64)}]});
+ send();send();assert.equal(log.length,3);assert.equal(log[1][6],350);
+ Object.assign(process.env,{AVITO_CLIENT_ID:'test',AVITO_CLIENT_SECRET:'fake',AVITO_USER_ID:'123'});
+ let fail=false;
+ globalThis.fetch=async url=>{
+ if(url.endsWith('/token'))return Response.json({access_token:'x'});
+ if(url.endsWith('/self'))return Response.json({id:123});
+ if(url.endsWith('/balance/'))return Response.json({real:42});
+ const next=url.endsWith('page=2');
+ const o={id:next?'b':'a',marketplaceId:next?'2':'1',status:next?'delivered':'in_transit',prices:{total:49.99},items:[{title:'Demo',count:2}]};
+ if(fail&&next)throw Error();
+ return Response.json({orders:[o],hasMore:!next});
+ };
+ await m.avCollect();let x=m.avReport();
+ assert.equal(x.orders.length,2);assert.equal(x.totals['В пути'].qty,2);
+ assert.equal(x.totals['К получению'],undefined);
+ const proof={order:'b',at:x.at,prev:0,mark:'ready',amount:'49.99'};
+ assert.throws(()=>m.avMark({role:'admin'},proof));
+ m.avMark(owner,proof);assert.equal(m.avReport().totals['К получению'].sum,4999);
+ assert.throws(()=>m.avMark(owner,proof));
+ fail=true;await m.avCollect();assert(m.avReport().error);assert.equal(m.avReport().orders.length,2);
+ assert.equal(db.prepare('SELECT count(*) n FROM payments').get().n,2);
+ console.log('PASS groups, cash, Google idempotence, pages, payout control, permissions, partial failure');
+}finally{db?.close();rmSync(tmp,{recursive:true,force:true})}
