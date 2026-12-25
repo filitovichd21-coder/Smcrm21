@@ -1,0 +1,73 @@
+// node tests/automation.mjs — Node 24. Isolated SQLite, mocked source, no production credentials.
+import assert from 'node:assert/strict';
+import {readFileSync,writeFileSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+const tmp=mkdtempSync(join(tmpdir(),'delivery-'));
+const sh=readFileSync('install.sh','utf8');
+const block=name=>sh.split("cat > "+name+" <<'SM_EOF'\n")[1].split('\nSM_EOF')[0];
+mkdirSync(join(tmp,'public'));
+writeFileSync(join(tmp,'public/index.html'),block('public/index.html'));
+writeFileSync(join(tmp,'qa.mjs'),block('server.js').split('http.createServer(')[0]+'\nexport {db,get,put,compactDay,parseDay,readXlsx,cashDay,shiftOpen,shiftClose,balance,queueBalance,cashSetup,cashTick,readLinked,GS_SCRIPT,today};');
+process.env={MOYSKLAD_TOKEN:'mock',DATA_DIR:tmp,SESSION_SECRET:randomUUID(),ADMIN_PASSWORD:randomUUID()};
+let db;
+try{
+ const m=await import(pathToFileURL(join(tmp,'qa.mjs')));
+ db=m.db;
+ const owner={id:1,role:'owner'},day=m.today();
+ const row=(sec,name,usd,local='')=>({sec,name,usd,local});
+ const g=m.compactDay([row('Контрагенты','Example',10),row('Owe Us',' example  ',-7),row('Goods','Stock',9),row('Branch','Stock',3)]);
+ assert.equal(g.length,3);assert.equal(g[0].net,3);
+ assert.equal(m.cashDay(day,[]).expected.RUB,null);
+ m.shiftOpen(owner,{day,place:'Москва',o:{RUB:100,USD:10}});
+ db.exec("INSERT INTO sales(id,city,cur,total) VALUES(1,'Москва','RUB',2000)");
+ const pay=db.prepare("INSERT INTO payments(kind,ref,date,amount,method) VALUES('sale',1,?,?,?)");
+ pay.run(day,300,'Наличные');pay.run(day,700,'Карта');
+ db.prepare("INSERT INTO cash_moves(day,place,cur,kind,amount) VALUES(?,'Москва','RUB','out',50)").run(day);
+ m.shiftClose(owner,{day,place:'Москва',c:{RUB:350,USD:10}});
+ const c=m.cashDay(day,[row('Money','Cash(Office)',4,'350')]);
+ assert.equal(c.expected.RUB,350);assert.equal(c.diff,0);assert.equal(c.expected.USD,10);
+ const log=[],tab={getLastRow:()=>log.length,getMaxRows:()=>100,setFrozenRows(){},setColumnWidths(){},setColumnWidth(){},getRange(i,j,n,w){return {setValues(a){log.splice(i-1,a.length,...a);return this},setBackground(){return this},setFontColor(){},getValues(){return log.slice(i-1,i-1+n)}}}};
+ const sheet={getId:()=>'test',getSheetByName:()=>log.length?tab:null,insertSheet:()=>tab};
+ const write=Function('SpreadsheetApp',m.GS_SCRIPT('mock')+';return writeCashLog')({flush(){}});
+ const send=()=>write(sheet,{target:'test',cashLog:[{...c,version:'v'+'a'.repeat(64)}]});
+ send();send();assert.equal(log.length,3);assert.equal(log[1][6],350);
+ const {smRead,smRefresh,smSummary}=Function('PropertiesService','Utilities',m.GS_SCRIPT('mock')+';return {smRead,smRefresh,smSummary}')(
+ {getScriptProperties:()=>({getProperty:()=>stamp,setProperty:(k,v)=>stamp=v})},
+ {base64Encode:s=>s,computeDigest:(k,s)=>s,DigestAlgorithm:{},Charset:{}});
+ let stamp='',grid=[],count=0;
+ const rows=[[],[],[],['','','','','USD'],['','Money','Cash(Office)',350,4],['','Контрагенты','Example','',10],['','Owe Us',' example ','',-7],['','','Итого','',7]];
+ const source={getName:()=>day.split('-').reverse().join('.'),getLastRow:()=>rows.length,getRange:()=>({getValues:()=>rows})};
+ const dest={...tab,getSheetId:()=>2,getLastRow:()=>grid.length,getLastColumn:()=>7,getDataRange:()=>({getFormulas:()=>[],getValues:()=>grid}),getRange:()=>({setValues:a=>{count++;grid=structuredClone(a)},setNumberFormat(){},setBackground(){return this},setFontColor(){}})};
+ const ss={getId:()=>'test',getSheets:()=>[source],getSheetByName:()=>grid.length?dest:null,insertSheet:()=>dest};
+ globalThis.SpreadsheetApp={flush(){}};
+ assert.equal(smSummary(source)[3][3],3);
+ assert.equal(smRefresh(ss,day).state,'ok');smRefresh(ss,day);assert.equal(count,1);
+ grid[3][3]=80;assert.equal(smRefresh(ss,day).state,'edited');assert.equal(grid[3][3],80);
+ assert.equal(smRefresh({...ss,getSheets:()=>[source,source]},day).state,'duplicate');
+ assert.throws(()=>smRead(ss,{target:'wrong',readDays:day}));
+ const conf={id:'test',url:'https://example.invalid'};
+ m.put('gs_push_cfg',{...conf,key:'mock',on:true});m.put('sheets',['test']);
+ await assert.rejects(m.cashSetup({role:'manager'},{on:true}));
+ globalThis.fetch=async(url,opts)=>{
+  const b=JSON.parse(opts.body);
+  return Response.json(b.ping?{ok:1,balanceV5:true,summaryV1:true,cashLogV1:true,sheetId:'test'}:b.readDays?smRead(ss,b):write(ssLog,b));
+ };
+ const ssLog={...sheet,getSheets:()=>[source]};
+ await m.cashSetup(owner,{on:true});
+ assert(m.get('cashMirrorState',{}).ok);
+ const bal=m.balance(new URLSearchParams());
+ assert.equal(bal.week.length,7);assert.equal(bal.cash.diff,0);assert.equal(bal.rollup.length,2);
+ rows[7][4]=70;await assert.rejects(m.readLinked(conf,Date.now(),null));
+ assert.equal(m.balance(new URLSearchParams()).total,7);
+ rows[7][4]=8;rows[5][4]=11;
+ await m.readLinked(conf,Date.now(),null);assert.equal(m.balance(new URLSearchParams()).total,8);
+ m.queueBalance(day,{},'test');rows[7][4]=9;rows[5][4]=12;
+ await m.readLinked(conf,Date.now(),null);assert.equal(m.balance(new URLSearchParams()).total,8);
+ assert.equal(m.cashDay(day,rows).sheet,null);
+ await m.cashSetup(owner,{on:false});assert.equal(m.get('cashMirror',null),null);
+ assert(!block('public/index.html').includes('avito'));
+ console.log('PASS cash, grouping, journal retries, private reads, review and summary protection');
+}finally{db?.close();rmSync(tmp,{recursive:true,force:true})}
