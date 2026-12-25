@@ -3733,6 +3733,102 @@ function candidates(day,place,du,diff){
     if(Math.abs(r.usd-want)<=tol)out.push({t:'МойСклад '+r.name+(r.agent?' · '+r.agent:'')+' на $'+r2(r.usd)+' совпадает по сумме',w:1})});
   return out.sort((a,b)=>b.w-a.w).slice(0,8);
 }
+// Closing is a signed-off snapshot, not a new sale, payment or stock movement.
+db.exec(`CREATE TABLE IF NOT EXISTS day_closings(
+ id INTEGER PRIMARY KEY,day TEXT NOT NULL,at INTEGER NOT NULL,actor INTEGER NOT NULL,
+ actor_name TEXT NOT NULL,snapshot TEXT NOT NULL,note TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS closing_day ON day_closings(day,id);`);
+const canClose=u=>isAdm(u)||(u.role==='manager'&&u.id===get('closing_delegate',null));
+function closeAccess(u,id){
+ ownerOnly(u);
+ if(id!==null&&!db.prepare("SELECT 1 FROM users WHERE active=1 AND role='manager' AND id=?").get(id))throw new Bad('Выберите действующего сотрудника');
+ put('closing_delegate',id);
+ return {ok:1};
+}
+const closeHash=x=>crypto.createHash('sha256').update(JSON.stringify(x)).digest('hex');
+function closePreview(u,day){
+ if(!canClose(u))throw new Bad('Нет доступа к закрытию дня',403);
+ if(!DATE.test(day)||day>today()||!Number.isFinite(Date.parse(day))||addDays(day,0)!==day)throw new Bad('Проверьте дату');
+ const flags=[],places=finDay(day).filter(p=>p.status!=='none'||p.lines.length||p.moves.length).map(p=>{
+  if(p.status==='none')flags.push(p.place+' · есть операции без открытия смены');
+  if(Object.values(p.openDiff).some(Boolean))flags.push(p.place+' · открытие отличается от прошлого закрытия');
+  for(const [k,v] of Object.entries(p.diff))if(v)flags.push(p.place+' · разница '+v+' '+k);
+  return {id:p.id,place:p.place,status:p.status,o:p.o,auto:p.auto,mi:p.mi,mo:p.mo,exp:p.exp,cl:p.cl,closedAt:p.closedAt,closedBy:p.closed_by,stamp:closeHash([p.lines,p.moves])};
+ });
+ const {days,rows,...trade}=tradeBook(day,day,{role:'admin'},{offset:0,issues:true});
+ for(const r of rows)flags.push((r.src==='app'?'Чек №':'Документ ')+r.number+' · '+r.why.join(', '));
+ if(trade.total>rows.length)flags.push('Ещё документов на проверку · '+(trade.total-rows.length));
+ if(trade.qtyMissing)flags.push('Нет количества по документам · '+trade.qtyMissing);
+ const docs=db.prepare(`SELECT X.id,X.total,X.cur,c.name client,${PAID('sale')} paid,
+  i.sid missed,m.remote,m.state,g.state gs FROM sales X LEFT JOIN cps c ON c.id=X.cp_id
+  LEFT JOIN inv_missed i ON i.sid=X.id LEFT JOIN sale_delivery m ON m.uid=X.export_uid AND m.dest='ms'
+  LEFT JOIN sale_delivery g ON g.uid=X.export_uid AND g.dest='gs' WHERE X.date=? ORDER BY X.id`).all(day);
+ for(const x of docs){
+  const label='Чек №'+x.id+' · '+(x.client||'без клиента')+' · '+x.total+' '+x.cur;
+  if(x.missed||!x.remote)flags.push(label+(x.missed?' · неполное списание':' · нет связи с отгрузкой'));
+  if(x.gs&&x.gs!=='sent')flags.push(label+' · Google '+x.gs);
+ }
+ const debts=docs.filter(x=>r2(x.total-x.paid)>0).map(x=>({id:x.id,client:x.client,cur:x.cur,due:r2(x.total-x.paid)}));
+ const stock=get('ms_stock_info',null)?.at||0;
+ if(!places.some(p=>p.place==='Москва'))flags.push('Москва · смена отсутствует, касса не подтверждена');
+ if(!stock||get('ms_stock_error',null)||Date.now()-stock>Math.max(30,SYNC_MIN*3)*60000)flags.push('Нет свежей загрузки остатков МойСклад');
+ const queue=db.prepare("SELECT count(*) n FROM supply_queue WHERE state!='sent'").get().n;
+ if(queue)flags.push('Приёмки в очереди по всем датам · '+queue);
+ const hub=db.prepare('SELECT count(*) n FROM hub_review').get().n;
+ if(hub)flags.push('Конфликты обмена по всем датам · '+hub);
+ const sheet=balanceSnapshot(day),previous=balanceSnapshot(addDays(day,-1));
+ const cash=cashDay(day,sheet?.items||[]);
+ const source=db.prepare('SELECT src,t FROM gs_days WHERE day=?').get(day);
+ if(!sheet||!get('sheets',[]).includes(source?.src)||cash.sheet==null)flags.push('Нет подтверждённой строки Google Cash(Office)');
+ if(cash.diff)flags.push('Москва · отклонение от Google '+cash.diff+' RUB');
+ if(balanceQueue(day))flags.push('Баланс в очереди отправки');
+ if(sheet&&Math.abs(sheet.total-sheet.items.reduce((s,r)=>s+r.usd,0))>0.005)flags.push('Сумма строк отличается от итога USD');
+ const owner=u.role==='owner',capital=owner?{now:sheet?.total??null,prev:previous?.total??null,source:source?.src==='app'?'CRM':source?.src==='upload'?'Файл':'Google'}:null;
+ const account=isAdm(u)?settlements(u):{review:0};
+ if(!isAdm(u))flags.push('Сверку контрагентов подтверждает администратор');
+ if(account.review)flags.push('Контрагенты сейчас · требуют сверки '+account.review);
+ if(owner)flags.push(...account.issues);
+ const state=closeHash([places,trade,docs,sheet,previous,queue,hub,rows]);
+ const history=db.prepare('SELECT * FROM day_closings WHERE day=? ORDER BY id DESC LIMIT 20').all(day).map(h=>{
+  const x=JSON.parse(h.snapshot);
+  return {id:h.id,at:h.at,actor:h.actor_name,note:h.note,state:x.state,places:x.places,trade:x.trade,flags:x.flags,bank:owner?x.bank:null,capital:owner?x.capital:null};
+ });
+ const changed=!!history.length&&history[0].state!==state;
+ const available=places.length>0&&places.every(p=>p.status!=='none')&&(!history.length||changed);
+ return {day,places,trade,flags,debts,stock,cashSheet:isAdm(u)?cash.sheet:null,capital,history,changed,available,state,
+  version:closeHash([state,flags,history[0]?.id,u.id,u.role])};
+}
+function closeDay(u,b){
+ return tx(()=>{
+  const x=closePreview(u,b.day);
+  if(!x.available||b.version!==x.version)throw new Bad('Данные изменились или день уже закрыт. Откройте отчёт заново',409);
+  const note=str(b.note,500);
+  const bank={};
+  if(u.role==='owner')for(const key of ['RUB','USD','USDT']){
+   const value=String(b.bank?.[key]??'').trim().replace(',','.');
+   if(!value)continue;
+   if(!/^-?\d{1,12}([.]\d{1,2})?$/.test(value))throw new Bad('Проверьте остаток '+key);
+   bank[key]=Number(value);
+  }
+  let review=x.flags.length>0;
+  for(const p of x.places.filter(p=>p.status==='open')){
+   const c={};
+   for(const k of curOf(p.place)){
+    const raw=String(b.counts?.[p.id]?.[k]??'').trim().replace(',','.');
+    if(!/^\d{1,12}([.]\d{1,2})?$/.test(raw))throw new Bad('Введите фактический остаток · '+p.place+' '+k);
+    c[k]=Number(raw);
+    if(r2(c[k]-p.exp[k]))review=true;
+   }
+   shiftClose(u,{day:b.day,place:p.place,c,note});
+  }
+  const {day,places,trade,flags,state,debts}=closePreview(u,b.day);
+  if((review||flags.length)&&!note)throw new Bad('Оставьте комментарий к расхождениям');
+  const data=JSON.stringify({places,trade,flags,state,debts,bank,capital:{now:balanceSnapshot(day)?.total??null,prev:balanceSnapshot(addDays(day,-1))?.total??null}});
+  db.prepare('INSERT INTO day_closings(day,at,actor,actor_name,snapshot,note) VALUES(?,?,?,?,?,?)').run(day,Date.now(),u.id,u.name||'№'+u.id,data,note);
+  return {ok:1,issues:flags.length};
+ });
+}
+
 function finDay(day){
   const L=dayLines(day);return PLACES.filter(p=>day>=cashStart||p==="Москва").map(p=>shiftCalc(day,p,L[p]));
 }
@@ -3876,6 +3972,8 @@ function dataFor(u){
   const cps=db.prepare('SELECT * FROM cps ORDER BY name COLLATE NOCASE').all().map(c=>({...c})).filter(c=>adm||c.type!='supplier');
   const duties=id=>db.prepare('SELECT duties FROM users WHERE id=?').get(id)?.duties||'';
   const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 ORDER BY id').all().map(x=>adm||x.id==u.id?{...x}:{id:x.id,name:x.name,role:x.role}),tasks:db.prepare('SELECT t.*,cu.name creator_name,au.name assignee_name FROM tasks t LEFT JOIN users cu ON cu.id=t.creator LEFT JOIN users au ON au.id=t.assignee WHERE (?=1 OR t.creator=? OR t.assignee=?) ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(u.role=='owner'?1:0,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},stockStamp:get('ms_stock_info',null)?.at||0,stockFailed:!!get('ms_stock_error',null),every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
+  d.me.canClose=canClose(u);
+  if(u.role==='owner')d.closeDelegate=get('closing_delegate',null);
   if(adm){d.trade=tradeBook(today(),today(),u);d.stockReport=reportSummary(stock);d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
@@ -4406,6 +4504,8 @@ http.createServer(async(q,s)=>{
     const POST=q.method=='POST';
     if(p==='/api/os')return j(200,POST?osChange(me,await json(q)):osView(me,url.searchParams));
 
+    if(p==='/api/day-close')return j(200,POST?closeDay(me,await json(q)):closePreview(me,url.searchParams.get('day')));
+    if(p==='/api/day-access'&&POST)return j(200,closeAccess(me,(await json(q)).id));
     if(p=='/api/data')return j(200,dataFor(me));
     if(p=='/api/stock-version')return j(200,{stamp:get('ms_stock_info',null)?.at||0,failed:!!get('ms_stock_error',null)});
     if(p=='/api/stock-refresh'&&POST){
@@ -4689,6 +4789,7 @@ details.card{padding:0}details.card>summary{list-style:none;padding:12px 14px;cu
 .tot{display:flex;justify-content:space-between;font-size:18px;padding:10px 0}
 .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
 .seg{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.seg button{background:none;border:1px solid var(--line);border-radius:999px;padding:6px 14px;cursor:pointer}.seg button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#dlg:has(#day-review){width:min(660px,95vw);max-height:90dvh;overflow:auto}#day-review{overflow-wrap:anywhere}#day-review .card{margin:12px 0}#day-review label{display:block;margin-top:12px}#day-review .r{flex-wrap:wrap}
 dialog{border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--ink);padding:18px;width:min(440px,92vw)}dialog::backdrop{background:rgba(0,0,0,.55)}dialog form{display:grid;gap:10px}.btns{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
 #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:999px;font-size:14px;z-index:50;max-width:92vw;opacity:0;pointer-events:none;transition:opacity .2s}#toast.on{opacity:1}#toast.err{background:var(--warn);color:#fff}
 @media(max-width:760px){.grid,.grid.c3{grid-template-columns:1fr 1fr}.grid.c2{grid-template-columns:1fr}.fg{grid-template-columns:1fr}.it{grid-template-columns:1fr 62px 92px 30px}h2{font-size:21px}}
@@ -6304,7 +6405,7 @@ ${cur.flag?`<div class="card amb" style="margin:0 0 8px"><b>${esc(cur.flag)}</b>
 <div class="bar"><button class="btn o sm" data-act="work-chat-order">+ Предзаказ из диалога</button></div><textarea id="chtxt"  rows="3" style="width:100%" placeholder="Ответ клиенту…">${esc(cht.draft||'')}</textarea>
 <div class="bar"><button class="btn" data-act="chsend">Отправить</button><button class="btn o sm" data-act="chdraft">${cht.drafting?'ИИ пишет…':'✨ Предложить ответ ИИ'}</button><label class="k" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="chtake" style="width:auto" ${hum?'':'checked'}> после ответа ИИ молчит в этом чате</label></div></div>`})():'';
 return `<div class="bar" style="justify-content:space-between"><h2>Диалоги</h2><span class="k">Telegram${cht.st&&cht.st.tg.ok?' · на связи':''}</span></div>${st}<div class="chw ${cur?'open':''}"><div class="chlw">${list}</div><div class="chcw">${conv||'<div class="card k">Выберите диалог слева</div>'}</div></div>`},
-dash(){return workspace(()=>V.classic())},
+dash(){return (D.me.canClose?'<div class="bar">'+closeButton(today())+'</div>':'')+workspace(()=>V.classic())},
 classic(){const A=adm(),ym=today().slice(0,7),td=today();
 const st=D.stock.filter(x=>x.q>0),cost=D.stockReport?.usd,units=D.stockReport?.units;
 const old=[...st].filter(x=>x.days>=30).sort((x,y)=>y.days-x.days||y.q-x.q),oldV=st.filter(x=>x.days>60).reduce((a,x)=>a+x.q*(x.cost||0),0),oldN=st.filter(x=>x.days>60).length;
@@ -6421,6 +6522,73 @@ const CURS=p=>p=='Кошелёк USDT'?['USDT']:['USD','RUB'];
 const FSYM={USD:'$',RUB:'₽',AED:'AED',USDT:'USDT'};
 const fmc=(v,c)=>{const n=Math.round((+v||0)*100)/100;return n.toLocaleString('ru-RU',{maximumFractionDigits:2})+' '+(FSYM[c]||c)};
 const sgn=(v,c)=>(v>0?'+':v<0?'−':'')+fmc(Math.abs(v),c);
+const closeButton=day=>D.me.canClose?`<button type="button" class="btn sm" data-act="close-day" data-d="${day}">Закрытие дня</button>`:'';
+async function showClosing(day){
+ const me=D.me.id,x=await api('/api/day-close?day='+encodeURIComponent(day));
+ if(D?.me.id!==me||$('#dlg').open)return;
+ const t=x.trade,m=v=>v==null?'—':fmc(v,'USD'),cap=x.capital;
+ const facts=p=>Object.keys(p.exp).map(k=>fmc(p.cl[k],k)).join(' · ');
+ const history=x.history.map(h=>`<details class="card"><summary>${esc(h.actor)} · ${new Date(h.at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})} МСК</summary>
+ <p>Оборот после возвратов · ${m(h.trade.usd)} · Проверок ${h.flags.length}</p>
+ ${h.places.map(p=>`<div>${esc(p.place)} · ${facts(p)}</div>`).join('')}
+ ${Object.entries(h.bank||{}).map(([k,v])=>`<p>${k==='USDT'?'Кошелёк':'Банк'} · ${fmc(v,k)}</p>`).join('')}
+ ${h.capital?`<p>Баланс · ${m(h.capital.now)}</p>`:''}
+ <p>${esc(h.note)}</p>${h.flags.map(w=>`<div class="k">${esc(w)}</div>`).join('')}</details>`).join('');
+ const fields=x.places.map(p=>`<section class="card"><h3>${esc(p.place)} · ${p.status==='open'?'пересчёт':p.status==='closed'?'закрыта':'смена не открыта'}</h3>
+ ${p.status==='none'?'Откройте смену в разделе «Финансы» или обратитесь к администратору':Object.keys(p.exp).map(k=>`<div class="r"><span>Расчёт</span><b>${fmc(p.exp[k],k)}</b></div>
+ <div class="k">${fmc(p.o[k],k)} на начало + ${fmc(p.auto[k],k)} по продажам + ${fmc(p.mi[k],k)} внесено − ${fmc(p.mo[k],k)} выдано</div>
+ ${p.cl?`<p>Факт · ${fmc(p.cl[k],k)} · Разница ${sgn(p.cl[k]-p.exp[k],k)}</p>`:x.available?`<label>Факт · ${k}<input required inputmode="decimal" autocomplete="off" name="fact_${p.id}_${k}" placeholder="Введите сумму, включая 0" data-exp="${p.exp[k]}" data-cur="${k}"></label><div aria-live="polite" class="k"></div>`:''}`).join('')}</section>`).join('');
+ const title=x.changed?'Данные изменились после закрытия':x.history.length?'День закрыт':x.available?'Пересчитайте деньги':'Нет смен для закрытия';
+ dlg('Закрытие дня · '+dmy(day),`<div id="day-review"><b class="${x.changed?'w':''}">${title}</b>
+ <div class="card"><div class="r"><span>Выручка · ${t.n} продаж</span><b>${m(t.usd)}</b></div>
+ <div class="r"><span>Валовая прибыль${t.complete?'':' · '+t.covered+' из '+t.n}</span><b>${t.covered?m(t.profit):'—'}</b></div>
+ <div class="k">По чекам CRM на момент проверки · оплачено ${m(t.paid)} · долг ${m(t.due)}</div>
+ ${t.missing?'<p class="w">Неполный итог, не хватает курсов</p>':''}
+ ${x.debts.length?`<details><summary>Неоплаченные и частичные · ${x.debts.length}</summary>${x.debts.map(r=>`<p>№${r.id} · ${esc(r.client||'Без клиента')} · ${esc(fmc(r.due,r.cur))}</p>`).join('')}</details>`:''}
+ ${cap?`<hr><div class="r"><span>Баланс USD · ${cap.source}</span><b>${m(cap.now)}</b></div><div class="k">Накануне ${m(cap.prev)} · изменение ${cap.now==null||cap.prev==null?'—':sgn(cap.now-cap.prev,'USD')}</div>`:''}</div>
+ <details class="card" ${x.flags.length?'open':''}><summary><b>Требуют внимания · ${x.flags.length}</b></summary>
+ <div class="k">Загрузка остатков · ${x.stock?new Date(x.stock).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'нет данных'}</div>
+ ${x.cashSheet!=null?`<p>Google · Москва · ${fmc(x.cashSheet,'RUB')}</p>`:''}
+ ${x.flags.map(w=>`<p class="w">${esc(w)}</p>`).join('')}</details>
+ ${fields||'<p>Откройте смену в разделе «Финансы».</p>'}
+ ${history?'<h3>История закрытий</h3>'+history:''}
+ ${cap&&x.available?`<details class="card"><summary>Банк и USDT · контрольные остатки</summary><p class="k">Для истории владельца. Пустое поле означает, что счёт не сверяли. Суммы не прибавляются к балансу повторно.</p>${['RUB','USD','USDT'].map(k=>`<label>${k==='USDT'?'Кошелёк вне смен':'Банк'} · ${k}<input inputmode="decimal" name="bank_${k}" placeholder="Не сверено"></label>`).join('')}</details>`:''}
+ ${x.available?`<label>Комментарий к расхождениям<input name="note" maxlength="500" placeholder="Что нужно проверить"></label>
+ <p class="k">Закроются все открытые смены за эту дату. Остатки без смены не подтверждаются. Проверьте банк и прочие счета отдельно. Платежи и списания не создаются.</p>`:''}
+ <div role="alert" class="w" id="close-error"></div></div>`,async f=>{
+  if(!x.available)return;
+  const counts={};
+  for(const p of x.places.filter(a=>a.status==='open'))counts[p.id]=Object.fromEntries(Object.keys(p.exp).map(k=>[k,f['fact_'+p.id+'_'+k]]));
+  try{
+   const r=await api('/api/day-close',{day,version:x.version,counts,note:f.note,bank:{RUB:f.bank_RUB,USD:f.bank_USD,USDT:f.bank_USDT}});
+   toast(r.issues?'Закрыто · на проверке '+r.issues:'Закрытие сохранено');
+   if(tab==='fin')await loadFin(day);
+  }catch(e){$('#close-error').textContent=e.message;throw e}
+ },x.available?(x.history.length?'Зафиксировать повторно':'Закрыть день'):'Готово');
+ const form=$('#dform');
+ if(!x.available)$('#dcancel').hidden=true;
+ const update=()=>{
+  let diff=false;
+  for(const i of form.querySelectorAll('[data-exp]')){
+   const n=i.value.trim().replace(',','.'),ok=/^\d{1,12}(\.\d{1,2})?$/.test(n),delta=Math.round((Number(n)-Number(i.dataset.exp))*100)/100;
+   const el=i.parentNode.nextElementSibling;
+   el.textContent=!ok?(n?'Проверьте сумму':''):delta?'Разница '+sgn(delta,i.dataset.cur):'Сходится';
+   el.className=ok&&!delta?'g':'w';if(ok&&delta)diff=true;
+  }
+  if(x.available){
+   form.elements.note.required=diff||!!x.flags.length;
+   form.elements.note.placeholder=form.elements.note.required?'Обязательно · что нужно проверить':'Необязательно';
+  }
+ };
+ form.oninput=update;update();
+}
+function closingDelegate(){
+ const people=D.team.filter(u=>u.role==='manager');
+ dlg('Доступ к закрытию дня',`<p>Владелец и администраторы уже имеют доступ. Выбранный сотрудник увидит кассы, выручку, валовую прибыль, долги покупателей и историю закрытий. Он сможет закрывать открытые смены.</p><select name="user"><option value="">Без дополнительного доступа</option>${people.map(u=>`<option value="${u.id}" ${u.id===D.closeDelegate?'selected':''}>${esc(u.name)}</option>`).join('')}</select>`,async f=>{
+  await api('/api/day-access',{id:f.user?Number(f.user):null});await load();toast('Доступ обновлён')
+ });
+}
+
 async function loadFin(day){
   const request=++finRequest;if(day)fin.day=day;if(!fin.day)fin.day=today();
   fin.busy=true;fin.err='';try{const result=await api('/api/fin?day='+fin.day);if(request!==finRequest)return;fin.data=result}catch(e){if(request!==finRequest)return;fin.data=null;fin.err=String(e&&e.message||'ошибка')}fin.busy=false;if(tab=='fin')draw()}
@@ -6451,7 +6619,7 @@ ${p.bad?`<div class="fg" style="margin-top:8px"><label class="full">Причин
 V.fin=function(){const d=fin.data;if(!d){if(fin.err&&!fin.busy)return `<h2>Финансы</h2><div class="card w"><b>Не удалось загрузить раздел</b><div class="k">${esc(fin.err)}</div><div class="bar"><button class="btn" data-act="finretry">Повторить</button></div></div>`;return `<h2>Финансы</h2><div class="card k">Загружаю…</div>`}
   const c=d.current,td=today(),A=D.me.role=='owner';
   const stale=c.per.filter(x=>!x.none&&x.stale>0&&!(x.status=='closed'&&x.stale==0)).map(x=>x.place+' (последняя смена '+dmy(x.day)+')');
-  return `<div class="bar" style="justify-content:space-between"><h2>Финансы</h2></div>${tradePanel(d.trade)}
+  return `<div class="bar" style="justify-content:space-between"><h2>Финансы</h2><div class="bar">${A?'<button class="btn sm o" data-act="close-admin">Доступ к закрытию</button>':''}${closeButton(d.day)}</div></div>${tradePanel(d.trade)}
 <div class="bar"><button class="btn sm o" data-act="finday" data-d="-1" aria-label="Предыдущий день">‹</button><input type="date" id="fday" value="${d.day}" max="${td}" style="width:auto"><button class="btn sm o" data-act="finday" data-d="1" aria-label="Следующий день">›</button>${d.day!=td?'<button class="btn sm" data-act="fintoday">Сегодня</button>':''}</div>
 <div class="hero"><div style="opacity:.65;font-size:13px">Наличные в кассах сейчас, в долларах</div><div class="big">${fu(c.cashUsd)}</div><div style="opacity:.65;font-size:13px">${['USD','RUB'].map(k=>fmc(c.cur[k],k)).join(' · ')}</div></div>
 ${ledgerCards(d.ledger,c.cashUsd)}
@@ -6502,6 +6670,8 @@ function draw0(){
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b||b.tagName=='SELECT')return;const a=b.dataset.act,id=+b.dataset.id,f=b.dataset.form,o=f=='sf'?sf:pf;
   const run=async fn=>{try{await fn()}catch(_){}};
+  if(a==='close-day'){run(()=>showClosing(b.dataset.d));return}
+  if(a==='close-admin'){closingDelegate();return}
   if(a==='ticket-pdf'){saveTicket(b);return}
   if(a==='sp-menu'){supplyMenu(b);return}
   if(a==='auto-orders'){
