@@ -87,6 +87,15 @@ const stockCases=async source=>{
  check(47,[],[{...local,qty:3}],[],[],50);
  check(0,[],[],[],[],0);
  if(!calc([row],{qty:{}},[out],[{...local,qty:2}],[],[]).issues.length)throw Error('missed mismatch');
+ const anchor={day:'2026-01-02',qty:{phone:32}};
+ const prior={...local,qty:32,remote:'s1',priorId:'s1',priorSku:'phone',priorDate:'2026-01-01 12:00:00',priorApplied:1,priorQty:32};
+ const two=[local,{...local,id:2,uid:'sync2'}];
+ const linked=calc([row],anchor,[],two,[prior],[],row.key);
+ if(linked.rows[0].q!==30||linked.trace.length!==3||linked.trace[2].qty!==0)throw Error('prior receipt counted twice');
+ for(const change of [{priorSku:'other'},{remote:'s2'},{priorDate:'2026-01-02 12:00:00'},{priorApplied:0},{priorQty:31},{remote:null}]){
+  if(calc([row],anchor,[],two,[{...prior,...change}],[]).rows[0].q!==62)throw Error('distinct receipt hidden');
+ }
+ if(calc([row],anchor,[doc('s2',32)],two,[prior],[]).rows[0].q!==62)throw Error('independent supply lost');
  const bootstrap=get('function provisionalStock(','function calculationVersion(');
  const trigger=new Function('get','put','db','ledgerStart','invRound',bootstrap+';return provisionalStock');
  let seed,delta=[];

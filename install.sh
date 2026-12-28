@@ -454,7 +454,11 @@ async function readLedger(force){
   put('stock_problem',null);
  });
 }
-function calculateStock(stock,anchor,docs,sales,receipts,adjustments){
+function calculateStock(stock,anchor,docs,sales,receipts,adjustments,traceKey=null){
+ const trace=[];
+ const log=(row,source,qty,stamp,doc,reason='')=>{
+  if(traceKey&&row?.key===traceKey)trace.push({source,qty,stamp,doc,reason});
+ };
  const byKey=new Map(),byId=new Map(),matched=new Set(),issues=[];
  const rows=stock.map(x=>{
   const opening=anchor.qty[x.msId]??0;
@@ -476,7 +480,11 @@ function calculateStock(stock,anchor,docs,sales,receipts,adjustments){
    if(uids.has(d.uid))issues.push('Повторный документ МойСклада · '+d.id);
    uids.set(d.uid,d);
   }
-  for(const [id,qty] of JSON.parse(d.lines))apply(byId.get(id),qty,d.id);
+  for(const [id,qty] of JSON.parse(d.lines)){
+   const row=byId.get(id);
+   apply(row,qty,d.id);
+   log(row,d.kind,qty,d.stamp,d.id);
+  }
  }
  const movements=(lines,sign,kind)=>{
   for(const l of lines){
@@ -484,12 +492,22 @@ function calculateStock(stock,anchor,docs,sales,receipts,adjustments){
    const ref=kind+' №'+l.id;
    const row=byKey.get(l.k);
    if(doc){
+    log(row,ref,0,l.stamp,doc.id,'Уже учтено в документе МойСклада');
     const key=doc.id+'|'+l.k;
     const actual=JSON.parse(doc.lines).filter(([id])=>id===row?.msId).reduce((n,[,v])=>n+v,0);
     if(matched.has(key)||invRound(actual)!==invRound(sign*l.qty))issues.push('Сверьте с МойСкладом · '+ref);
     matched.add(key);
     continue;
    }
+   // A linked document before the cut-off is absent from stock_ops by design.
+   // Require the exact linked document and SKU. Never infer linkage by quantity.
+   if(row?.msId&&l.remote&&l.priorId===l.remote&&l.priorDate&&l.priorDate.slice(0,10)<anchor.day&&
+      l.priorApplied===1&&l.priorSku===row.msId&&Object.hasOwn(anchor.qty,row.msId)&&
+      invRound(l.priorQty)===invRound(l.qty)){
+    log(row,ref,0,l.stamp,l.remote,'Документ до начала расчёта · '+l.priorDate);
+    continue;
+   }
+   log(row,ref,sign*l.qty,l.stamp,l.remote);
    apply(row,sign*l.qty,ref);
   }
  };
@@ -502,21 +520,29 @@ function calculateStock(stock,anchor,docs,sales,receipts,adjustments){
   x.q=invRound(x.q+a.delta);
  }
  for(const x of rows){x.incoming=invRound(x.incoming);x.outgoing=invRound(x.outgoing)}
- return {rows,issues};
+ return {rows,issues,trace};
 }
-function stockCalculation(){
+function stockCalculation(traceKey=null){
  const stock=crmStock(),anchor=get('stock_anchor',null);
  if(anchor?.day!==ledgerStart)return provisionalStock(stock);
  const through=mskTime();
  const docs=db.prepare('SELECT * FROM stock_ops WHERE substr(stamp,1,19)<=?').all(through);
- const sales=db.prepare(`SELECT s.id,l.k,l.qty,s.export_uid uid,f.remote FROM sales s
+ const sales=db.prepare(`SELECT s.id,l.k,l.qty,s.export_uid uid,f.remote,s.date stamp FROM sales s
  JOIN inv_lines l ON l.sid=s.id LEFT JOIN sale_delivery f ON f.uid=s.export_uid AND f.dest='ms'
  WHERE s.date BETWEEN ? AND ?`).all(ledgerStart,today());
- const receipts=db.prepare(`SELECT g.id,l.sku k,sum(l.qty) qty,f.uid,f.remote FROM goods_receipts g
+ const receipts=db.prepare(`SELECT g.id,l.sku k,sum(l.qty) qty,f.uid,f.remote,datetime(g.at/1000,'unixepoch','+3 hours') stamp FROM goods_receipts g
  JOIN goods_lines l ON l.receipt=g.id LEFT JOIN supply_queue f ON f.receipt=g.id
  WHERE g.at>=? AND g.at<=? GROUP BY g.id,l.sku`).all(Date.parse(ledgerStart+'T00:00:00+03:00'),Date.now());
  const adjustments=db.prepare('SELECT k,sum(delta) delta FROM stock_adjustments WHERE anchor=? GROUP BY k').all(ledgerStart);
- const calc=calculateStock(stock,anchor,docs,sales,receipts,adjustments);
+ const prior=db.prepare(`SELECT s.id priorId,s.moment priorDate,s.applicable priorApplied,i.aid priorSku,sum(i.qty) priorQty
+ FROM ms_sup s JOIN ms_sup_items i ON i.doc=s.id WHERE s.id=? AND i.aid=? AND s.moment<? GROUP BY s.id,i.aid`);
+ const ids=new Map(stock.map(r=>[r.key,r.msId]));
+ for(const l of receipts)if(l.remote&&ids.get(l.k))Object.assign(l,prior.get(l.remote,ids.get(l.k),ledgerStart)||{});
+ const calc=calculateStock(stock,anchor,docs,sales,receipts,adjustments,traceKey);
+ if(traceKey){
+  const label=db.prepare('SELECT name FROM ms_sup WHERE id=? UNION ALL SELECT name FROM ms_docs WHERE id=? LIMIT 1');
+  for(const t of calc.trace)if(t.doc)t.number=label.get(t.doc,t.doc)?.name||t.doc;
+ }
  for(const r of db.prepare('SELECT s.id FROM sales s LEFT JOIN inv_missed m ON m.sid=s.id WHERE s.date BETWEEN ? AND ? AND (m.sid IS NOT NULL OR NOT EXISTS (SELECT 1 FROM inv_lines l WHERE l.sid=s.id))').all(ledgerStart,today()))calc.issues.push('Неполное списание CRM №'+r.id);
  return calc;
 }
@@ -2236,10 +2262,10 @@ function receiveGoods(u,b){
 
 function inventory(u,b){
   if(!isAdm(u))throw new Bad('Нет доступа',403);
-  const rows=reportStock().filter(x=>x.key===b.key);
+  const calculation=stockCalculation(b.key),rows=calculation.rows.filter(x=>x.key===b.key);
   if(rows.length!==1)throw new Bad('Товар не найден однозначно');
   const row=rows[0];
-  if(b.action==='history')return {row,events:db.prepare('SELECT e.*,u.name actorName FROM inv_events e LEFT JOIN users u ON u.id=e.actor WHERE k=? ORDER BY e.id DESC LIMIT 60').all(row.key)};
+  if(b.action==='history')return {row,day:ledgerStart,trace:calculation.trace||[],events:db.prepare('SELECT e.*,u.name actorName FROM inv_events e LEFT JOIN users u ON u.id=e.actor WHERE k=? ORDER BY e.id DESC LIMIT 60').all(row.key)};
   if(!['count','receive'].includes(b.action)||!/^\d{1,9}([.,]\d{1,6})?$/.test(String(b.qty)))throw new Bad('Проверьте количество');
   if(b.rev!==row.rev||b.before!==row.q)throw new Bad('Остаток изменился. Откройте карточку заново',409);
   const amount=Number(String(b.qty).replace(',','.')),note=str(b.note,250);
@@ -6145,15 +6171,18 @@ function stockReview(){
 }
 
 async function invDialog(key){
- const {row:r,events}=await api('/api/inventory',{action:'history',key});
+ const {row:r,events,day,trace=[]}=await api('/api/inventory',{action:'history',key});
+ const labels={demand:'Отгрузка',retaildemand:'Розница',salesreturn:'Возврат',retailsalesreturn:'Возврат розницы',supply:'Приёмка',purchasereturn:'Возврат поставщику',enter:'Оприходование',loss:'Списание'};
  const kinds={count:'Пересчёт',receive:'Приход',delivery:'Приёмка',new:'Продажа',edit:'Изменение',delete:'Отмена'};
  dlg('Остаток · '+r.n,`<p>Код ${esc(r.c)} · МойСклад <b>${r.msQty??"—"}</b> · расчёт <b>${r.q}</b></p>
  <p class="k">На начало ${r.opening??"—"} · приход ${r.incoming??"—"} · расход ${r.outgoing??"—"} · поправки ${r.adjusted??"—"}. Пересчёт меняет только остаток CRM. Дождитесь всех документов перед вводом факта.</p>
+ <details open><summary>Движения с ${esc(day)} · начальный остаток ${r.opening??'—'}</summary>
+ <div style="max-height:24vh;overflow:auto">${trace.map(t=>`<div class="r"><span>${esc(labels[t.source]?'МойСклад · '+labels[t.source]:'CRM · '+t.source)} ${t.number?'№'+esc(t.number):''}<br><small>${esc(t.stamp||'')} ${esc(t.reason||'')}</small></span><b>${t.qty>0?'+':''}${t.qty}</b></div>`).join('')||'Нет загруженных движений'}</div></details>
  <label>Операция<select id="invMode" name="action"><option value="count">Установить фактический остаток</option><option value="receive">Добавить поступление</option></select></label>
  <label><span id="invCaption">Сколько сейчас в наличии</span><input required name="qty" inputmode="decimal" autocomplete="off"></label>
  <label>Основание<input required name="note" maxlength="250" placeholder="Пересчёт или номер накладной"></label>
  <p id="invError" role="alert" class="w"></p>
- <details><summary>История · последние 60 операций</summary>${events.map(x=>`<p>${esc(kinds[x.kind])} ${x.sid?'№'+x.sid:''} · <b>${x.before} → ${x.after}</b><br><small>${new Date(x.at).toLocaleString('ru-RU')} · ${esc(x.actorName)} · ${esc(x.note)}</small></p>`).join('')||'Пока нет движений'}</details>`,
+ <details><summary>Старый журнал CRM · остатки отдельно от расчёта</summary>${events.map(x=>`<p>${esc(kinds[x.kind])} ${x.sid?'№'+x.sid:''} · <b>${x.before} → ${x.after}</b><br><small>${new Date(x.at).toLocaleString('ru-RU')} · ${esc(x.actorName)} · ${esc(x.note)}</small></p>`).join('')||'Пока нет движений'}</details>`,
  async f=>{try{await api('/api/inventory',{...f,key,rev:r.rev,before:r.q});await load();toast('Пересчёт сохранён в CRM')}catch(e){$('#invError').textContent=e.message;throw e}});
  $('#invMode').onchange=e=>$('#invCaption').textContent=e.target.value==='receive'?'Сколько поступило':'Сколько сейчас в наличии';
 }
