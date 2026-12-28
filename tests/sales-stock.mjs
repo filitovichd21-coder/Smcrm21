@@ -46,18 +46,54 @@ const outbound=async source=>{
 const inbound=async source=>{
  const code=source.slice(source.indexOf('let docsTask='),source.indexOf('async function importDocs'));
  return new Function('return (async()=>{'+code+`
- const TOKEN=true,Bad=Error,KINDS=[['demand','demand'],['retaildemand','retail']],mskTime=()=>123;
+ const reconcileStock=async()=>events.push('ledger');const TOKEN=true,Bad=Error,KINDS=[['demand','demand'],['retaildemand','retail']],mskTime=()=>123;
  let cursor=1,fail=false,reportRunning=null,events=[];
  const get=()=>cursor,put=(k,v)=>cursor=v;
  const pages=async(path,n,cb)=>{if(fail&&path.includes('retail'))throw Error('offline');await cb([{id:1}])};
  const completePositions=async()=>{},storeDocs=k=>events.push(k),refreshReport=async()=>events.push('stock');
  await Promise.all([refreshSalesAndStock(),refreshSalesAndStock()]);
- if(events.join()!=='demand,retail,stock'||cursor!==123)throw Error('unexpected refresh sequence');
+ if(events.join()!=='demand,retail,stock,ledger'||cursor!==123)throw Error('unexpected refresh sequence');
  lastQuick=0;fail=true;cursor=2;events=[];
  try{await refreshSalesAndStock();throw Error('missed error')}catch(e){if(!e.message.includes('retaildemand'))throw e}
- if(cursor!==2||events.join()!=='demand,stock')throw Error('lost documents');
+ if(cursor!==2||events.join()!=='demand,stock,ledger')throw Error('lost documents');
  return 'ok';
  })()`)()
 };
 console.log('outbound',await outbound(source));
 console.log('inbound',await inbound(source));
+
+const stockCases=async source=>{
+ const get=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
+ const calc=new Function('invRound',get('function calculateStock(','function stockCalculation(')+';return calculateStock')(x=>Math.round(x*1e6)/1e6);
+ const row={msId:'phone',key:'ms:phone',msQty:50,q:50};
+ const doc=(id,v,uid='')=>({id,uid,lines:JSON.stringify([['phone',v]])});
+ const local={k:row.key,id:1,qty:1,uid:'sync1'};
+ const check=(n,docs=[],sales=[],receipts=[],adj=[],opening=0)=>{
+  const result=calc([row],{qty:{phone:opening}},docs,sales,receipts,adj);
+  if(result.rows[0].q!==n||result.issues.length)throw Error(JSON.stringify(result))
+ };
+ const supply=doc('in',50),out=doc('out',-1,'sync1');
+ check(50,[supply]);
+ check(49,[supply],[local]);
+ check(49,[supply,out],[local]);
+ row.msQty=49;
+ check(49,[supply,out],[{...local,remote:'out'}]);
+ check(48,[supply,out,doc('other',-1)],[local]);
+ check(50,[supply,out,doc('refund',1)],[local]);
+ check(49,[out],[],[{...local,qty:50,uid:'receipt'}]);
+ check(49,[supply,out],[],[{...local,qty:50,remote:'in'}]);
+ check(49,[out],[],[],[],50);
+ check(48,[out],[],[],[{k:row.key,delta:-1}],50);
+ check(47,[],[{...local,qty:3}],[],[],50);
+ check(0,[],[],[],[],0);
+ if(!calc([row],{qty:{}},[out],[{...local,qty:2}],[],[]).issues.length)throw Error('missed mismatch');
+ const bootstrap=get('function provisionalStock(','function calculationVersion(');
+ const trigger=new Function('get','put','db','ledgerStart','invRound',bootstrap+';return provisionalStock');
+ let seed,delta=[];
+ const fn=trigger(()=>seed,(_,v)=>seed=v,{prepare:()=>({get:()=>({id:1}),all:()=>delta})},'2026-12-28',x=>x);
+ if(fn([row]).rows[0].q!==49)throw Error('seed');
+ delta=[{k:row.key,n:-1}];
+ if(fn([{...row,msQty:48}]).rows[0].q!==48)throw Error('offline replay');
+ return 'ok';
+};
+console.log('stock',await stockCases(source));
