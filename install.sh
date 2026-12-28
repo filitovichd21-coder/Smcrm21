@@ -164,7 +164,54 @@ function storeDocs(kind,rows,run){
       db.prepare('INSERT INTO ms_items(doc,name,code,qty,price,sum,usd) VALUES(?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,r2(line),f==null?null:r2(line*f))}
   }});
 }
+// Serialize the short incremental pull with the full import. Keep separate
+// cursors so a failed page cannot advance the scheduled reconciliation.
+let docsTask=null,quickTask=null,lastQuick=0;
 async function syncDocs(st){
+ if(quickTask)await quickTask.catch(()=>{});
+ if(docsTask)return docsTask;
+ docsTask=importDocs(st).finally(()=>{docsTask=null});
+ return docsTask;
+}
+async function pullSalesNow(){
+ if(!TOKEN)throw new Bad('МойСклад не подключён');
+ if(quickTask)return quickTask;
+ if(docsTask)await docsTask;
+ if(quickTask)return quickTask;
+ if(Date.now()-lastQuick<2000)return;
+ quickTask=(async()=>{
+  const start=mskTime(120000);
+  const since=get('sales_quick_since',null)||get('ms_since',null)||mskTime(86400000);
+  const run=Date.now(),errors=[];
+  for(const [ent,kind] of KINDS){
+   try{
+    const path='/entity/'+ent+'?order=updated,asc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+'&filter='+encodeURIComponent('updated>='+since);
+    await pages(path,50,async rows=>{
+     await completePositions(ent,rows);
+     storeDocs(kind,rows,run);
+    });
+   }catch{errors.push(ent)}
+  }
+  if(errors.length)throw new Bad('Не обновлены документы МойСклада · '+errors.join(', '));
+  put('sales_quick_since',start);
+  lastQuick=Date.now();
+ })().finally(()=>{quickTask=null});
+ return quickTask;
+}
+let refreshPair=null;
+function refreshSalesAndStock(){
+ if(!refreshPair)refreshPair=refreshSalesPair().finally(()=>{refreshPair=null});
+ return refreshPair;
+}
+async function refreshSalesPair(){
+ if(!TOKEN)throw new Bad('МойСклад не подключён');
+ try{await pullSalesNow()}
+ finally{
+  if(reportRunning)await reportRunning.catch(()=>{});
+  try{await refreshReport()}catch{throw new Bad('Остатки не обновлены. Сохранён предыдущий отчёт')}
+ }
+}
+async function importDocs(st){
   const full=!get('ms_full',0)||Date.now()-get('ms_full',0)>864e5,since=get('ms_since',null),started=mskTime(2*36e5),run=Date.now();
   let n=0;const warn=[],failed=new Set();
   for(const [ent,kind] of KINDS){
@@ -2049,7 +2096,47 @@ function saleNames(lines){
   return lines;
 }
 
-function enqueueSale(id,event,fromCRM=false){
+// Validate before committing a new auto-posted receipt. Pin SKU identities
+// in the immutable delivery snapshot, including for retries after a rename.
+function shipmentSKUs(lines,city,cp,cur,total){
+ const c=saleConfig();
+ if(!c.ms||!c.post)return null;
+ if(!TOKEN||!uuidOK(c.org)||!uuidOK(c.stores?.[city]))throw new Bad('Проверьте подключение, организацию и склад для города '+city);
+ if(!uuidOK(cp?agentFor(cp):c.walkIn))throw new Bad(cp?'Сначала свяжите клиента с МойСкладом':'Выберите розничного покупателя в обмене продажами');
+ if(Object.keys(FX.ids).filter(id=>FX.ids[id]===cur&&uuidOK(id)).length!==1)throw new Bad('Обновите справочник валют МойСклада');
+ if(Math.round(lines.reduce((a,i)=>a+Math.round(i.price*100)*i.qty,0))!==Math.round(total*100))throw new Bad('Проверьте округление суммы отгрузки');
+ const stock=crmStock();
+ return lines.map(i=>{
+  const found=stock.filter(x=>ledgerNorm(x.n)===ledgerNorm(i.name));
+  const p=found[0];
+  if(found.length!==1||p.msQty==null||!uuidOK(p.msId)||!['product','variant'].includes(p.msType)||stock.filter(x=>x.key===p.key).length!==1)
+   throw new Bad('Не удалось однозначно определить товар в МойСкладе · '+i.name);
+  if(r2(i.price)!==i.price||invRound(i.qty)!==i.qty)throw new Bad('Проверьте цену и количество · '+i.name);
+  return p.msId;
+ });
+}
+
+// Compare inbound documents before the first outbound write. Never adopt
+// an independent receipt based on amount alone or post through a collision.
+async function checkOtherSales(target,total,uid){
+ const day=target.moment.slice(0,10);
+ const filter=encodeURIComponent('moment>='+day+' 00:00:00;moment<'+addDays(day,1)+' 00:00:00');
+ const linked=db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND remote=? AND state='sent'");
+ for(const kind of ['demand','retaildemand']){
+  const path='/entity/'+kind;
+  for(const d of await completeList(path+'?filter='+filter)){
+   if(d.syncId===uid||d.externalCode===target.externalCode)deliveryIssue('Найден документ CRM. Обновите сверку перед повтором');
+   if(d.sum!==total||linked.get(d.id))continue;
+   if(idOf(d.store)&&idOf(d.store)!==idOf(target.store))continue;
+   if(idOf(d.rate?.currency)&&idOf(d.rate.currency)!==idOf(target.rate.currency))continue;
+   const rows=await remoteLines(path+'/'+d.id);
+   if(shipmentLines(rows)===shipmentLines(target.positions)){
+    deliveryIssue('Возможный дубль · '+(kind==='demand'?'отгрузка':'розничный чек')+' №'+str(d.name||d.id,80)+'. Проверьте документ в МойСкладе. Повторного списания нет');
+   }
+  }
+ }
+}
+function enqueueSale(id,event,fromCRM=false,skus=null){
   const c=saleConfig();
   const s=db.prepare(`SELECT s.*,c.name customer,u.name seller FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?`).get(id);
   if(!s)return;
@@ -2063,7 +2150,7 @@ function enqueueSale(id,event,fromCRM=false){
   if(!s.export_uid)return;
   const items=db.prepare('SELECT name,price,qty FROM sale_items WHERE sale_id=? ORDER BY id').all(id);
   const payments=db.prepare("SELECT amount,date,method FROM payments WHERE kind='sale' AND ref=? ORDER BY id").all(id);
-  const snapshot=JSON.stringify({id,date:s.date,time:new Date(s.created+10800000).toISOString().slice(11,19),city:s.city,customer:s.customer||'',cp:s.cp_id,seller:s.seller||'',cur:s.cur,total:s.total,channel:s.contact_channel||'',items,payments,paid:r2(payments.reduce((n,x)=>n+x.amount,0)),removed:event==='delete'});
+  const snapshot=JSON.stringify({id,date:s.date,time:new Date(s.created+10800000).toISOString().slice(11,19),city:s.city,customer:s.customer||'',cp:s.cp_id,seller:s.seller||'',cur:s.cur,total:s.total,channel:s.contact_channel||'',items,...(skus?{skus}:{}),payments,paid:r2(payments.reduce((n,x)=>n+x.amount,0)),removed:event==='delete'});
   for(const dest of ['gs','ms']){
     if(event==='new'&&c[dest])db.prepare("INSERT INTO sale_delivery(uid,dest,sid,created,revision,payload,state,touched) VALUES(?,?,?,?,1,?,'waiting',?)").run(s.export_uid,dest,id,s.created,snapshot,Date.now());
     else if(event!=='new'&&!(event==='pay'&&dest==='ms'))
@@ -2239,8 +2326,8 @@ async function sendDemand(job,s,c,preview=false){
   const currencies=Object.keys(FX.ids).filter(id=>FX.ids[id]===s.cur);
   if(currencies.length!==1)deliveryIssue('Не определена валюта документа. Обновите справочники');
   const stock=get('stock',[]);
-  const positions=s.items.map(i=>{
-    const found=stock.filter(p=>ledgerNorm(p.n)===ledgerNorm(i.name));
+  const positions=s.items.map((i,index)=>{
+    const found=stock.filter(p=>s.skus?p.msId===s.skus[index]:ledgerNorm(p.n)===ledgerNorm(i.name));
     if(found.length!==1||!['product','variant'].includes(found[0].msType)||!uuidOK(found[0].msId))deliveryIssue('Не найден однозначный товар · '+i.name);
     if(r2(i.price)!==i.price)deliveryIssue('Проверьте точность цены');
     const p=found[0];return {quantity:i.qty,price:Math.round(i.price*100),assortment:msRef(p.msType,p.msId)};
@@ -2293,6 +2380,7 @@ async function postShipment(job,c,path,doc,target,link,total){
    const live=await saleMS(path+'/'+doc.id);
    if(live.id!==doc.id||live.updated!==job.stamp||live.applicable!==true||live.syncId!==job.uid)deliveryIssue('Изменения в МойСкладе. Нужна сверка');
  }
+ if(!doc)await checkOtherSales(target,total,job.uid);
  if(!current())return {skip:true};
  tx(()=>{
    db.prepare('UPDATE posted_sales SET attempted=?,store=?,walkIn=? WHERE uid=?').run(encoded(target),idOf(target.store),c.walkIn||'',job.uid);
@@ -3760,13 +3848,21 @@ function closePreview(u,day){
  if(trade.total>rows.length)flags.push('Ещё документов на проверку · '+(trade.total-rows.length));
  if(trade.qtyMissing)flags.push('Нет количества по документам · '+trade.qtyMissing);
  const docs=db.prepare(`SELECT X.id,X.total,X.cur,c.name client,${PAID('sale')} paid,
-  i.sid missed,m.remote,m.state,g.state gs FROM sales X LEFT JOIN cps c ON c.id=X.cp_id
+  i.sid missed,m.remote,m.state,m.uid,g.state gs FROM sales X LEFT JOIN cps c ON c.id=X.cp_id
   LEFT JOIN inv_missed i ON i.sid=X.id LEFT JOIN sale_delivery m ON m.uid=X.export_uid AND m.dest='ms'
   LEFT JOIN sale_delivery g ON g.uid=X.export_uid AND g.dest='gs' WHERE X.date=? ORDER BY X.id`).all(day);
  for(const x of docs){
   const label='Чек №'+x.id+' · '+(x.client||'без клиента')+' · '+x.total+' '+x.cur;
-  if(x.missed||!x.remote)flags.push(label+(x.missed?' · неполное списание':' · нет связи с отгрузкой'));
+  if(x.missed)flags.push(label+' · неполное списание');
+  const status=shipmentStatus(x.uid);
+  if(!status)flags.push(label+' · нет связи с отгрузкой');
+  else if(status.state!=='sent'||!status.posted||!x.remote)flags.push(label+' · '+(status.state==='review'?status.error||'требует сверки':status.state==='waiting'?'ожидает подтверждения МойСклада':!status.posted?'черновик без списания':'нет связи с отгрузкой'));
   if(x.gs&&x.gs!=='sent')flags.push(label+' · Google '+x.gs);
+ }
+ if(isAdm(u)){
+  const drafts=db.prepare("SELECT id,name,store FROM ms_docs WHERE applicable=0 AND kind='demand' AND moment>=? AND moment<? ORDER BY moment DESC").all(day,addDays(day,1));
+  for(const d of drafts.slice(0,20))flags.push('МойСклад · отгрузка №'+(d.name||d.id)+' · '+(d.store||'склад не указан')+' · не проведена, проверьте перед закрытием');
+  if(drafts.length>20)flags.push('Ещё непроведённых отгрузок · '+(drafts.length-20));
  }
  const debts=docs.filter(x=>r2(x.total-x.paid)>0).map(x=>({id:x.id,client:x.client,cur:x.cur,due:r2(x.total-x.paid)}));
  const stock=get('ms_stock_info',null)?.at||0;
@@ -3973,6 +4069,8 @@ function dataFor(u){
   const duties=id=>db.prepare('SELECT duties FROM users WHERE id=?').get(id)?.duties||'';
   const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 ORDER BY id').all().map(x=>adm||x.id==u.id?{...x}:{id:x.id,name:x.name,role:x.role}),tasks:db.prepare('SELECT t.*,cu.name creator_name,au.name assignee_name FROM tasks t LEFT JOIN users cu ON cu.id=t.creator LEFT JOIN users au ON au.id=t.assignee WHERE (?=1 OR t.creator=? OR t.assignee=?) ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(u.role=='owner'?1:0,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},stockStamp:get('ms_stock_info',null)?.at||0,stockFailed:!!get('ms_stock_error',null),every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
   d.me.canClose=canClose(u);
+  const sc=saleConfig();
+  d.saleMode=!TOKEN||!sc.ms?'off':sc.post?'post':'draft';
   if(u.role==='owner')d.closeDelegate=get('closing_delegate',null);
   if(adm){d.trade=tradeBook(today(),today(),u);d.stockReport=reportSummary(stock);d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
   try{d.rec=recommend()}catch{d.rec=[]}
@@ -4048,6 +4146,7 @@ function saveSale(u,b,wrap=tx,requireBuyer=false){
   }
   if(id)checkSettledEdit('sale',id,total,cur,cp);
   const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
+  const skus=wrap===tx&&!id?shipmentSKUs(it,city,cp,cur,total):null;
   return wrap(()=>{
     let sid=id;
     if(id){
@@ -4073,7 +4172,8 @@ function saveSale(u,b,wrap=tx,requireBuyer=false){
     if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
     saveSaleBasis(sid,it,cur,rate,!!id);
     const stockWarnings=invSale(sid,id?'edit':'new',u.id);
-    enqueueSale(sid,id?'edit':'new',wrap===tx);
+    if(skus&&db.prepare('SELECT 1 FROM inv_missed WHERE sid=?').get(sid))throw new Bad('Проверьте привязку товаров к складу');
+    enqueueSale(sid,id?'edit':'new',wrap===tx,skus);
     return {id:sid,stockWarnings};
   });
 }
@@ -4569,6 +4669,7 @@ http.createServer(async(q,s)=>{
       if(b.status==='Получен')throw new Bad('Проведите приёмку на складе');
       db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b.status,+b.id);return j(200,{ok:1});
     }
+    if(p=='/api/sales-refresh'&&POST){if(!isAdm(me)&&!canClose(me))throw new Bad('Нет доступа',403);await refreshSalesAndStock();return j(200,{ok:true})}
     if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
     if(p=='/api/sale-review'&&POST)return j(200,await fixSale(me,await json(q)));
     if(p=='/api/shipment-report')return j(200,shipmentReport(me,url.searchParams));
@@ -4674,7 +4775,7 @@ setInterval(()=>flushSupplies().catch(()=>console.error('Ошибка очере
 const runShipmentAudit=()=>auditShipments().catch(()=>console.error('Ошибка сверки отгрузки'));
 setTimeout(runShipmentAudit,2000);setInterval(runShipmentAudit,5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
-setInterval(()=>{if(TOKEN&&!busy&&!reportRunning&&get('ms_stock_info',null))requestReport()},60000);
+setInterval(()=>{if(TOKEN&&!busy&&!quickTask&&!reportRunning)refreshSalesAndStock().catch(e=>console.error('Сверка продаж и склада',e instanceof Bad?e.message:'нет ответа'))},45000);
 syncSheets().catch(()=>console.error("Ошибка чтения баланса"));sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(()=>gpRetry().catch(()=>{}),15000);
 SM_EOF
 cat > package.json <<'SM_EOF'
@@ -5920,13 +6021,13 @@ function deliveryDialog(data,offset=0){
  ${sel('Организация','org',cat.organization,c.org)}
  <div class="fg">${data.cities.map((k,i)=>sel(k,'city'+i,cat.store,c.stores[k])).join('')}</div>
  ${sel('Покупатель для продаж без клиента','walkIn',D.cps.filter(x=>x.ms_id&&x.type!=='supplier').map(x=>({id:x.ms_id,name:x.name})),c.walkIn)}
- <small>Если город или товар не сопоставлен, продажа останется на сверке.</small></div>
+ <small>При автопроведении проверьте склад, покупателя и товары до сохранения продажи.</small></div>
  <h4>Очередь отправки</h4><button type="button" class="btn o sm" id="drefresh">Обновить</button>
  <p>${data.counts.map(j=>dest[j.dest]+' · '+status[j.state]+' '+j.n).join('<br>')||'Отправок ещё нет'}</p>
  <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${j.posted&&j.state==='sent'?'Проведено':status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{
  const v=fields();
  if(v.post&&!confirm('Проводить новые продажи CRM в МойСкладе со списанием товара?\n'+data.cities.filter(k=>v.stores[k]).map(k=>k+' → '+cat.store.find(x=>x.id===v.stores[k])?.name).join('\n')))throw Error();
- await api(path,v);toast('Настройки сохранены')});
+ await api(path,v);D.saleMode=v.ms?(v.post?'post':'draft'):'off';if(tab==='sale')draw();toast('Настройки сохранены')});
  const form=$('#dform');
  async function refresh(body,page=offset){
    try{const r=await api(path,{...body,offset:page});if(form.isConnected&&$('#dlg').open){Object.assign(r.config,fields());$('#dlg').close();deliveryDialog(r,page)}}catch{}
@@ -6449,7 +6550,8 @@ ${[...trP.map(p=>[p.date,p,buy1]),...po.map(p=>[(p.moment||'').slice(0,10),p,poC
 `}`},
 
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">${adm()||D.me.canClose?"Обновить продажи и остатки":"Обновить список"}</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+${D.saleMode==="post"?'<div class="k">Новые продажи · автопроведение. Списание подтверждено только при статусе «Проведено».</div>':'<div class="card w">Автосписание выключено. '+(D.saleMode==="draft"?"Создаются черновики.":"Нет отправки в МойСклад.")+' Владелец может настроить его в разделе «Обмен продажами».</div>'}
 ${tradePanel(tdy||D.trade)}<div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div>
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -6524,7 +6626,11 @@ const fmc=(v,c)=>{const n=Math.round((+v||0)*100)/100;return n.toLocaleString('r
 const sgn=(v,c)=>(v>0?'+':v<0?'−':'')+fmc(Math.abs(v),c);
 const closeButton=day=>D.me.canClose?`<button type="button" class="btn sm" data-act="close-day" data-d="${day}">Закрытие дня</button>`:'';
 async function showClosing(day){
- const me=D.me.id,x=await api('/api/day-close?day='+encodeURIComponent(day));
+ const me=D.me.id;
+ let refreshError='';
+ try{await api('/api/sales-refresh',{})}catch(e){refreshError=e.message}
+ if(D?.me.id!==me)return;
+ const x=await api('/api/day-close?day='+encodeURIComponent(day));
  if(D?.me.id!==me||$('#dlg').open)return;
  const t=x.trade,m=v=>v==null?'—':fmc(v,'USD'),cap=x.capital;
  const facts=p=>Object.keys(p.exp).map(k=>fmc(p.cl[k],k)).join(' · ');
@@ -6539,7 +6645,7 @@ async function showClosing(day){
  <div class="k">${fmc(p.o[k],k)} на начало + ${fmc(p.auto[k],k)} по продажам + ${fmc(p.mi[k],k)} внесено − ${fmc(p.mo[k],k)} выдано</div>
  ${p.cl?`<p>Факт · ${fmc(p.cl[k],k)} · Разница ${sgn(p.cl[k]-p.exp[k],k)}</p>`:x.available?`<label>Факт · ${k}<input required inputmode="decimal" autocomplete="off" name="fact_${p.id}_${k}" placeholder="Введите сумму, включая 0" data-exp="${p.exp[k]}" data-cur="${k}"></label><div aria-live="polite" class="k"></div>`:''}`).join('')}</section>`).join('');
  const title=x.changed?'Данные изменились после закрытия':x.history.length?'День закрыт':x.available?'Пересчитайте деньги':'Нет смен для закрытия';
- dlg('Закрытие дня · '+dmy(day),`<div id="day-review"><b class="${x.changed?'w':''}">${title}</b>
+ dlg('Закрытие дня · '+dmy(day),`<div id="day-review">${refreshError?`<p class="w">Не удалось обновить продажи и остатки. Показаны сохранённые данные · ${esc(refreshError)}</p>`:""}<b class="${x.changed?'w':''}">${title}</b>
  <div class="card"><div class="r"><span>Выручка · ${t.n} продаж</span><b>${m(t.usd)}</b></div>
  <div class="r"><span>Валовая прибыль${t.complete?'':' · '+t.covered+' из '+t.n}</span><b>${t.covered?m(t.profit):'—'}</b></div>
  <div class="k">По чекам CRM на момент проверки · оплачено ${m(t.paid)} · долг ${m(t.due)}</div>
@@ -6553,7 +6659,7 @@ async function showClosing(day){
  ${fields||'<p>Откройте смену в разделе «Финансы».</p>'}
  ${history?'<h3>История закрытий</h3>'+history:''}
  ${cap&&x.available?`<details class="card"><summary>Банк и USDT · контрольные остатки</summary><p class="k">Для истории владельца. Пустое поле означает, что счёт не сверяли. Суммы не прибавляются к балансу повторно.</p>${['RUB','USD','USDT'].map(k=>`<label>${k==='USDT'?'Кошелёк вне смен':'Банк'} · ${k}<input inputmode="decimal" name="bank_${k}" placeholder="Не сверено"></label>`).join('')}</details>`:''}
- ${x.available?`<label>Комментарий к расхождениям<input name="note" maxlength="500" placeholder="Что нужно проверить"></label>
+ ${x.available?`<label>Комментарий обязателен при расхождениях<input name="note" maxlength="500" placeholder="Что нужно проверить"></label>
  <p class="k">Закроются все открытые смены за эту дату. Остатки без смены не подтверждаются. Проверьте банк и прочие счета отдельно. Платежи и списания не создаются.</p>`:''}
  <div role="alert" class="w" id="close-error"></div></div>`,async f=>{
   if(!x.available)return;
@@ -6823,7 +6929,7 @@ document.addEventListener('click',async e=>{
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
   else if(a==='ship-report')run(()=>showShipmentReport())
-  else if(a==='ship-refresh'){loadFeed(true);loadToday()}
+  else if(a==='ship-refresh')run(async()=>{b.disabled=true;try{const remote=adm()||D.me.canClose;if(remote)await api('/api/sales-refresh',{});await load();await loadFeed(true);await loadToday();toast(remote?'Продажи и остатки обновлены':'Список обновлён')}finally{b.disabled=false}})
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
