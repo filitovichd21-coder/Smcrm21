@@ -164,7 +164,55 @@ function storeDocs(kind,rows,run){
       db.prepare('INSERT INTO ms_items(doc,name,code,qty,price,sum,usd) VALUES(?,?,?,?,?,?,?)').run(r.id,a.name||'(без названия)',a.code||a.article||'',q,pr,r2(line),f==null?null:r2(line*f))}
   }});
 }
+// Serialize the short incremental pull with the full import. Keep separate
+// cursors so a failed page cannot advance the scheduled reconciliation.
+let docsTask=null,quickTask=null,lastQuick=0;
 async function syncDocs(st){
+ if(quickTask)await quickTask.catch(()=>{});
+ if(docsTask)return docsTask;
+ docsTask=importDocs(st).finally(()=>{docsTask=null});
+ return docsTask;
+}
+async function pullSalesNow(){
+ if(!TOKEN)throw new Bad('МойСклад не подключён');
+ if(quickTask)return quickTask;
+ if(docsTask)await docsTask;
+ if(quickTask)return quickTask;
+ if(Date.now()-lastQuick<2000)return;
+ quickTask=(async()=>{
+  const start=mskTime(120000);
+  const since=get('sales_quick_since',null)||get('ms_since',null)||mskTime(86400000);
+  const run=Date.now(),errors=[];
+  for(const [ent,kind] of KINDS){
+   try{
+    const path='/entity/'+ent+'?order=updated,asc&expand='+encodeURIComponent('agent,owner,store,positions.assortment')+'&filter='+encodeURIComponent('updated>='+since);
+    await pages(path,50,async rows=>{
+     await completePositions(ent,rows);
+     storeDocs(kind,rows,run);
+    });
+   }catch{errors.push(ent)}
+  }
+  if(errors.length)throw new Bad('Не обновлены документы МойСклада · '+errors.join(', '));
+  put('sales_quick_since',start);
+  lastQuick=Date.now();
+ })().finally(()=>{quickTask=null});
+ return quickTask;
+}
+let refreshPair=null;
+function refreshSalesAndStock(){
+ if(!refreshPair)refreshPair=refreshSalesPair().finally(()=>{refreshPair=null});
+ return refreshPair;
+}
+async function refreshSalesPair(){
+ if(!TOKEN)throw new Bad('МойСклад не подключён');
+ try{await pullSalesNow()}
+ finally{
+  if(reportRunning)await reportRunning.catch(()=>{});
+  try{await refreshReport()}catch{throw new Bad('Остатки не обновлены. Сохранён предыдущий отчёт')}
+  try{await reconcileStock()}catch{throw new Bad('Не все движения загружены. Откройте сверку склада')}
+ }
+}
+async function importDocs(st){
   const full=!get('ms_full',0)||Date.now()-get('ms_full',0)>864e5,since=get('ms_since',null),started=mskTime(2*36e5),run=Date.now();
   let n=0;const warn=[],failed=new Set();
   for(const [ent,kind] of KINDS){
@@ -311,10 +359,171 @@ async function readStockReport(){
    put('ms_stock_error',null);
  });
 }
-// inv_qty remains a separate journal for historical comparisons and reversing
-// CRM movements. Never add it to the remote snapshot, even while a job waits.
+// Fixed opening, never the latest live total: a later MS catch-up must
+// not subtract an already recorded CRM sale a second time.
+const ledgerStart=E.STOCK_FROM||'2026-12-28';
+const ledgerKinds={demand:-1,retaildemand:-1,salesreturn:1,retailsalesreturn:1,supply:1,purchasereturn:-1,enter:1,loss:-1};
+db.exec(`CREATE TABLE IF NOT EXISTS stock_ops(id TEXT PRIMARY KEY,kind TEXT,uid TEXT,stamp TEXT,lines TEXT);
+CREATE TABLE IF NOT EXISTS stock_adjustments(id INTEGER PRIMARY KEY,k TEXT,at INTEGER,actor INTEGER,delta REAL,reason TEXT,anchor TEXT);`);
+// Bootstrap only until the first complete historical import. Never mix
+// a later remote snapshot with these local movements.
+function provisionalStock(stock){
+ let seed=get('stock_seed',null);
+ if(!seed||seed.day!==ledgerStart){
+  seed={day:ledgerStart,last:db.prepare('SELECT coalesce(max(id),0) id FROM inv_events').get().id,qty:Object.fromEntries(stock.map(x=>[x.key,x.msQty??0]))};
+  put('stock_seed',seed);
+ }
+ const delta=new Map(db.prepare('SELECT k,sum("after"-"before") n FROM inv_events WHERE id>? GROUP BY k').all(seed.last).map(x=>[x.k,x.n]));
+ return {rows:stock.map(x=>({...x,journalQty:x.q,q:invRound((seed.qty[x.key]??0)+(delta.get(x.key)||0))})),issues:['Предварительно · последний снимок при запуске и новые операции CRM. Движения до запуска ещё не сверены.']};
+}
+function calculationVersion(){
+ return [get('stock_cursor',null)?.at,get('stock_problem',null)?.at,db.prepare('SELECT max(id) n FROM inv_events').get().n].join('/');
+}
+async function ledgerPages(path,limit,consume){
+ let size,offset=0;
+ const seen=new Set();
+ do{
+  const page=await saleMS(path+'&limit='+limit+'&offset='+offset);
+  size??=page.meta?.size;
+  if(!Number.isSafeInteger(size)||size<0||page.meta?.size!==size||!Array.isArray(page.rows)||offset+page.rows.length>size||(!page.rows.length&&offset<size))throw Error('partial stock page');
+  for(const r of page.rows){
+   const id=r.id||idOf(r);
+   if(!uuidOK(id)||seen.has(id))throw Error('duplicate stock row');
+   seen.add(id);
+  }
+  await consume(page.rows);
+  offset+=page.rows.length;
+  if(offset<size)await sleep(200);
+ }while(offset<size);
+}
+let reconciling=null;
+function reconcileStock(force=false){
+ if(reconciling)return reconciling;
+ reconciling=readLedger(force).catch(e=>{
+  put('stock_problem',{at:Date.now(),message:e instanceof Bad?e.message:'Неполная загрузка движений. Сохранён предыдущий расчёт.'});
+  throw e;
+ }).finally(()=>{reconciling=null});
+ return reconciling;
+}
+async function readLedger(force){
+ if(!TOKEN||!DATE.test(ledgerStart)||ledgerStart>today())throw new Bad('Проверьте подключение и дату начала складского учёта');
+ const old=get('stock_anchor',null),reset=old?.day!==ledgerStart;
+ const cursor=reset?null:get('stock_cursor',null);
+ const full=reset||force||!cursor||Date.now()-cursor.full>6*3600000;
+ const started=Date.now(),since=mskTime(120000),from=ledgerStart+' 00:00:00';
+ let anchor=old;
+ if(reset){
+  const qty={};
+  await ledgerPages('/report/stock/all?filter=stockMode%3Dall&moment='+encodeURIComponent(addDays(ledgerStart,-1)+' 23:59:59.999'),1000,rows=>{
+   for(const x of rows){
+    const key=idOf(x);
+    if(!uuidOK(key)||!Number.isFinite(x.stock)||Object.hasOwn(qty,key))throw Error('invalid opening');
+    qty[key]=x.stock;
+   }
+  });
+  if(!Object.keys(qty).length&&get('stock',[]).length)throw new Bad('Нет начальных остатков МойСклада');
+  anchor={day:ledgerStart,qty};
+ }
+ const changes=[];
+ for(const [kind,sign] of Object.entries(ledgerKinds)){
+  const filter=full?'moment>='+from:'updated>='+cursor.since;
+  await ledgerPages('/entity/'+kind+'?order=moment,asc&filter='+encodeURIComponent(filter)+'&expand=positions.assortment',50,async rows=>{
+   const valid=rows.filter(x=>x.applicable===true&&x.moment>=from);
+   await completePositions(kind,valid);
+   for(const d of rows){
+    if(!uuidOK(d.id)||!msMinute(d.moment)||typeof d.applicable!=='boolean')throw Error('invalid stock document');
+    if(!d.applicable||d.moment<from){changes.push([d.id]);continue}
+    const lines=[];
+    for(const p of d.positions.rows){
+     const id=idOf(p.assortment),type=p.assortment?.meta?.type;
+     if(type==='service')continue;
+     if(!uuidOK(id)||!Number.isFinite(p.quantity)||!['product','variant'].includes(type))throw new Bad('Проверьте состав документа №'+str(d.name,70)+' · '+kind);
+     lines.push([id,sign*p.quantity]);
+    }
+    const uid=d.externalCode==='smcrm-'+d.syncId&&uuidOK(d.syncId)?d.syncId:'';
+    changes.push([d.id,kind,uid,d.moment,JSON.stringify(lines)]);
+   }
+  });
+ }
+ tx(()=>{
+  if(full)db.exec('DELETE FROM stock_ops');
+  if(reset)put('stock_anchor',anchor);
+  const drop=db.prepare('DELETE FROM stock_ops WHERE id=?'),save=db.prepare('INSERT OR REPLACE INTO stock_ops VALUES(?,?,?,?,?)');
+  for(const row of changes)if(row.length===1)drop.run(row[0]);else save.run(...row);
+  put('stock_cursor',{since,full:full?started:cursor.full,at:Date.now()});
+  put('stock_problem',null);
+ });
+}
+function calculateStock(stock,anchor,docs,sales,receipts,adjustments){
+ const byKey=new Map(),byId=new Map(),matched=new Set(),issues=[];
+ const rows=stock.map(x=>{
+  const opening=anchor.qty[x.msId]??0;
+  const row={...x,journalQty:x.q,opening,incoming:0,outgoing:0,adjusted:0,q:opening};
+  byKey.set(x.key,row);
+  if(x.msId)byId.set(x.msId,row);
+  return row;
+ });
+ const apply=(row,qty,ref)=>{
+  if(!row){issues.push('Нет карточки · '+ref);return}
+  if(qty>0)row.incoming+=qty;else row.outgoing-=qty;
+  row.q=invRound(row.q+qty);
+ };
+ for(const [id,n] of Object.entries(anchor.qty))if(n&&!byId.has(id))issues.push('Нет карточки начального остатка · '+id);
+ const remotes=new Map(),uids=new Map();
+ for(const d of docs){
+  remotes.set(d.id,d);
+  if(d.uid){
+   if(uids.has(d.uid))issues.push('Повторный документ МойСклада · '+d.id);
+   uids.set(d.uid,d);
+  }
+  for(const [id,qty] of JSON.parse(d.lines))apply(byId.get(id),qty,d.id);
+ }
+ const movements=(lines,sign,kind)=>{
+  for(const l of lines){
+   const doc=remotes.get(l.remote)||uids.get(l.uid);
+   const ref=kind+' №'+l.id;
+   const row=byKey.get(l.k);
+   if(doc){
+    const key=doc.id+'|'+l.k;
+    const actual=JSON.parse(doc.lines).filter(([id])=>id===row?.msId).reduce((n,[,v])=>n+v,0);
+    if(matched.has(key)||invRound(actual)!==invRound(sign*l.qty))issues.push('Сверьте с МойСкладом · '+ref);
+    matched.add(key);
+    continue;
+   }
+   apply(row,sign*l.qty,ref);
+  }
+ };
+ movements(sales,-1,'Продажа');
+ movements(receipts,1,'Приёмка');
+ for(const a of adjustments){
+  const x=byKey.get(a.k);
+  if(!x){issues.push('Нет карточки пересчёта · '+a.k);continue}
+  x.adjusted=invRound(a.delta);
+  x.q=invRound(x.q+a.delta);
+ }
+ for(const x of rows){x.incoming=invRound(x.incoming);x.outgoing=invRound(x.outgoing)}
+ return {rows,issues};
+}
+function stockCalculation(){
+ const stock=crmStock(),anchor=get('stock_anchor',null);
+ if(anchor?.day!==ledgerStart)return provisionalStock(stock);
+ const through=mskTime();
+ const docs=db.prepare('SELECT * FROM stock_ops WHERE substr(stamp,1,19)<=?').all(through);
+ const sales=db.prepare(`SELECT s.id,l.k,l.qty,s.export_uid uid,f.remote FROM sales s
+ JOIN inv_lines l ON l.sid=s.id LEFT JOIN sale_delivery f ON f.uid=s.export_uid AND f.dest='ms'
+ WHERE s.date BETWEEN ? AND ?`).all(ledgerStart,today());
+ const receipts=db.prepare(`SELECT g.id,l.sku k,sum(l.qty) qty,f.uid,f.remote FROM goods_receipts g
+ JOIN goods_lines l ON l.receipt=g.id LEFT JOIN supply_queue f ON f.receipt=g.id
+ WHERE g.at>=? AND g.at<=? GROUP BY g.id,l.sku`).all(Date.parse(ledgerStart+'T00:00:00+03:00'),Date.now());
+ const adjustments=db.prepare('SELECT k,sum(delta) delta FROM stock_adjustments WHERE anchor=? GROUP BY k').all(ledgerStart);
+ const calc=calculateStock(stock,anchor,docs,sales,receipts,adjustments);
+ for(const r of db.prepare('SELECT s.id FROM sales s LEFT JOIN inv_missed m ON m.sid=s.id WHERE s.date BETWEEN ? AND ? AND (m.sid IS NOT NULL OR NOT EXISTS (SELECT 1 FROM inv_lines l WHERE l.sid=s.id))').all(ledgerStart,today()))calc.issues.push('Неполное списание CRM №'+r.id);
+ return calc;
+}
 function reportStock(){
- return crmStock().map(x=>({...x,journalQty:x.q,q:x.msQty??0}));
+ const {rows,issues}=stockCalculation();
+ rows.issues=issues;
+ return rows;
 }
 function reportSummary(rows){
  const info=get('ms_stock_info',null),failed=!!get('ms_stock_error',null);
@@ -324,12 +533,12 @@ function reportSummary(rows){
    usd+=x.q*cost;units+=x.q;
    if(x.q<0)negative+=x.q*cost;
    if(x.q&&!cost)missing++;
-   legacy+=Math.max(0,x.journalQty)*cost;
+   legacy+=(x.msQty??0)*cost;
  }
  const pending=db.prepare(`SELECT 'Продажа' kind,sid id,state,error FROM sale_delivery WHERE dest='ms' AND state!='sent'
  UNION ALL SELECT 'Приёмка',receipt,state,error FROM supply_queue WHERE state!='sent'
  UNION ALL SELECT 'Изменение приёмки',receipt,CASE WHEN error='' THEN 'waiting' ELSE 'review' END,error FROM amendments WHERE done=0`).all();
- return {info,failed,units:invRound(units),usd:r2(usd),legacy:r2(legacy),delta:r2(usd-legacy),negative:r2(negative),missing,pending};
+ return {info,failed,day:ledgerStart,issues:rows.issues||[],cursor:get('stock_cursor',null),problem:get('stock_problem',null),units:invRound(units),usd:r2(usd),legacy:r2(legacy),delta:r2(usd-legacy),negative:r2(negative),missing,pending};
 }
 
 async function sync(){
@@ -339,6 +548,7 @@ async function sync(){
     prog='Валюты…';try{await loadFx()}catch(e){put('ms_stock_error',{at:Date.now()});throw e}
     prog='Остатки…';
     await refreshReport();
+    reconcileStock().catch(()=>{});
     prog='Контрагенты…';
     try{await syncCps(st)}catch(e){st.warn=(st.warn?st.warn+'; ':'')+'контрагенты: '+String(e.message||e).slice(0,100)}
     prog='Сверка взаиморасчётов…';
@@ -772,7 +982,7 @@ function hubRows(){
   if(hubCfg().money)for(const p of get('hub_money',{}).out||[])if(!sent.has(p.id))add(1,'money:'+p.id,'МойСклад',p.name,p.day,p.agent,p.cur,p.amount,'',p.kind,'Справочно');
   const ledger=get('settlement_ms',null);
   for(const d of ledger?.rows||[])add(2,'balance:'+d.id,'МойСклад','Сальдо','',d.name,ledger.base,d.amount,'','Остаток по отчёту','Справочно');
-  for(const p of reportStock())if(p.msQty!=null&&uuidOK(p.msId))add(4,'stock:'+p.msId,'МойСклад',p.c,'',p.n,'',p.q,'','Резерв '+p.res+' · В пути '+p.tr,'Остаток');
+  for(const p of reportStock())if(p.msQty!=null&&uuidOK(p.msId))add(4,'stock:'+p.msId,'МойСклад',p.c,'',p.n,'',p.msQty,'','Резерв '+p.res+' · В пути '+p.tr,'Остаток');
   return map;
 }
 function initKeys(){
@@ -2026,7 +2236,7 @@ function receiveGoods(u,b){
 
 function inventory(u,b){
   if(!isAdm(u))throw new Bad('Нет доступа',403);
-  const rows=crmStock().filter(x=>x.key===b.key);
+  const rows=reportStock().filter(x=>x.key===b.key);
   if(rows.length!==1)throw new Bad('Товар не найден однозначно');
   const row=rows[0];
   if(b.action==='history')return {row,events:db.prepare('SELECT e.*,u.name actorName FROM inv_events e LEFT JOIN users u ON u.id=e.actor WHERE k=? ORDER BY e.id DESC LIMIT 60').all(row.key)};
@@ -2034,7 +2244,12 @@ function inventory(u,b){
   if(b.rev!==row.rev||b.before!==row.q)throw new Bad('Остаток изменился. Откройте карточку заново',409);
   const amount=Number(String(b.qty).replace(',','.')),note=str(b.note,250);
   if(!note||b.action==='receive'&&!amount)throw new Bad('Введите основание и количество');
-  tx(()=>invWrite(row,b.action==='count'?amount:row.q+amount,u.id,b.action,null,note));
+  if(get('stock_anchor',null)?.day!==ledgerStart||get('stock_problem',null))throw new Bad('Дождитесь полной загрузки движений перед пересчётом');
+  const delta=invRound(b.action==='count'?amount-row.q:amount);
+  tx(()=>{
+   db.prepare('INSERT INTO stock_adjustments(k,at,actor,delta,reason,anchor) VALUES(?,?,?,?,?,?)').run(row.key,Date.now(),u.id,delta,note,ledgerStart);
+   db.prepare('INSERT INTO inv_events(k,at,actor,kind,sid,before,after,note) VALUES(?,?,?,?,NULL,?,?,?)').run(row.key,Date.now(),u.id,b.action,row.q,invRound(row.q+delta),note);
+  });
   return {ok:1};
 }
 
@@ -2049,7 +2264,47 @@ function saleNames(lines){
   return lines;
 }
 
-function enqueueSale(id,event,fromCRM=false){
+// Validate before committing a new auto-posted receipt. Pin SKU identities
+// in the immutable delivery snapshot, including for retries after a rename.
+function shipmentSKUs(lines,city,cp,cur,total){
+ const c=saleConfig();
+ if(!c.ms||!c.post)return null;
+ if(!uuidOK(c.org)||!uuidOK(c.stores?.[city]))throw new Bad('Проверьте подключение, организацию и склад для города '+city);
+ if(!uuidOK(cp?agentFor(cp):c.walkIn))throw new Bad(cp?'Сначала свяжите клиента с МойСкладом':'Выберите розничного покупателя в обмене продажами');
+ if(Object.keys(FX.ids).filter(id=>FX.ids[id]===cur&&uuidOK(id)).length!==1)throw new Bad('Обновите справочник валют МойСклада');
+ if(Math.round(lines.reduce((a,i)=>a+Math.round(i.price*100)*i.qty,0))!==Math.round(total*100))throw new Bad('Проверьте округление суммы отгрузки');
+ const stock=crmStock();
+ return lines.map(i=>{
+  const found=stock.filter(x=>ledgerNorm(x.n)===ledgerNorm(i.name));
+  const p=found[0];
+  if(found.length!==1||p.msQty==null||!uuidOK(p.msId)||!['product','variant'].includes(p.msType)||stock.filter(x=>x.key===p.key).length!==1)
+   throw new Bad('Не удалось однозначно определить товар в МойСкладе · '+i.name);
+  if(r2(i.price)!==i.price||invRound(i.qty)!==i.qty)throw new Bad('Проверьте цену и количество · '+i.name);
+  return p.msId;
+ });
+}
+
+// Compare inbound documents before the first outbound write. Never adopt
+// an independent receipt based on amount alone or post through a collision.
+async function checkOtherSales(target,total,uid){
+ const day=target.moment.slice(0,10);
+ const filter=encodeURIComponent('moment>='+day+' 00:00:00;moment<'+addDays(day,1)+' 00:00:00');
+ const linked=db.prepare("SELECT 1 FROM sale_delivery WHERE dest='ms' AND remote=? AND state='sent'");
+ for(const kind of ['demand','retaildemand']){
+  const path='/entity/'+kind;
+  for(const d of await completeList(path+'?filter='+filter)){
+   if(d.syncId===uid||d.externalCode===target.externalCode)deliveryIssue('Найден документ CRM. Обновите сверку перед повтором');
+   if(d.sum!==total||linked.get(d.id))continue;
+   if(idOf(d.store)&&idOf(d.store)!==idOf(target.store))continue;
+   if(idOf(d.rate?.currency)&&idOf(d.rate.currency)!==idOf(target.rate.currency))continue;
+   const rows=await remoteLines(path+'/'+d.id);
+   if(shipmentLines(rows)===shipmentLines(target.positions)){
+    deliveryIssue('Возможный дубль · '+(kind==='demand'?'отгрузка':'розничный чек')+' №'+str(d.name||d.id,80)+'. Проверьте документ в МойСкладе. Повторного списания нет');
+   }
+  }
+ }
+}
+function enqueueSale(id,event,fromCRM=false,skus=null){
   const c=saleConfig();
   const s=db.prepare(`SELECT s.*,c.name customer,u.name seller FROM sales s LEFT JOIN cps c ON c.id=s.cp_id LEFT JOIN users u ON u.id=s.user_id WHERE s.id=?`).get(id);
   if(!s)return;
@@ -2063,7 +2318,7 @@ function enqueueSale(id,event,fromCRM=false){
   if(!s.export_uid)return;
   const items=db.prepare('SELECT name,price,qty FROM sale_items WHERE sale_id=? ORDER BY id').all(id);
   const payments=db.prepare("SELECT amount,date,method FROM payments WHERE kind='sale' AND ref=? ORDER BY id").all(id);
-  const snapshot=JSON.stringify({id,date:s.date,time:new Date(s.created+10800000).toISOString().slice(11,19),city:s.city,customer:s.customer||'',cp:s.cp_id,seller:s.seller||'',cur:s.cur,total:s.total,channel:s.contact_channel||'',items,payments,paid:r2(payments.reduce((n,x)=>n+x.amount,0)),removed:event==='delete'});
+  const snapshot=JSON.stringify({id,date:s.date,time:new Date(s.created+10800000).toISOString().slice(11,19),city:s.city,customer:s.customer||'',cp:s.cp_id,seller:s.seller||'',cur:s.cur,total:s.total,channel:s.contact_channel||'',items,...(skus?{skus}:{}),payments,paid:r2(payments.reduce((n,x)=>n+x.amount,0)),removed:event==='delete'});
   for(const dest of ['gs','ms']){
     if(event==='new'&&c[dest])db.prepare("INSERT INTO sale_delivery(uid,dest,sid,created,revision,payload,state,touched) VALUES(?,?,?,?,1,?,'waiting',?)").run(s.export_uid,dest,id,s.created,snapshot,Date.now());
     else if(event!=='new'&&!(event==='pay'&&dest==='ms'))
@@ -2239,8 +2494,8 @@ async function sendDemand(job,s,c,preview=false){
   const currencies=Object.keys(FX.ids).filter(id=>FX.ids[id]===s.cur);
   if(currencies.length!==1)deliveryIssue('Не определена валюта документа. Обновите справочники');
   const stock=get('stock',[]);
-  const positions=s.items.map(i=>{
-    const found=stock.filter(p=>ledgerNorm(p.n)===ledgerNorm(i.name));
+  const positions=s.items.map((i,index)=>{
+    const found=stock.filter(p=>s.skus?p.msId===s.skus[index]:ledgerNorm(p.n)===ledgerNorm(i.name));
     if(found.length!==1||!['product','variant'].includes(found[0].msType)||!uuidOK(found[0].msId))deliveryIssue('Не найден однозначный товар · '+i.name);
     if(r2(i.price)!==i.price)deliveryIssue('Проверьте точность цены');
     const p=found[0];return {quantity:i.qty,price:Math.round(i.price*100),assortment:msRef(p.msType,p.msId)};
@@ -2293,6 +2548,7 @@ async function postShipment(job,c,path,doc,target,link,total){
    const live=await saleMS(path+'/'+doc.id);
    if(live.id!==doc.id||live.updated!==job.stamp||live.applicable!==true||live.syncId!==job.uid)deliveryIssue('Изменения в МойСкладе. Нужна сверка');
  }
+ if(!doc)await checkOtherSales(target,total,job.uid);
  if(!current())return {skip:true};
  tx(()=>{
    db.prepare('UPDATE posted_sales SET attempted=?,store=?,walkIn=? WHERE uid=?').run(encoded(target),idOf(target.store),c.walkIn||'',job.uid);
@@ -2309,7 +2565,7 @@ async function flushSales(dest){
   runningDest.add(dest);
   try{
     for(let i=0;i<10;i++){
-      const c=saleConfig();if(!c[dest])break;
+      const c=saleConfig();if(!c[dest]||dest==='ms'&&!TOKEN)break;
       const job=db.prepare("SELECT * FROM sale_delivery WHERE dest=? AND state='waiting' AND due<=? ORDER BY touched LIMIT 1").get(dest,Date.now());
       if(!job)break;
       try{
@@ -2317,9 +2573,9 @@ async function flushSales(dest){
         if(result.skip)break;
         db.prepare(`UPDATE sale_delivery SET pending=0,remote=?,stamp=?,state=CASE WHEN revision=? THEN 'sent' ELSE state END,touched=? WHERE uid=? AND dest=?`).run(result.remote||'',result.stamp||'',job.revision,Date.now(),job.uid,dest);
       }catch(e){
-        const stop=e instanceof Bad||job.attempts>=8;
+        const stop=e instanceof Bad||job.attempts>=8&&!(dest==='ms'&&postedSale(job.uid));
         const message=e instanceof Bad?e.message:dest==='gs'?'Нет подтверждения Google. Проверьте скрипт и доступ.':'Нет подтверждения МойСклада';
-        db.prepare('UPDATE sale_delivery SET attempts=attempts+1,state=?,error=?,due=?,touched=? WHERE uid=? AND dest=? AND revision=?').run(stop?'review':'waiting',message,Date.now()+Math.min(900000,10000*2**job.attempts),Date.now(),job.uid,dest,job.revision);
+        db.prepare('UPDATE sale_delivery SET attempts=attempts+1,state=?,error=?,due=?,touched=? WHERE uid=? AND dest=? AND revision=?').run(stop?'review':'waiting',message,Date.now()+Math.min(900000,10000*2**Math.min(10,job.attempts)),Date.now(),job.uid,dest,job.revision);
       }
     }
   }finally{runningDest.delete(dest)}
@@ -3760,16 +4016,26 @@ function closePreview(u,day){
  if(trade.total>rows.length)flags.push('Ещё документов на проверку · '+(trade.total-rows.length));
  if(trade.qtyMissing)flags.push('Нет количества по документам · '+trade.qtyMissing);
  const docs=db.prepare(`SELECT X.id,X.total,X.cur,c.name client,${PAID('sale')} paid,
-  i.sid missed,m.remote,m.state,g.state gs FROM sales X LEFT JOIN cps c ON c.id=X.cp_id
+  i.sid missed,m.remote,m.state,m.uid,g.state gs FROM sales X LEFT JOIN cps c ON c.id=X.cp_id
   LEFT JOIN inv_missed i ON i.sid=X.id LEFT JOIN sale_delivery m ON m.uid=X.export_uid AND m.dest='ms'
   LEFT JOIN sale_delivery g ON g.uid=X.export_uid AND g.dest='gs' WHERE X.date=? ORDER BY X.id`).all(day);
  for(const x of docs){
   const label='Чек №'+x.id+' · '+(x.client||'без клиента')+' · '+x.total+' '+x.cur;
-  if(x.missed||!x.remote)flags.push(label+(x.missed?' · неполное списание':' · нет связи с отгрузкой'));
+  if(x.missed)flags.push(label+' · неполное списание');
+  const status=shipmentStatus(x.uid);
+  if(!status)flags.push(label+' · нет связи с отгрузкой');
+  else if(status.state!=='sent'||!status.posted||!x.remote)flags.push(label+' · '+(status.state==='review'?status.error||'требует сверки':status.state==='waiting'?'ожидает подтверждения МойСклада':!status.posted?'черновик без списания':'нет связи с отгрузкой'));
   if(x.gs&&x.gs!=='sent')flags.push(label+' · Google '+x.gs);
+ }
+ if(isAdm(u)){
+  const drafts=db.prepare("SELECT id,name,store FROM ms_docs WHERE applicable=0 AND kind='demand' AND moment>=? AND moment<? ORDER BY moment DESC").all(day,addDays(day,1));
+  for(const d of drafts.slice(0,20))flags.push('МойСклад · отгрузка №'+(d.name||d.id)+' · '+(d.store||'склад не указан')+' · не проведена, проверьте перед закрытием');
+  if(drafts.length>20)flags.push('Ещё непроведённых отгрузок · '+(drafts.length-20));
  }
  const debts=docs.filter(x=>r2(x.total-x.paid)>0).map(x=>({id:x.id,client:x.client,cur:x.cur,due:r2(x.total-x.paid)}));
  const stock=get('ms_stock_info',null)?.at||0;
+ if(get('stock_problem',null))flags.push('Склад CRM · загрузка движений не завершена');
+ for(const msg of stockCalculation().issues.slice(0,10))flags.push('Склад CRM · '+msg);
  if(!places.some(p=>p.place==='Москва'))flags.push('Москва · смена отсутствует, касса не подтверждена');
  if(!stock||get('ms_stock_error',null)||Date.now()-stock>Math.max(30,SYNC_MIN*3)*60000)flags.push('Нет свежей загрузки остатков МойСклад');
  const queue=db.prepare("SELECT count(*) n FROM supply_queue WHERE state!='sent'").get().n;
@@ -3968,13 +4234,15 @@ function addQuote(u,b){
 }
 function dataFor(u){
   const adm=isAdm(u);
-  const stock=reportStock().map(x=>adm?x:{n:x.n,c:x.c,q:x.q,msQty:x.msQty,rev:x.rev,res:x.res,tr:x.tr,p:x.p,days:x.days});
+  const calculated=reportStock(),stock=calculated.map(x=>adm?x:{n:x.n,c:x.c,q:x.q,msQty:x.msQty,rev:x.rev,res:x.res,tr:x.tr,p:x.p,days:x.days});
   const cps=db.prepare('SELECT * FROM cps ORDER BY name COLLATE NOCASE').all().map(c=>({...c})).filter(c=>adm||c.type!='supplier');
   const duties=id=>db.prepare('SELECT duties FROM users WHERE id=?').get(id)?.duties||'';
   const d={me:{id:u.id,login:u.login,name:u.name,role:u.role,duties:duties(u.id)},team:db.prepare('SELECT id,name,role,duties FROM users WHERE active=1 ORDER BY id').all().map(x=>adm||x.id==u.id?{...x}:{id:x.id,name:x.name,role:x.role}),tasks:db.prepare('SELECT t.*,cu.name creator_name,au.name assignee_name FROM tasks t LEFT JOIN users cu ON cu.id=t.creator LEFT JOIN users au ON au.id=t.assignee WHERE (?=1 OR t.creator=? OR t.assignee=?) ORDER BY pinned DESC,(status=\'done\'),COALESCE(NULLIF(due,\'\'),\'9999\'),COALESCE(due_time,\'\'),prio DESC,id DESC').all(u.role=='owner'?1:0,u.id,u.id).map(x=>({...x})),eff:{RUB:effRate('RUB')||0,AED:effRate('AED')||0,EUR:effRate('EUR')||0,CNY:effRate('CNY')||0},stockStamp:get('ms_stock_info',null)?.at||0,stockFailed:!!get('ms_stock_error',null),every:SYNC_MIN,status:get('status',null),stock,cps,sales:salesFor(u),po:poList(adm)};
-  d.me.canClose=canClose(u);
+  d.me.canClose=canClose(u);d.calculationVersion=calculationVersion();d.calculatedStock=get('stock_anchor',null)?.day===ledgerStart;
+  const sc=saleConfig();
+  d.saleMode=!TOKEN||!sc.ms?'off':sc.post?'post':'draft';
   if(u.role==='owner')d.closeDelegate=get('closing_delegate',null);
-  if(adm){d.trade=tradeBook(today(),today(),u);d.stockReport=reportSummary(stock);d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
+  if(adm){d.trade=tradeBook(today(),today(),u);d.stockReport=reportSummary(calculated);d.cpstat=cpStats();d.unmatched=db.prepare('SELECT * FROM inv_missed ORDER BY sid DESC').all().map(r=>({id:r.sid,items:JSON.parse(r.items)}))}
   try{d.rec=recommend()}catch{d.rec=[]}
   try{d.chats={unread:db.prepare('SELECT COUNT(*) n FROM chats WHERE unread>0').get().n,flag:db.prepare("SELECT COUNT(*) n FROM chats WHERE flag!=''").get().n}}catch{d.chats={unread:0,flag:0}}
   if(adm){d.fx={base:FX.base,perUsd:perUsd(),baseUsd:FX.bpu.USD?1/FX.bpu.USD:(FX.base=='USD'?1:0)};d.rates=get('rates',{RUB:0,AED:3.6725});d.eff={RUB:effRate('RUB'),AED:effRate('AED'),EUR:effRate('EUR'),CNY:effRate('CNY')};{const o=rap(),sr=rubAuto();d.rapira={v:o.v||0,t:o.t||0,err:o.err||'',auto:sr.auto,mk:sr.mk,rub:rapRub()}};d.syncing=busy;d.prog=prog;d.mssales=get('mssales',[]);d.purchases=purchasesAll();d.manualOrders=manualOrders();d.supplyRoute=supplyConfig();
@@ -4048,6 +4316,8 @@ function saveSale(u,b,wrap=tx,requireBuyer=false){
   }
   if(id)checkSettledEdit('sale',id,total,cur,cp);
   const city=str(b.city,40),method=str(b.method,30),note=str(b.note,500);
+  const skus=wrap===tx&&!id?shipmentSKUs(it,city,cp,cur,total):null;
+  if(!get('stock_anchor',null))provisionalStock(crmStock());
   return wrap(()=>{
     let sid=id;
     if(id){
@@ -4073,7 +4343,8 @@ function saveSale(u,b,wrap=tx,requireBuyer=false){
     if(token)db.prepare('INSERT INTO sale_requests(token,actor,sid,hash) VALUES(?,?,?,?)').run(token,u.id,sid,hash);
     saveSaleBasis(sid,it,cur,rate,!!id);
     const stockWarnings=invSale(sid,id?'edit':'new',u.id);
-    enqueueSale(sid,id?'edit':'new',wrap===tx);
+    if(skus&&db.prepare('SELECT 1 FROM inv_missed WHERE sid=?').get(sid))throw new Bad('Проверьте привязку товаров к складу');
+    enqueueSale(sid,id?'edit':'new',wrap===tx,skus);
     return {id:sid,stockWarnings};
   });
 }
@@ -4507,11 +4778,11 @@ http.createServer(async(q,s)=>{
     if(p==='/api/day-close')return j(200,POST?closeDay(me,await json(q)):closePreview(me,url.searchParams.get('day')));
     if(p==='/api/day-access'&&POST)return j(200,closeAccess(me,(await json(q)).id));
     if(p=='/api/data')return j(200,dataFor(me));
-    if(p=='/api/stock-version')return j(200,{stamp:get('ms_stock_info',null)?.at||0,failed:!!get('ms_stock_error',null)});
+    if(p=='/api/stock-version')return j(200,{calculationVersion:calculationVersion(),stamp:get('ms_stock_info',null)?.at||0,failed:!!get('ms_stock_error',null)});
     if(p=='/api/stock-refresh'&&POST){
       if(!isAdm(me))throw new Bad('Нет прав',403);
       if(!TOKEN)throw new Bad('МойСклад не подключён');
-      try{await refreshReport()}catch{throw new Bad('Отчёт не загружен. Сохранены предыдущие данные')}
+      try{await refreshReport();await reconcileStock(true)}catch{throw new Bad('Не удалось обновить все движения. Сверьте сохранённые данные')}
       return j(200,{ok:1});
     }
     if(p=='/api/sync'&&POST){if(!isAdm(me))throw new Bad('Нет прав',403);if(!busy){const b=await json(q);if(b.full){put('ms_full',0);put('po_full',0)}sync()}return j(200,{started:1})}
@@ -4569,6 +4840,7 @@ http.createServer(async(q,s)=>{
       if(b.status==='Получен')throw new Bad('Проведите приёмку на складе');
       db.prepare('UPDATE purchases SET status=? WHERE id=?').run(b.status,+b.id);return j(200,{ok:1});
     }
+    if(p=='/api/sales-refresh'&&POST){if(!isAdm(me)&&!canClose(me))throw new Bad('Нет доступа',403);await refreshSalesAndStock();return j(200,{ok:true})}
     if(p=='/api/sales-feed')return j(200,salesFeed(me,url.searchParams));
     if(p=='/api/sale-review'&&POST)return j(200,await fixSale(me,await json(q)));
     if(p=='/api/shipment-report')return j(200,shipmentReport(me,url.searchParams));
@@ -4674,7 +4946,8 @@ setInterval(()=>flushSupplies().catch(()=>console.error('Ошибка очере
 const runShipmentAudit=()=>auditShipments().catch(()=>console.error('Ошибка сверки отгрузки'));
 setTimeout(runShipmentAudit,2000);setInterval(runShipmentAudit,5000);
 dispatchSales();setInterval(dispatchSales,3000);setInterval(()=>exchangeTick().catch(()=>{}).then(()=>sendDrafts()).catch(()=>{}),60000);
-setInterval(()=>{if(TOKEN&&!busy&&!reportRunning&&get('ms_stock_info',null))requestReport()},60000);
+setInterval(()=>{if(TOKEN&&!busy&&!quickTask&&!reportRunning)refreshSalesAndStock().catch(e=>console.error('Сверка продаж и склада',e instanceof Bad?e.message:'нет ответа'))},45000);
+if(!get('stock_anchor',null)&&get('stock',[]).length)provisionalStock(crmStock());
 syncSheets().catch(()=>console.error("Ошибка чтения баланса"));sync();setInterval(sync,SYNC_MIN*60000);tgLoop();siteSync();setInterval(siteSync,30*60000);rapiraSync();setInterval(rapiraSync,5*60000);setInterval(()=>gpRetry().catch(()=>{}),15000);
 SM_EOF
 cat > package.json <<'SM_EOF'
@@ -5337,7 +5610,7 @@ function openReceipt(doc){
  const n=norm(f['sku'+i.id]),create=f['new'+i.id];
  const found=stock.filter(x=>n&&(norm(label(x))===n||norm(x.c)===n||norm(x.n)===n));
  if(create?n:found.length!==1)throw Error('Выберите одну карточку или создайте товар · '+i.name);
- batch.push({line:i.id,qty,before:create?0:found[0].q,sku:create?'new':found[0].key});
+ batch.push({line:i.id,qty,before:create?0:(found[0].msQty??0),sku:create?'new':found[0].key});
  }
  if(!batch.length)throw Error('Укажите количество поступившего товара');
  const units=rcQty(batch.reduce((s,l)=>s+l.qty,0));
@@ -5831,10 +6104,10 @@ setInterval(async()=>{
  readingStock=true;
  try{
   const version=navVersion,info=await api('/api/stock-version');
-  if(!idle()||navVersion!==version||info.stamp===D.stockStamp&&info.failed===D.stockFailed)return;
+  if(!idle()||navVersion!==version||info.stamp===D.stockStamp&&info.failed===D.stockFailed&&info.calculationVersion===D.calculationVersion)return;
   const next=await api('/api/data');
   if(idle()&&version===navVersion&&next.me.id===D.me.id&&next.me.role===D.me.role){
-    for(const key of ['stock','stockReport','stockStamp','stockFailed','unmatched'])D[key]=next[key];
+    for(const key of ['stock','stockReport','stockStamp','stockFailed','unmatched','calculationVersion','calculatedStock'])D[key]=next[key];
     draw();
   }
  }catch{}finally{readingStock=false}
@@ -5849,21 +6122,24 @@ function stockReview(){
  const r=D.stockReport;
  if(!r)return '';
  const lines=D.stock.map(x=>{
-  const delta=x.q-x.journalQty,usd=(x.q-Math.max(0,x.journalQty))*(x.cost||0);
+  const delta=+(x.q-(x.msQty??0)).toFixed(6),usd=delta*(x.cost||0);
   return {...x,delta,usd};
  }).filter(x=>x.delta||x.q<0||x.msQty==null||x.q&&!x.cost).sort((a,b)=>Math.abs(b.usd)-Math.abs(a.usd));
  const amount=n=>n.toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' $';
  const signed=n=>(n>0?'+':'')+amount(n);
  return `<section class="card">
- <div class="bar" style="justify-content:space-between"><b>МойСклад · все доступные склады</b><button class="btn sm o" data-act="stock-refresh">Обновить остатки</button></div>
+ <div class="bar" style="justify-content:space-between"><b>Расчёт CRM · все доступные склады</b><button class="btn sm o" data-act="stock-refresh">Обновить остатки</button></div>
+ <p class="k">На начало ${esc(r.day)} + приход − расход + поправки. Движения по Москве и другим складам · ${r.cursor?new Date(r.cursor.at).toLocaleString('ru-RU'):'загрузка'}</p>
+ ${r.problem?'<p class="w">'+esc(r.problem.message)+'</p>':''}
+ ${r.issues.length?'<details open><summary class="w">Расчёт неполный · '+r.issues.length+'</summary>'+r.issues.slice(0,30).map(m=>'<p>'+esc(m)+'</p>').join('')+'</details>':''}
  <div class="v">${amount(r.usd)}</div><p class="${r.missing||r.failed||!r.info?'w':'k'}">${esc(stockCaption())}</p>
  <div class="k">${r.units} шт. · по себестоимости · без поставок в пути${r.info?.base&&r.info.base!=='USD'?' · 1 $ = '+esc(r.info.rate.toFixed(4))+' '+esc(r.info.base):''}</div>
- <details style="margin-top:12px"><summary><b>Сверка с CRM · ${lines.length} поз.</b> · ${signed(r.delta)}</summary>
- <div class="r">По прежней формуле CRM <b>${amount(r.legacy)}</b></div>
- <div class="r">В том числе в итоге МойСклада отрицательных остатков на <b>${amount(r.negative)}</b></div>
- <p class="k">Сравнение на текущих ценах. Разница в штуках — МойСклад минус локальный журнал. Вклад в долларах учитывает, что прежний дашборд исключал отрицательные остатки. Пропущенная стоимость не входит в итог. Товары только из CRM не увеличивают сумму МойСклада.</p>
- <div class="t" style="max-height:440px;overflow:auto"><table><tr><th>Товар</th><th>Код</th><th>МойСклад</th><th>Журнал CRM</th><th>Разница, шт.</th><th>Вклад, $</th></tr>
- ${lines.map(x=>`<tr><td>${esc(x.n)}${x.msQty==null?' · только CRM':''}${!x.cost?' · нет стоимости':''}</td><td>${esc(x.c)}</td><td>${x.msQty??'—'}</td><td>${x.journalQty}</td><td>${Number(x.delta.toFixed(6))}</td><td>${x.cost?signed(x.usd):'—'}</td></tr>`).join('')}</table></div></details>
+ <details style="margin-top:12px"><summary><b>Расхождения с МойСкладом · ${lines.length} поз.</b> · ${signed(r.delta)}</summary>
+ <div class="r">По отчёту МойСклада <b>${amount(r.legacy)}</b></div>
+ <div class="r">Отрицательные остатки CRM на <b>${amount(r.negative)}</b></div>
+ <p class="k">Разница = расчёт CRM минус отчёт МойСклада. Оба количества оценены по текущей себестоимости.</p>
+ <div class="t" style="max-height:440px;overflow:auto"><table><tr><th>Товар</th><th>Код</th><th>МойСклад</th><th>Расчёт CRM</th><th>Разница, шт.</th><th>Вклад, $</th></tr>
+ ${lines.map(x=>`<tr><td>${esc(x.n)}${x.msQty==null?' · только CRM':''}${!x.cost?' · нет стоимости':''}</td><td>${esc(x.c)}</td><td>${x.msQty??'—'}</td><td>${x.q}</td><td>${Number(x.delta.toFixed(6))}</td><td>${x.cost?signed(x.usd):'—'}</td></tr>`).join('')}</table></div></details>
  ${r.pending.length?`<details><summary class="w">Нет подтверждения МойСклада · ${r.pending.length}</summary><p>Эти операции отдельно к остатку не прибавляются и не вычитаются.</p>${r.pending.map(x=>`<p>${esc(x.kind)} №${x.id} · ${esc(x.error||(x.state==='review'?'Нужна сверка':'В очереди'))}</p>`).join('')}</details>`:''}
  </section>`;
 }
@@ -5871,14 +6147,14 @@ function stockReview(){
 async function invDialog(key){
  const {row:r,events}=await api('/api/inventory',{action:'history',key});
  const kinds={count:'Пересчёт',receive:'Приход',delivery:'Приёмка',new:'Продажа',edit:'Изменение',delete:'Отмена'};
- dlg('Остаток · '+r.n,`<p>Код ${esc(r.c)} · МойСклад <b>${r.msQty??"—"}</b> · журнал CRM <b>${r.q}</b></p>
- <p class="k">Здесь меняется только локальный журнал сверки. Для изменения основного остатка исправьте документ в МойСкладе или проведите приёмку через «Поставки».</p>
+ dlg('Остаток · '+r.n,`<p>Код ${esc(r.c)} · МойСклад <b>${r.msQty??"—"}</b> · расчёт <b>${r.q}</b></p>
+ <p class="k">На начало ${r.opening??"—"} · приход ${r.incoming??"—"} · расход ${r.outgoing??"—"} · поправки ${r.adjusted??"—"}. Пересчёт меняет только остаток CRM. Дождитесь всех документов перед вводом факта.</p>
  <label>Операция<select id="invMode" name="action"><option value="count">Установить фактический остаток</option><option value="receive">Добавить поступление</option></select></label>
  <label><span id="invCaption">Сколько сейчас в наличии</span><input required name="qty" inputmode="decimal" autocomplete="off"></label>
  <label>Основание<input required name="note" maxlength="250" placeholder="Пересчёт или номер накладной"></label>
  <p id="invError" role="alert" class="w"></p>
  <details><summary>История · последние 60 операций</summary>${events.map(x=>`<p>${esc(kinds[x.kind])} ${x.sid?'№'+x.sid:''} · <b>${x.before} → ${x.after}</b><br><small>${new Date(x.at).toLocaleString('ru-RU')} · ${esc(x.actorName)} · ${esc(x.note)}</small></p>`).join('')||'Пока нет движений'}</details>`,
- async f=>{try{await api('/api/inventory',{...f,key,rev:r.rev,before:r.q});await load();toast('Обновлён только журнал CRM')}catch(e){$('#invError').textContent=e.message;throw e}});
+ async f=>{try{await api('/api/inventory',{...f,key,rev:r.rev,before:r.q});await load();toast('Пересчёт сохранён в CRM')}catch(e){$('#invError').textContent=e.message;throw e}});
  $('#invMode').onchange=e=>$('#invCaption').textContent=e.target.value==='receive'?'Сколько поступило':'Сколько сейчас в наличии';
 }
 
@@ -5920,13 +6196,13 @@ function deliveryDialog(data,offset=0){
  ${sel('Организация','org',cat.organization,c.org)}
  <div class="fg">${data.cities.map((k,i)=>sel(k,'city'+i,cat.store,c.stores[k])).join('')}</div>
  ${sel('Покупатель для продаж без клиента','walkIn',D.cps.filter(x=>x.ms_id&&x.type!=='supplier').map(x=>({id:x.ms_id,name:x.name})),c.walkIn)}
- <small>Если город или товар не сопоставлен, продажа останется на сверке.</small></div>
+ <small>При автопроведении проверьте склад, покупателя и товары до сохранения продажи.</small></div>
  <h4>Очередь отправки</h4><button type="button" class="btn o sm" id="drefresh">Обновить</button>
  <p>${data.counts.map(j=>dest[j.dest]+' · '+status[j.state]+' '+j.n).join('<br>')||'Отправок ещё нет'}</p>
  <div style="max-height:240px;overflow:auto;overflow-wrap:anywhere">${data.jobs.map(j=>`<div class="card">№${j.sid} · ${dest[j.dest]} · ${j.posted&&j.state==='sent'?'Проведено':status[j.state]}<br>${esc(j.error)} ${j.state==='sent'?'':`<button type="button" class="btn sm o" data-retry="${j.uid}" data-service="${j.dest}" data-check="${j.pending&&j.state==='review'?1:0}">Повторить</button>`}</div>`).join('')}</div><div class="bar"><button type="button" class="btn sm o" id="dprev" ${offset?'':'disabled'}>Назад</button><button type="button" class="btn sm o" id="dnext" ${offset+60<data.counts.reduce((n,x)=>n+x.n,0)?'':'disabled'}>Далее</button></div>`,async()=>{
  const v=fields();
  if(v.post&&!confirm('Проводить новые продажи CRM в МойСкладе со списанием товара?\n'+data.cities.filter(k=>v.stores[k]).map(k=>k+' → '+cat.store.find(x=>x.id===v.stores[k])?.name).join('\n')))throw Error();
- await api(path,v);toast('Настройки сохранены')});
+ await api(path,v);D.saleMode=v.ms?(v.post?'post':'draft'):'off';if(tab==='sale')draw();toast('Настройки сохранены')});
  const form=$('#dform');
  async function refresh(body,page=offset){
    try{const r=await api(path,{...body,offset:page});if(form.isConnected&&$('#dlg').open){Object.assign(r.config,fields());$('#dlg').close();deliveryDialog(r,page)}}catch{}
@@ -6449,7 +6725,8 @@ ${[...trP.map(p=>[p.date,p,buy1]),...po.map(p=>[(p.moment||'').slice(0,10),p,poC
 `}`},
 
 sale(){if(!sfd.loaded&&!sfd.busy)setTimeout(()=>{loadFeed(true);loadToday()},0);
-return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">Обновить отгрузки</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+return `<div class="bar" style="justify-content:space-between"><h2>Продажи</h2>${deliveryButton()}${D.me.role==='owner'?'<button class="btn sm o" data-act="ship-report">Сверка продаж</button>':''}<button class="btn sm o" data-act="ship-refresh">${adm()||D.me.canClose?"Обновить продажи и остатки":"Обновить список"}</button><div class="bar" style="margin:0">${lastSync()}${syncBtn()}</div></div>
+${D.saleMode==="post"?'<div class="k">Новые продажи · автопроведение. Списание подтверждено только при статусе «Проведено».</div>':'<div class="card w">Автосписание выключено. '+(D.saleMode==="draft"?"Создаются черновики.":"Нет отправки в МойСклад.")+' Владелец может настроить его в разделе «Обмен продажами».</div>'}
 ${tradePanel(tdy||D.trade)}<div class="bar"><button class="btn o sm" data-act="sftoday">Показать продажи за сегодня</button></div>
 <datalist id="stk">${[...new Set(D.stock.map(x=>x.n))].slice(0,2000).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>${ui.so||sf.id?saleForm():newBar('sfopen','Новая продажа','позиция, цена, клиент и оплата')}
 <h3 style="margin-top:22px">${adm()?'Все продажи':'Мои продажи'}${sfd.loaded?' · '+sfd.total:''}</h3><div class="k">Отгрузки и розница из МойСклад вместе с продажами, внесёнными здесь. Новые продажи добавляются в этот список.</div>
@@ -6479,12 +6756,12 @@ let L=[...D.stock].filter(x=>x.q!==0||flt.zero||q||x.rev).filter(x=>!q||(x.n+x.c
 if(oldOnly)L=L.filter(x=>x.days>60);
 const val=x=>x.q*(x.cost||x.p||0);L.sort(so=='days'?(x,y)=>y.days-x.days||val(y)-val(x):so=='qty'?(x,y)=>y.q-x.q:(x,y)=>val(y)-val(x));
 const tot=L.reduce((s,x)=>s+x.q*(x.cost||0),0),tq=L.reduce((s,x)=>s+x.q,0),dchip=d=>`<span class="dchip ${d>90?'o':d>45?'m':''}">${d}</span>`;
-return `<h2>Склад</h2>${a?stockReview():`<p class="k">МойСклад · ${D.stockFailed?'ошибка загрузки · ':''}${D.stockStamp?new Date(D.stockStamp).toLocaleString('ru-RU'):'ждём отчёт'}</p>`}<p class="k">${!D.stock.length?'На складе пока нет товаров.':a?'Остаток берётся из МойСклада. Нажмите на количество для сверки с журналом CRM.':'«Дней» показывает, сколько времени товар на складе.'}</p>
+return `<h2>Склад</h2>${a?stockReview():`<p class="k">${D.calculatedStock?"Расчёт CRM":"Предварительно · движения до запуска не сверены"} · ${D.stockFailed?'ошибка загрузки · ':''}${D.stockStamp?new Date(D.stockStamp).toLocaleString('ru-RU'):'ждём отчёт'}</p>`}<p class="k">${!D.stock.length?'На складе пока нет товаров.':a?'Нажмите на количество для проверки поступлений, продаж и пересчётов.':'«Дней» показывает, сколько времени товар на складе.'}</p>
 ${a&&D.unmatched?.length?`<details class="card"><summary class="w">Без списания · продаж ${D.unmatched.length}</summary>Уточните товар в продаже по коду или точному названию.${D.unmatched.map(o=>`<p>№${o.id} · ${o.items.map(i=>esc(i.name)+' × '+i.qty).join(', ')}</p>`).join('')}</details>`:''}
 <div class="seg"><button data-act="inv-zero" class="${flt.zero?'on':''}">Показать нулевые</button><button data-act="sso" data-v="val" class="${so=='val'?'on':''}">По стоимости</button><button data-act="sso" data-v="days" class="${so=='days'?'on':''}">Дольше всего лежат</button><button data-act="sso" data-v="qty" class="${so=='qty'?'on':''}">Больше всего</button><button data-act="sold" class="${oldOnly?'on':''}">Дольше 60 дней</button></div>
 <input placeholder="Поиск по названию или коду" data-flt="q" value="${esc(flt.q)}">
 <div class="k" style="margin-top:8px">По фильтру · позиций: ${L.length} · штук: ${tq}${a?' · по себестоимости '+fu(tot):''}${L.length>300?' · показаны первые 300':''}</div>
-<div class="t"><table><tr><th>Товар</th><th>Код</th><th>Остаток</th><th>Дней</th><th>Резерв</th><th>В пути</th>${a?'<th>Себестоимость, $</th>':''}<th>Цена, $</th></tr>${L.slice(0,300).map(x=>`<tr><td>${esc(x.n)}</td><td>${esc(x.c)}</td><td class="${x.q<=3?'w':''}">${a?`<button class="btn sm o" data-act="inv" data-key="${esc(x.key)}" style="white-space:nowrap" title="Открыть журнал CRM" aria-label="Журнал CRM · ${esc(x.n)} · ${x.q}">${x.msQty??"—"}</button>`:x.q}</td><td>${dchip(x.days)}</td><td>${x.res}</td><td>${x.tr}</td>${a?`<td>${x.cost!=null?fm(x.cost,'USD'):'—'}</td>`:''}<td>${x.p?fm(x.p,'USD'):'—'}</td></tr>`).join('')}</table></div>`},
+<div class="t"><table><tr><th>Товар</th><th>Код</th><th>Остаток</th><th>Дней</th><th>Резерв</th><th>В пути</th>${a?'<th>Себестоимость, $</th>':''}<th>Цена, $</th></tr>${L.slice(0,300).map(x=>`<tr><td>${esc(x.n)}</td><td>${esc(x.c)}</td><td class="${x.q<=3?'w':''}">${a?`<button class="btn sm o" data-act="inv" data-key="${esc(x.key)}" style="white-space:nowrap" title="Открыть журнал CRM" aria-label="Журнал CRM · ${esc(x.n)} · ${x.q}">${x.q}</button>`:x.q}</td><td>${dchip(x.days)}</td><td>${x.res}</td><td>${x.tr}</td>${a?`<td>${x.cost!=null?fm(x.cost,'USD'):'—'}</td>`:''}<td>${x.p?fm(x.p,'USD'):'—'}</td></tr>`).join('')}</table></div>`},
 team(){return `<div class="bar" style="justify-content:space-between"><h2>Команда</h2><button class="btn" data-act="newuser">+ Сотрудник</button></div><p class="k">Роль каждому назначаете вы: «Менеджер» видит склад, поставки, свои продажи и задачи, но не видит баланс, себестоимость, закупки и долги. «Администратор» ведёт продажи, закупки, долги и аналитику, но не баланс. «Владелец» видит всё и управляет командой. Пароль сотруднику задаёте вы в карточке.</p>${D.users.map(u=>`<div class="card"><div class="r" style="border:0;padding:0"><div><b>${esc(u.name)}</b> <span class="tag ${u.active?'':'f'}">${u.active?ROLE[u.role]:'отключён'}</span><div class="k">логин: ${esc(u.login)}${u.last?' · был(а) '+new Date(u.last).toLocaleDateString('ru-RU'):''}</div>${!u.last&&u.id!=D.me.id?'<div class="w">Ещё не входил(а): нажмите «Изменить», выберите роль и задайте пароль</div>':''}</div><button class="btn o sm" data-act="edituser" data-id="${u.id}">Изменить</button></div></div>`).join('')}`},
 cab(){const me=D.me,ym=today().slice(0,7),mine=D.sales.filter(s=>s.user_id==me.id||!adm()),ms=mine.filter(s=>s.date.startsWith(ym)),by={},dbt={};
 ms.forEach(s=>by[s.cur]=(by[s.cur]||0)+s.total);mine.forEach(s=>{const l=s.total-s.paid;if(l>.009)dbt[s.cur]=(dbt[s.cur]||0)+l});
@@ -6524,7 +6801,11 @@ const fmc=(v,c)=>{const n=Math.round((+v||0)*100)/100;return n.toLocaleString('r
 const sgn=(v,c)=>(v>0?'+':v<0?'−':'')+fmc(Math.abs(v),c);
 const closeButton=day=>D.me.canClose?`<button type="button" class="btn sm" data-act="close-day" data-d="${day}">Закрытие дня</button>`:'';
 async function showClosing(day){
- const me=D.me.id,x=await api('/api/day-close?day='+encodeURIComponent(day));
+ const me=D.me.id;
+ let refreshError='';
+ try{await api('/api/sales-refresh',{})}catch(e){refreshError=e.message}
+ if(D?.me.id!==me)return;
+ const x=await api('/api/day-close?day='+encodeURIComponent(day));
  if(D?.me.id!==me||$('#dlg').open)return;
  const t=x.trade,m=v=>v==null?'—':fmc(v,'USD'),cap=x.capital;
  const facts=p=>Object.keys(p.exp).map(k=>fmc(p.cl[k],k)).join(' · ');
@@ -6539,7 +6820,7 @@ async function showClosing(day){
  <div class="k">${fmc(p.o[k],k)} на начало + ${fmc(p.auto[k],k)} по продажам + ${fmc(p.mi[k],k)} внесено − ${fmc(p.mo[k],k)} выдано</div>
  ${p.cl?`<p>Факт · ${fmc(p.cl[k],k)} · Разница ${sgn(p.cl[k]-p.exp[k],k)}</p>`:x.available?`<label>Факт · ${k}<input required inputmode="decimal" autocomplete="off" name="fact_${p.id}_${k}" placeholder="Введите сумму, включая 0" data-exp="${p.exp[k]}" data-cur="${k}"></label><div aria-live="polite" class="k"></div>`:''}`).join('')}</section>`).join('');
  const title=x.changed?'Данные изменились после закрытия':x.history.length?'День закрыт':x.available?'Пересчитайте деньги':'Нет смен для закрытия';
- dlg('Закрытие дня · '+dmy(day),`<div id="day-review"><b class="${x.changed?'w':''}">${title}</b>
+ dlg('Закрытие дня · '+dmy(day),`<div id="day-review">${refreshError?`<p class="w">Не удалось обновить продажи и остатки. Показаны сохранённые данные · ${esc(refreshError)}</p>`:""}<b class="${x.changed?'w':''}">${title}</b>
  <div class="card"><div class="r"><span>Выручка · ${t.n} продаж</span><b>${m(t.usd)}</b></div>
  <div class="r"><span>Валовая прибыль${t.complete?'':' · '+t.covered+' из '+t.n}</span><b>${t.covered?m(t.profit):'—'}</b></div>
  <div class="k">По чекам CRM на момент проверки · оплачено ${m(t.paid)} · долг ${m(t.due)}</div>
@@ -6553,7 +6834,7 @@ async function showClosing(day){
  ${fields||'<p>Откройте смену в разделе «Финансы».</p>'}
  ${history?'<h3>История закрытий</h3>'+history:''}
  ${cap&&x.available?`<details class="card"><summary>Банк и USDT · контрольные остатки</summary><p class="k">Для истории владельца. Пустое поле означает, что счёт не сверяли. Суммы не прибавляются к балансу повторно.</p>${['RUB','USD','USDT'].map(k=>`<label>${k==='USDT'?'Кошелёк вне смен':'Банк'} · ${k}<input inputmode="decimal" name="bank_${k}" placeholder="Не сверено"></label>`).join('')}</details>`:''}
- ${x.available?`<label>Комментарий к расхождениям<input name="note" maxlength="500" placeholder="Что нужно проверить"></label>
+ ${x.available?`<label>Комментарий обязателен при расхождениях<input name="note" maxlength="500" placeholder="Что нужно проверить"></label>
  <p class="k">Закроются все открытые смены за эту дату. Остатки без смены не подтверждаются. Проверьте банк и прочие счета отдельно. Платежи и списания не создаются.</p>`:''}
  <div role="alert" class="w" id="close-error"></div></div>`,async f=>{
   if(!x.available)return;
@@ -6684,7 +6965,7 @@ document.addEventListener('click',async e=>{
   if(a==='compare-supply'){run(async()=>{await api('/api/supply-settings',{action:'compareSupply',id});toast('Приёмка совпадает с МойСкладом')});return}
   if(a==='amend'){revise(id,b.dataset.kind);return}
   if(a==='draft-retry'||a==='amend-check'){run(async()=>{await api('/api/supply-settings',{action:a==='draft-retry'?'draftRetry':'amendCheck',id,key:b.dataset.key});await load()});return}
-  if(a==='stock-refresh'){run(async()=>{b.disabled=true;try{await api('/api/stock-refresh',{});toast('Остатки загружены из МойСклада')}finally{b.disabled=false;await load()}});return}
+  if(a==='stock-refresh'){run(async()=>{b.disabled=true;try{await api('/api/stock-refresh',{});toast('Движения и остатки обновлены')}finally{b.disabled=false;await load()}});return}
   if(a==='supply-refresh'){run(()=>load());return}
   if(a==='supply-config'){run(setupSupply);return}
   if(a==='supply-retry'){run(async()=>{await api('/api/supply-settings',{action:'retry',id});await load()});return}
@@ -6823,7 +7104,7 @@ document.addEventListener('click',async e=>{
   else if(a=='gpcopy'){const t=document.createElement('textarea');t.value=GP.script;t.setAttribute('readonly','');t.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}t.remove();if(ok)toast('Скрипт скопирован');else if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(GP.script).then(()=>toast('Скрипт скопирован'),()=>toast('Не удалось скопировать',1));else toast('Не удалось скопировать',1)}
   else if(a==='exchange')run(async()=>exchangePanel(await api('/api/exchange')))
   else if(a==='ship-report')run(()=>showShipmentReport())
-  else if(a==='ship-refresh'){loadFeed(true);loadToday()}
+  else if(a==='ship-refresh')run(async()=>{b.disabled=true;try{const remote=adm()||D.me.canClose;if(remote)await api('/api/sales-refresh',{});await load();await loadFeed(true);await loadToday();toast(remote?'Продажи и остатки обновлены':'Список обновлён')}finally{b.disabled=false}})
   else if(a==='delivery')run(async()=>deliveryDialog(await api('/api/sale-delivery')))
   else if(a=='gpsave')run(async()=>{const body={};if(bl.gpurl!=null)body.url=bl.gpurl;if(bl.gpon!=null)body.on=bl.gpon;const on=bl.gpon!=null?bl.gpon:GP.on;body.test=on?1:0;
     try{GP=await api('/api/gs-push',body);bl.gpurl=bl.gpon=null;toast(GP.test||'Сохранено')}catch(e){GP=await api('/api/gs-push');bl.gpurl=bl.gpon=null;toast(e.message)}draw()})
