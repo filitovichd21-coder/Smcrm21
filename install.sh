@@ -5718,7 +5718,7 @@ document.addEventListener('change',async e=>{const t=e.target;
 function dlg(title,body,onOk,okText='Сохранить'){
   const d=$('#dlg');d.innerHTML=`<form id="dform"><h3>${esc(title)}</h3>${body}<div class="btns"><button type="button" class="btn o" id="dcancel">Отмена</button><button class="btn">${okText}</button></div></form>`;
   d.showModal();$('#dcancel').onclick=()=>d.close();
-  $('#dform').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));const submit=e.target.querySelector('.btns button:last-child');if(submit.disabled)return;submit.disabled=true;try{await onOk(f);d.close()}catch(_){}finally{submit.disabled=false}};
+  $('#dform').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));const submit=e.target.querySelector('.btns button:last-child');if(submit.disabled)return;submit.disabled=true;try{if(await onOk(f)!==false)d.close()}catch(_){}finally{submit.disabled=false}};
 }
 function invoicePreview(x,form,fileId){
  const rows=x.items.map(i=>({...i})),cur=x.cur||form.cur;
@@ -5912,6 +5912,78 @@ ${ticketButton(s)}${s.items.map(i=>`<div class="r"><span>${esc(i.name)} <span cl
 ${s.pays.length?`<div class="k" style="margin-top:8px">Оплаты</div>`+s.pays.map(p=>`<div class="r"><span class="k">${p.date} · ${esc(p.method||'')}</span><span>${fm(p.amount,s.cur)}${adm()?` <button class="x" aria-label="Удалить оплату" data-act="delpay" data-id="${p.id}">×</button>`:''}</span></div>`).join(''):''}
 ${s.note?`<div class="k" style="margin-top:6px">${esc(s.note)}</div>`:''}
 ${profitPanel(s)}<button class="btn o sm" data-os="return" data-ref="${s.id}">Заявка на возврат</button>${cmtLine(s.cmt)}<div class="bar">${cmtBtn('sale',s.id,s.cmt)}${left>.009?`<button class="btn sm" data-act="pay" data-kind="sale" data-id="${s.id}" data-left="${Math.round(left*100)/100}" data-cur="${s.cur}">Принять оплату</button>`:''}${adm()?`<button class="btn o sm" data-act="editsale" data-id="${s.id}">Изменить</button>`:''}<button class="btn o sm" data-act="delsale" data-id="${s.id}">Удалить</button></div></div></details>`};
+
+function poBatch(){
+ const user=D.me.id, rows=D.purchases.filter(p=>p.openForReceipt&&!p.records.length&&
+  ['Заказан','В пути','Таможня'].includes(p.status)&&!D.purchaseSync?.some(j=>j.id===p.id));
+ if(!rows.length)return toast('Нет открытых заказов для сверки');
+ const path='/api/supply-settings', ready=new Map();
+ let sending=false,finished=false;
+ dlg('Сверка с МойСкладом',
+  '<p>Проверяем открытые заказы без приёмок и связи с МойСкладом. Сверьте цены и количество с инвойсами. Отметьте нужные заказы для создания черновиков без оплат и приёмок.</p>'+
+  '<div id="poList" style="max-height:50vh;overflow:auto">'+rows.map(p=>
+   '<section class="card"><b>CRM №'+p.id+' · '+esc(p.inv_no||'Без номера')+' · '+esc(p.supplier||'')+'</b><div class="k">Ожидает сверки</div></section>').join('')+'</div>'+
+  '<p id="poProgress" aria-live="polite"></p>',async f=>{
+   if(finished)return;
+   const selected=[...ready].filter(([id])=>f['po'+id]==='on');
+   if(!selected.length||sending||!active())return false;
+   sending=true;
+   cancel.disabled=true;
+   form.querySelectorAll('input').forEach(el=>el.disabled=true);
+   let queued=0;
+   for(const [id,{x,box}] of selected){
+    if(!active())break;
+    box.textContent='Повторная проверка…';
+    try{
+     const result=await api(path,{action:'poQueue',id,hash:x.hash,checked:'on'});
+     if(result.queued!==true)throw Error('Нет подтверждения');
+     queued++;
+     box.textContent='В очереди на создание черновика';
+    }catch(e){box.textContent='Постановка не подтверждена. Обновите статус перед повтором. '+e.message}
+   }
+   sending=false;
+   finished=true;
+   cancel.disabled=false;
+   cancel.hidden=true;
+   submit.textContent='Закрыть';
+   progress.textContent='В очереди: '+queued+' из '+selected.length+'. Через минуту обновите статус в карточках заказов.';
+   await load().catch(()=>toast('Обновите список поставок','err'));
+   // Keep the result visible until the owner closes the dialog.
+   return false;
+  },'Создать выбранные черновики');
+ const dialog=$('#dlg'),form=$('#dform'),progress=$('#poProgress'),cancel=$('#dcancel');
+ const submit=form.querySelector('.btns button:last-child'),cards=$('#poList').children;
+ const active=()=>dialog.open&&form.isConnected&&D?.me?.id===user&&D.me.role==='owner';
+ const preventClose=e=>{if(sending)e.preventDefault()};
+ dialog.addEventListener('cancel',preventClose);
+ dialog.addEventListener('close',()=>dialog.removeEventListener('cancel',preventClose),{once:true});
+ submit.disabled=true;
+ const count=()=>{
+  const n=form.querySelectorAll('input:checked').length;
+  progress.textContent='Готово к выбору: '+ready.size+' из '+rows.length+' · выбрано: '+n;
+  submit.disabled=!n;
+ };
+ (async()=>{
+  for(const [i,p] of rows.entries()){
+   if(!active())return;
+   const box=cards[i].lastElementChild;
+   progress.textContent='Проверяем '+(i+1)+' из '+rows.length;
+   try{
+    const x=await api(path,{action:'poPreview',id:p.id});
+    if(!active())return;
+    if(x.id!==p.id||!x.hash||!x.lines?.length)throw Error('Нет данных сверки');
+    box.innerHTML='<details><summary>'+esc(x.agent)+' · '+esc(x.date)+' · '+x.qty+' шт. · '+esc(fm(x.amount,x.cur))+'</summary>'+
+     esc(x.org)+' · '+esc(x.store)+x.lines.map(l=>'<div>'+esc(l.name)+' × '+l.qty+' по '+esc(fm(l.price,x.cur))+'</div>').join('')+'</details>'+
+     '<label><input disabled type="checkbox" style="width:auto" name="po'+p.id+'"> Сверил позиции и цены</label>';
+    ready.set(p.id,{x,box});
+   }catch(e){box.textContent='Пропущен · '+e.message}
+  }
+  if(!active())return;
+  form.querySelectorAll('input').forEach(el=>el.disabled=false);
+  form.onchange=count;
+  count();
+ })();
+}
 
 function poExchange(p){
  const j=D.purchaseSync?.find(x=>x.id===p.id),owner=D.me.role==='owner',c=D.supplyRoute;
@@ -6744,7 +6816,7 @@ return `<div class="bar" style="justify-content:space-between"><h2>Постав�
 ${A?(ui.po||pf.id?buyForm():newBar('pfopen','Заказ поставщику','Товары, цены и предоплата')):''}
 ${A?`<div class="grid c3"><div class="card"><div class="k">Товар на складе</div><div class="v">${fu(stv)}</div><div class="k">${stu} шт. · ${esc(stockCaption())}</div></div><div class="card"><div class="k">Товар в дороге</div><div class="v">${fu(way.usd)}</div><div class="k">${units} шт. · ${po.length+trP.length} заказов</div></div><div class="card"><div class="k">Всего товара на балансе</div><div class="v">${fu(stv+way.usd)}</div><div class="k">склад + в дороге</div></div></div>${way.miss?`<div class="k">Для ${way.miss} закупок нет курса доллара, они не вошли в сумму.</div>`:''}`:`<div class="grid c2"><div class="card"><div class="k">Заказов в пути</div><div class="v">${po.length}</div></div><div class="card"><div class="k">Штук в дороге</div><div class="v">${units}</div></div></div>`}
 ${err}
-${D.me.role==='owner'&&D.supplyRoute?.on?`<div class="bar"><b>МойСклад · новые заказы из формы</b><button class="btn sm o" data-act="auto-orders">${D.supplyRoute.orders?'Отключить автоотправку':'Включить автоотправку'}</button><span class="k">Старые заказы сверяйте по одному в карточках</span></div>`:''}
+${D.me.role==='owner'&&D.supplyRoute?.on?`<div class="bar"><b>МойСклад · новые заказы из формы</b><button class="btn sm o" data-act="auto-orders">${D.supplyRoute.orders?'Отключить автоотправку':'Включить автоотправку'}</button><button class="btn sm" data-act="po-batch">Сверить старые заказы</button></div>`:''}
 <div class="seg" style="margin-top:16px"><button class="${ui.incv!=='done'&&ui.incv!=='receive'?'on':''}" data-act="incv" data-v="way">Заказы · ${po.length+trP.length}</button>${A?`<button class="${ui.incv==='receive'?'on':''}" data-act="incv" data-v="receive">Приёмки · ${receivingOrders().filter(p=>p.openForReceipt).length}</button>`:''}<button class="${ui.incv=='done'?'on':''}" data-act="incv" data-v="done">Принято</button></div>
 ${A&&ui.incv==='receive'?receiptView():ui.incv=='done'?`<div class="k">Заказы поставщикам, по которым товар полностью принят, и приёмки на склад из МойСклад.</div>${A?`<h3 style="margin-top:14px">Принятые закупки, внесённые здесь · ${doneP.length}</h3>${doneP.map(buy1).join('')||'<div class="card k">Пока нет</div>'}`:''}${poHist('done')}${supHist()}`:`
 <div class="bar" style="justify-content:space-between;margin-top:18px"><h3 style="margin:0">В дороге · ${po.length+trP.length}</h3></div>
@@ -6989,7 +7061,8 @@ document.addEventListener('click',async e=>{
     if(confirm((c.orders?'Отключить':'Включить')+' автоматическую передачу новых заказов из формы в МойСклад как черновиков? Ранее сохранённые заказы и очередь не изменятся.'))run(async()=>{await api('/api/supply-settings',{action:'autoOrders',store:c.store,org:c.org,enabled:!c.orders});await load()});
     return;
   }
-  if(a==='po-review'){run(()=>poReview(id));return}
+  if(a==='po-batch'){poBatch();return}
+ if(a==='po-review'){run(()=>poReview(id));return}
   if(a==='withdraw-change'){if(confirm('Отозвать неотправленную правку? Приёмка останется прежней.'))run(async()=>{await api('/api/supply-settings',{action:'withdrawChange',id});await load()});return}
   if(a==='compare-supply'){run(async()=>{await api('/api/supply-settings',{action:'compareSupply',id});toast('Приёмка совпадает с МойСкладом')});return}
   if(a==='amend'){revise(id,b.dataset.kind);return}
